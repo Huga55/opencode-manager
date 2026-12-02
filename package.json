@@ -1,6 +1,6 @@
 {
   "name": "opencode-manager",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A local Windows desktop workspace for OpenCode",
   "main": "out/main/main.js",
   "author": "OpenCode Manager",
