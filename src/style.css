@@ -212,13 +212,14 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: #8
 .composer-caption { padding-top: 8px; color: #5f656f; font-size: 9px; text-align: center; }
 .inline-error { max-width: 850px; display: flex; justify-content: space-between; align-items: center; gap: 10px; margin: 0 auto; padding: 8px 12px; border: 1px solid #53322f; border-radius: 6px; color: #eaa29a; background: #271a19; font-size: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .inline-error button, .toast button { display: flex; border: 0; color: inherit; background: none; cursor: pointer; }
-.editor-panel { grid-column: 2; grid-row: 2; z-index: 3; display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--line); background: #111317; }
+.editor-backdrop { position: fixed; z-index: 9; inset: 0; display: grid; place-items: center; padding: 20px; background: #07080bb8; backdrop-filter: blur(3px); }
+.editor-panel { width: min(1200px, calc(100vw - 40px)); height: min(860px, calc(100vh - 40px)); display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border: 1px solid #34383e; border-radius: 12px; background: #111317; box-shadow: 0 24px 80px #000b; }
 .editor-toolbar { min-height: 48px; display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 0 12px; border-bottom: 1px solid var(--line); color: #9da3ad; font-size: 10px; }
 .editor-name, .editor-actions { display: flex; align-items: center; gap: 8px; }
 .dirty-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
 .save-button { display: flex; align-items: center; gap: 5px; padding: 6px 8px; border: 1px solid #455236; border-radius: 5px; color: var(--accent); background: #1a2015; font-size: 9px; cursor: pointer; }
 .save-button:disabled { opacity: .45; cursor: default; }
-.file-editor { flex: 1; resize: none; padding: 18px; border: 0; outline: none; color: #cbd0d7; background: #111317; font-family: var(--mono); font-size: 11px; line-height: 1.7; tab-size: 2; }
+.file-editor { flex: 1; resize: none; padding: 22px; border: 0; outline: none; color: #cbd0d7; background: #111317; font-family: var(--mono); font-size: 12px; line-height: 1.7; tab-size: 2; }
 .unsupported-file { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 22px; color: #767d87; text-align: center; }
 .unsupported-file strong { color: #c3c6cc; font-size: 12px; }
 .unsupported-file span { max-width: 220px; font-size: 10px; line-height: 1.6; }

@@ -817,7 +817,7 @@ export default function App() {
                           : message.status === "cancelled" ? t("stopped")
                             : t("runFailed");
                       const activityKey = `${session?.id ?? ""}-${index}`;
-                      const expanded = expandedActivities[activityKey] ?? message.status === "running";
+                      const expanded = expandedActivities[activityKey] ?? false;
                       return (
                         <>
                           <div className={`message-progress ${message.status}`}>
@@ -945,20 +945,22 @@ export default function App() {
         </div>}
       </main>
       {openFile && (
-        <section className="editor-panel">
-          <div className="editor-toolbar">
-            <div className="editor-name"><span className="file-icon markdown">{openFile.path.split(".").pop()?.slice(0, 3).toUpperCase()}</span>{openFile.path}{openFile.dirty && <span className="dirty-dot" />}</div>
-            <div className="editor-actions">
-              {openFile.editable && <button className="save-button" onClick={saveFile} disabled={!openFile.dirty}><Save size={14} /> {t("save")}</button>}
-              <button className="plain-button" onClick={() => setOpenFile(null)} title={t("closeFile")}><X size={16} /></button>
+        <div className="editor-backdrop">
+          <section className="editor-panel" role="dialog" aria-modal="true" aria-label={openFile.path}>
+            <div className="editor-toolbar">
+              <div className="editor-name"><span className="file-icon markdown">{openFile.path.split(".").pop()?.slice(0, 3).toUpperCase()}</span>{openFile.path}{openFile.dirty && <span className="dirty-dot" />}</div>
+              <div className="editor-actions">
+                {openFile.editable && <button className="save-button" onClick={saveFile} disabled={!openFile.dirty}><Save size={14} /> {t("save")}</button>}
+                <button className="plain-button" onClick={() => setOpenFile(null)} title={t("closeFile")}><X size={16} /></button>
+              </div>
             </div>
-          </div>
-          {openFile.editable ? (
-            <textarea className="file-editor" spellCheck={false} value={openFile.content} onChange={(event) => setOpenFile({ ...openFile, content: event.target.value, dirty: true })} />
-          ) : (
-            <div className="unsupported-file"><FilePlus2 size={22} /><strong>{t("unsupportedPreview")}</strong><span>{t("unsupportedFileDescription")}</span></div>
-          )}
-        </section>
+            {openFile.editable ? (
+              <textarea className="file-editor" spellCheck={false} value={openFile.content} onChange={(event) => setOpenFile({ ...openFile, content: event.target.value, dirty: true })} />
+            ) : (
+              <div className="unsupported-file"><FilePlus2 size={22} /><strong>{t("unsupportedPreview")}</strong><span>{t("unsupportedFileDescription")}</span></div>
+            )}
+          </section>
+        </div>
       )}
       {dropActive && <div className="drop-catcher"><ArrowDown size={20} /> {t("dropFilesProject")}</div>}
       {nameDialogContent}
