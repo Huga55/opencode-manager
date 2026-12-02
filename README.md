@@ -39,8 +39,11 @@ npm.cmd run package:win
 
 ## GitHub Releases и обновления
 
-Workflow `.github/workflows/release.yml` собирает Windows-установщик при push тега
-`v*` и публикует установщик и метаданные автообновления в GitHub Release. Например:
+Workflow `.github/workflows/release.yml` собирает Windows-установщик при push в
+`master` или при ручном запуске через GitHub Actions. Установщик доступен в артефактах
+запуска Actions. При push тега `v*` workflow также публикует его и метаданные
+автообновления в GitHub Release. Опубликованный вручную GitHub Release с тегом `v*`
+тоже запускает сборку и загрузку установщика. Например:
 
 ```powershell
 git tag v0.1.0
