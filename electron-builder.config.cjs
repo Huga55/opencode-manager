@@ -8,10 +8,12 @@ module.exports = {
   },
   files: [
     "out/**/*",
+    "assets/app-icon.ico",
   ],
   win: {
     target: "nsis",
-    signAndEditExecutable: false,
+    icon: "assets/app-icon.ico",
+    signExecutable: false,
     artifactName: "OpenCode-Manager-Setup-${version}.${ext}",
   },
   nsis: {
