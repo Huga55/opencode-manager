@@ -1,0 +1,729 @@
+import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { autoUpdater } from "electron-updater";
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { constants, existsSync } from "node:fs";
+import { copyFile, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+declare const __UPDATE_REPOSITORY__: string;
+
+type ChatActivity = { id: string; title: string; detail?: string; status: "running" | "completed" | "error" };
+type ChatProgress = "launching" | "waiting" | "working";
+type StoredMessage = {
+  role: "user" | "assistant";
+  content: string;
+  status?: "running" | "completed" | "cancelled" | "error";
+  progress?: ChatProgress;
+  startedAt?: number;
+  durationMs?: number;
+  activities?: ChatActivity[];
+};
+type StoredSession = {
+  id: string;
+  opencodeId?: string;
+  title: string;
+  updatedAt: number;
+  messages: StoredMessage[];
+};
+type StoredProject = { name: string; model: string; sessions: StoredSession[]; activeSessionId: string };
+type AppState = {
+  workspacePath: string;
+  projects: StoredProject[];
+  workspaceProjects: Record<string, StoredProject[]>;
+  sandbox: boolean;
+  sandboxPath: string;
+};
+type FileEntry = { name: string; path: string; directory: boolean };
+type JsonObject = Record<string, unknown>;
+
+const statePath = path.join(app.getPath("userData"), "state.json");
+const gitBashCandidates = [
+  process.env.PROGRAMFILES && path.join(process.env.PROGRAMFILES, "Git", "bin", "bash.exe"),
+  process.env["PROGRAMFILES(X86)"] && path.join(process.env["PROGRAMFILES(X86)"], "Git", "bin", "bash.exe"),
+  process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs", "Git", "bin", "bash.exe"),
+  ...(process.env.PATH ?? "").split(path.delimiter)
+    .filter((entry) => /\\Git\\(cmd|bin)$/i.test(entry))
+    .map((entry) => path.resolve(entry, "..", "bin", "bash.exe")),
+].filter((candidate): candidate is string => Boolean(candidate));
+const gitBashPath = gitBashCandidates.find(existsSync);
+const children = new Map<string, ChildProcess>();
+const cancelledPrompts = new Set<string>();
+let mainWindow: BrowserWindow | undefined;
+
+async function loadState(): Promise<AppState> {
+  try {
+    const state = JSON.parse(await readFile(statePath, "utf8")) as Partial<AppState>;
+    return {
+      workspacePath: typeof state.workspacePath === "string" ? state.workspacePath : "",
+      projects: Array.isArray(state.projects) ? state.projects : [],
+      workspaceProjects: state.workspaceProjects && typeof state.workspaceProjects === "object"
+        ? state.workspaceProjects
+        : {},
+      sandbox: state.sandbox === true,
+      sandboxPath: typeof state.sandboxPath === "string" ? state.sandboxPath : "",
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return { workspacePath: "", projects: [], workspaceProjects: {}, sandbox: false, sandboxPath: "" };
+  }
+}
+
+async function saveState(state: AppState): Promise<void> {
+  await mkdir(path.dirname(statePath), { recursive: true });
+  const temporaryPath = `${statePath}.${randomUUID()}.tmp`;
+  await writeFile(temporaryPath, JSON.stringify(state, null, 2), "utf8");
+  await rename(temporaryPath, statePath);
+}
+
+function runBash(command: string, cwd: string, onData?: (text: string) => void, timeoutMs?: number): Promise<string> {
+  if (!gitBashPath) throw new Error("Git Bash is not installed. Install Git for Windows to continue.");
+  return new Promise((resolve, reject) => {
+    const child = spawn(gitBashPath, ["-lc", command], { cwd, windowsHide: true });
+    let output = "";
+    let settled = false;
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill();
+      reject(new Error(`Command timed out after ${Math.ceil(timeoutMs / 1000)} seconds.${output.trim() ? `\n${output.trim()}` : ""}`));
+    }, timeoutMs);
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+    };
+    child.stdout.on("data", (chunk: Buffer) => {
+      const text = chunk.toString();
+      output += text;
+      onData?.(text);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      const text = chunk.toString();
+      output += text;
+      onData?.(text);
+    });
+    child.once("error", (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    });
+    child.once("close", (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (code === 0) resolve(output);
+      else reject(new Error(output.trim() || `Command failed with exit code ${code}`));
+    });
+  });
+}
+
+function quoteShell(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function toGitBashPath(value: string): string {
+  const resolved = path.resolve(value);
+  if (/^[A-Za-z]:\\/.test(resolved)) {
+    return `/${resolved[0].toLowerCase()}${resolved.slice(2).replace(/\\/g, "/")}`;
+  }
+  return resolved.replace(/\\/g, "/");
+}
+
+function sandboxCommand(state: AppState): string {
+  return `${state.sandboxPath ? quoteShell(toGitBashPath(state.sandboxPath)) : "sbx"} run`;
+}
+
+function asObject(value: unknown): JsonObject | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as JsonObject
+    : null;
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function diagnosticText(error: unknown): string {
+  const text = error instanceof Error ? error.message : String(error);
+  return text.length > 1200 ? `${text.slice(0, 1197)}…` : text;
+}
+
+function summarizeInput(value: unknown): string | undefined {
+  const input = asObject(value);
+  if (!input) return undefined;
+  const summary = Object.entries(input)
+    .filter(([key]) => /^(path|file_?path|directory|command|pattern|query|url|name|limit|offset)$/i.test(key))
+    .map(([key, item]) => `${key}: ${typeof item === "string" ? item : JSON.stringify(item)}`)
+    .join(" · ");
+  return summary.length > 240 ? `${summary.slice(0, 237)}…` : summary || undefined;
+}
+
+function projectPath(workspacePath: string, name: string): string {
+  const root = path.resolve(workspacePath);
+  const target = path.resolve(root, name);
+  if (path.dirname(target) !== root) throw new Error("Invalid project name.");
+  return target;
+}
+
+function safeFilePath(root: string, relativePath: string): string {
+  const target = path.resolve(root, relativePath);
+  if (target !== root && !target.startsWith(`${root}${path.sep}`)) {
+    throw new Error("File path is outside the project.");
+  }
+  return target;
+}
+
+async function getEntries(directory: string, relative = ""): Promise<FileEntry[]> {
+  const entries = await readdir(directory, { withFileTypes: true });
+  return entries
+    .filter((entry) => entry.name !== ".git")
+    .map((entry) => ({
+      name: entry.name,
+      path: path.posix.join(relative, entry.name),
+      directory: entry.isDirectory(),
+    }))
+    .sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name));
+}
+
+function createWindow(): void {
+  mainWindow = new BrowserWindow({
+    width: 1440,
+    height: 920,
+    minWidth: 960,
+    minHeight: 640,
+    backgroundColor: "#0d0f12",
+    title: "OpenCode Manager",
+    webPreferences: {
+      preload: path.join(__dirname, "../preload/preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  if (process.env.ELECTRON_RENDERER_URL) {
+    void mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL);
+  } else {
+    void mainWindow.loadFile(path.join(__dirname, "../renderer/index.html"));
+  }
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    void shell.openExternal(url);
+    return { action: "deny" };
+  });
+}
+
+app.whenReady().then(async () => {
+  createWindow();
+  autoUpdater.on("update-available", (info) => {
+    mainWindow?.webContents.send("app:update-status", `Downloading version ${info.version}…`);
+    void autoUpdater.downloadUpdate().catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      mainWindow?.webContents.send("app:update-status", `Update download failed: ${message}`);
+    });
+  });
+  autoUpdater.on("update-not-available", () => {
+    mainWindow?.webContents.send("app:update-status", "You are using the latest version.");
+  });
+  autoUpdater.on("download-progress", (progress) => {
+    mainWindow?.webContents.send("app:update-status", `Downloading update: ${Math.round(progress.percent)}%`);
+  });
+  autoUpdater.on("update-downloaded", (info) => {
+    mainWindow?.webContents.send("app:update-status", `Update ${info.version} is ready to install.`);
+  });
+  const repository = __UPDATE_REPOSITORY__.split("/");
+  if (repository.length === 2 && repository.every(Boolean)) {
+    autoUpdater.setFeedURL({
+      provider: "generic",
+      url: `https://github.com/${repository[0]}/${repository[1]}/releases/latest/download`,
+    });
+    autoUpdater.autoDownload = false;
+  }
+});
+
+app.on("window-all-closed", () => {
+  if (process.platform !== "darwin") app.quit();
+});
+
+ipcMain.handle("app:get-state", async () => {
+  const state = await loadState();
+  if (state.workspacePath) {
+    const directories = await readdir(state.workspacePath, { withFileTypes: true });
+    const known = new Set(state.projects.map((project) => project.name));
+    for (const directory of directories) {
+      if (directory.isDirectory() && !known.has(directory.name)) {
+        state.projects.push({ name: directory.name, model: "", sessions: [], activeSessionId: "" });
+      }
+    }
+    if (state.projects.some((project) => !known.has(project.name))) await saveState(state);
+  }
+  const projects = await Promise.all(state.projects.map(async (project) => {
+    const location = projectPath(state.workspacePath, project.name);
+    let files: FileEntry[] = [];
+    try {
+      files = await getEntries(location);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    return { ...project, files };
+  }));
+  return { ...state, projects, gitBashInstalled: Boolean(gitBashPath), version: app.getVersion() };
+});
+
+ipcMain.handle("workspace:choose", async () => {
+  const result = await dialog.showOpenDialog({ properties: ["openDirectory", "createDirectory"] });
+  if (result.canceled || !result.filePaths[0]) return null;
+  const state = await loadState();
+  if (state.workspacePath) state.workspaceProjects[state.workspacePath] = state.projects;
+  state.workspacePath = result.filePaths[0];
+  state.projects = state.workspaceProjects[state.workspacePath] ?? [];
+  await saveState(state);
+  return state.workspacePath;
+});
+
+ipcMain.handle("workspace:set", async (_event, directory: string) => {
+  const resolved = path.resolve(directory);
+  await mkdir(resolved, { recursive: true });
+  const state = await loadState();
+  if (state.workspacePath) state.workspaceProjects[state.workspacePath] = state.projects;
+  state.workspacePath = resolved;
+  state.projects = state.workspaceProjects[resolved] ?? [];
+  await saveState(state);
+  return resolved;
+});
+
+ipcMain.handle("app:set-sandbox", async (_event, sandbox: boolean) => {
+  const state = await loadState();
+  state.sandbox = sandbox;
+  await saveState(state);
+});
+
+ipcMain.handle("sandbox:choose-executable", async () => {
+  const result = await dialog.showOpenDialog({
+    title: "Select the SBX executable",
+    properties: ["openFile"],
+    filters: [{ name: "Windows executable", extensions: ["exe"] }],
+  });
+  if (result.canceled || !result.filePaths[0]) return null;
+  const selected = result.filePaths[0];
+  const state = await loadState();
+  state.sandboxPath = selected;
+  await saveState(state);
+  return selected;
+});
+
+ipcMain.handle("project:create", async (_event, name: string) => {
+  const state = await loadState();
+  if (!state.workspacePath) throw new Error("Choose a projects folder first.");
+  const normalized = name.trim();
+  if (!normalized || normalized === "." || normalized === ".." || /[<>:"/\\|?*\x00-\x1f]/.test(normalized)) {
+    throw new Error("Enter a valid project name.");
+  }
+  const destination = projectPath(state.workspacePath, normalized);
+  await mkdir(destination, { recursive: false });
+  const project: StoredProject = {
+    name: normalized,
+    model: "",
+    sessions: [],
+    activeSessionId: "",
+  };
+  state.projects.push(project);
+  await saveState(state);
+  return { ...project, files: [] };
+});
+
+ipcMain.handle("project:open", async (_event, name: string) => {
+  const state = await loadState();
+  const project = state.projects.find((item) => item.name === name);
+  if (!project) throw new Error("Project not found.");
+  return { ...project, files: await getEntries(projectPath(state.workspacePath, name)) };
+});
+
+ipcMain.handle("session:create", async (_event, projectName: string) => {
+  const state = await loadState();
+  const project = state.projects.find((item) => item.name === projectName);
+  if (!project) throw new Error("Project not found.");
+  const session: StoredSession = {
+    id: `local_${randomUUID()}`,
+    title: "New session",
+    updatedAt: Date.now(),
+    messages: [],
+  };
+  project.sessions.unshift(session);
+  project.activeSessionId = session.id;
+  await saveState(state);
+  return session;
+});
+
+ipcMain.handle("session:select", async (_event, projectName: string, sessionId: string) => {
+  const state = await loadState();
+  const project = state.projects.find((item) => item.name === projectName);
+  if (!project?.sessions.some((session) => session.id === sessionId)) throw new Error("Session not found.");
+  project.activeSessionId = sessionId;
+  await saveState(state);
+});
+
+ipcMain.handle("file:create", async (_event, projectName: string, name: string) => {
+  const state = await loadState();
+  const root = projectPath(state.workspacePath, projectName);
+  const destination = safeFilePath(root, name.trim());
+  if (destination === root || !name.trim()) throw new Error("Enter a file name.");
+  await mkdir(path.dirname(destination), { recursive: true });
+  await writeFile(destination, "", { flag: "wx" });
+  return { path: path.relative(root, destination).split(path.sep).join("/"), content: "" };
+});
+
+ipcMain.handle("file:read", async (_event, projectName: string, relative: string) => {
+  const state = await loadState();
+  const root = projectPath(state.workspacePath, projectName);
+  const location = safeFilePath(root, relative);
+  const info = await stat(location);
+  if (!info.isFile()) throw new Error("This item is not a file.");
+  const supported = new Set([".txt", ".md", ".mdx", ".markdown", ".json", ".yaml", ".yml", ".toml", ".xml", ".csv", ".log", ".ini", ".js", ".ts", ".tsx", ".jsx", ".css", ".html", ".py", ".sh", ".sql"]);
+  if (!supported.has(path.extname(location).toLowerCase())) {
+    return { editable: false, content: "" };
+  }
+  return { editable: true, content: await readFile(location, "utf8") };
+});
+
+ipcMain.handle("file:write", async (_event, projectName: string, relative: string, content: string) => {
+  const state = await loadState();
+  const location = safeFilePath(projectPath(state.workspacePath, projectName), relative);
+  await writeFile(location, content, "utf8");
+});
+
+ipcMain.handle("file:add-dropped", async (_event, projectName: string, paths: string[]) => {
+  const state = await loadState();
+  const root = projectPath(state.workspacePath, projectName);
+  const copied: FileEntry[] = [];
+  for (const source of paths) {
+    const info = await stat(source);
+    if (!info.isFile()) continue;
+    const destination = safeFilePath(root, path.basename(source));
+    await copyFile(source, destination, constants.COPYFILE_EXCL);
+    copied.push({ name: path.basename(destination), path: path.basename(destination), directory: false });
+  }
+  return copied;
+});
+
+ipcMain.handle("project:set-model", async (_event, projectName: string, model: string) => {
+  const state = await loadState();
+  const project = state.projects.find((item) => item.name === projectName);
+  if (!project) throw new Error("Project not found.");
+  project.model = model;
+  await saveState(state);
+});
+
+ipcMain.handle("opencode:models", async (_event, projectName: string, sandbox: boolean) => {
+  const state = await loadState();
+  const root = projectPath(state.workspacePath, projectName);
+  const command = `${sandbox ? `${sandboxCommand(state)} ` : ""}opencode models`;
+  return (await runBash(command, root)).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+});
+
+ipcMain.handle("opencode:check", async () => {
+  const state = await loadState();
+  if (!state.workspacePath) throw new Error("Choose a projects folder first.");
+  if (!gitBashPath) return { opencode: false, sandbox: false };
+  const root = state.workspacePath;
+  const [opencodeResult, sandboxResult] = await Promise.all([
+    runBash("command -v opencode && opencode --version", root, undefined, 15_000)
+      .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) })),
+    runBash(`${sandboxCommand(state)} opencode --version`, root, undefined, 15_000)
+      .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) })),
+  ]);
+  return {
+    opencode: opencodeResult.ok,
+    sandbox: sandboxResult.ok,
+    opencodeDiagnostic: opencodeResult.diagnostic,
+    sandboxDiagnostic: sandboxResult.diagnostic,
+  };
+});
+
+ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: string, prompt: string, sandbox: boolean) => {
+  const state = await loadState();
+  const project = state.projects.find((item) => item.name === projectName);
+  const session = project?.sessions.find((item) => item.id === sessionId);
+  if (!project || !session) throw new Error("Select a valid project session.");
+  const args = ["opencode", "run", "--print-logs", "--log-level", "INFO"];
+  if (session.opencodeId) args.push("--session", quoteShell(session.opencodeId));
+  if (project.model) args.push("--model", quoteShell(project.model));
+  args.push("--format", "json");
+  args.push(quoteShell(prompt));
+  const command = `${sandbox ? `${sandboxCommand(state)} ` : ""}${args.join(" ")}`;
+  if (!gitBashPath) throw new Error("Git Bash is not installed. Install Git for Windows to continue.");
+  cancelledPrompts.delete(sessionId);
+  const startedAt = Date.now();
+  session.messages.push(
+    { role: "user", content: prompt },
+    { role: "assistant", content: "", status: "running", progress: "launching", startedAt, activities: [] },
+  );
+  const assistantMessage = session.messages[session.messages.length - 1];
+  const workingDirectory = projectPath(state.workspacePath, projectName);
+  const launchActivity: ChatActivity = {
+    id: "launcher",
+    title: "Git Bash",
+    detail: `${sandbox ? "sbx run opencode" : "opencode"} · ${workingDirectory}`,
+    status: "running",
+  };
+  assistantMessage.activities = [launchActivity];
+  event.sender.send("opencode:output", { sessionId, activity: launchActivity, progress: "launching" });
+  const child = spawn(gitBashPath, ["-lc", command], {
+    cwd: workingDirectory,
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  children.set(sessionId, child);
+  let lastOutputAt = startedAt;
+  let eventSequence = 0;
+  let streamError: string | undefined;
+  const setProgress = (progress: ChatProgress) => {
+    if (assistantMessage.progress === progress) return;
+    assistantMessage.progress = progress;
+    event.sender.send("opencode:output", { sessionId, progress });
+  };
+  child.once("spawn", () => {
+    lastOutputAt = Date.now();
+    const activity: ChatActivity = { ...launchActivity, status: "completed" };
+    assistantMessage.activities = [activity];
+    event.sender.send("opencode:output", { sessionId, activity, progress: "waiting" });
+    setProgress("waiting");
+  });
+  const heartbeat = setInterval(() => {
+    if (Date.now() - lastOutputAt >= 8_000) setProgress("waiting");
+  }, 4_000);
+  let pending = "";
+  const output = (chunk: Buffer) => {
+    lastOutputAt = Date.now();
+    pending += chunk.toString();
+    const lines = pending.split(/\r?\n/);
+    pending = lines.pop() ?? "";
+    for (const line of lines) emitLine(line);
+  };
+  let stderrPending = "";
+  let stderrCount = 0;
+  const emitStderrLine = (line: string) => {
+    const detail = line.trim();
+    if (!detail) return;
+    emitActivity({
+      id: `stderr-${stderrCount++}`,
+      title: "OpenCode CLI",
+      detail: detail.length > 240 ? `${detail.slice(0, 237)}…` : detail,
+      status: "running",
+    });
+  };
+  const outputError = (chunk: Buffer) => {
+    lastOutputAt = Date.now();
+    stderrPending += chunk.toString();
+    const lines = stderrPending.split(/\r?\n/);
+    stderrPending = lines.pop() ?? "";
+    for (const line of lines) emitStderrLine(line);
+  };
+  const emitActivity = (activity: ChatActivity) => {
+    const activities = assistantMessage.activities ?? [];
+    const existing = activities.findIndex((item) => item.id === activity.id);
+    if (existing < 0) activities.push(activity);
+    else activities[existing] = activity;
+    assistantMessage.activities = activities;
+    setProgress("working");
+    event.sender.send("opencode:output", { sessionId, activity, progress: "working" });
+  };
+  const emitLine = (line: string) => {
+    if (!line.trim()) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line) as unknown;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      const text = `${line}\n`;
+      assistantMessage.content += text;
+      setProgress("working");
+      event.sender.send("opencode:output", { sessionId, text, progress: "working" });
+      return;
+    }
+    const eventData = asObject(parsed);
+    if (!eventData) {
+      const text = `${line}\n`;
+      assistantMessage.content += text;
+      setProgress("working");
+      event.sender.send("opencode:output", { sessionId, text, progress: "working" });
+      return;
+    }
+
+    const sessionID = stringValue(eventData.sessionID);
+    if (sessionID) session.opencodeId = sessionID;
+    const type = stringValue(eventData.type) ?? "";
+    const part = asObject(eventData.part) ?? {};
+    const partID = stringValue(part.id);
+
+    if (type === "text" && typeof part.text === "string") {
+      assistantMessage.content += part.text;
+      setProgress("working");
+      event.sender.send("opencode:output", { sessionId, text: part.text, progress: "working" });
+      return;
+    }
+
+    if (type === "step_start") {
+      emitActivity({ id: partID ?? `step-${Date.now()}`, title: "Thinking", status: "running" });
+      return;
+    }
+
+    if (type === "step_finish") {
+      const tokens = asObject(part.tokens);
+      const time = asObject(part.time);
+      const elapsedSeconds = time && typeof time.start === "number" && typeof time.end === "number"
+        ? Math.max(0, Math.round((time.end - time.start) / 1000))
+        : undefined;
+      const metrics = [
+        elapsedSeconds === undefined ? undefined : `${elapsedSeconds}s`,
+        tokens && typeof tokens.total === "number" ? `${tokens.total} tokens` : undefined,
+        typeof part.cost === "number" ? `$${part.cost.toFixed(4)}` : undefined,
+      ].filter((item): item is string => Boolean(item));
+      emitActivity({
+        id: partID ?? `step-${Date.now()}`,
+        title: "Step complete",
+        detail: [stringValue(part.reason) ?? "Response step finished", ...metrics].join(" · "),
+        status: "completed",
+      });
+      return;
+    }
+
+    if (type === "tool_use" || part.type === "tool") {
+      const state = asObject(part.state) ?? {};
+      const tool = stringValue(part.tool) ?? "Tool";
+      const status = stringValue(state.status);
+      emitActivity({
+        id: stringValue(part.callID) ?? partID ?? `tool-${Date.now()}`,
+        title: stringValue(state.title) ?? tool,
+        detail: summarizeInput(state.input),
+        status: status === "completed" ? "completed" : status === "error" ? "error" : "running",
+      });
+      return;
+    }
+
+    if (type === "error") {
+      const error = asObject(eventData.error);
+      streamError = stringValue(error?.message) ?? stringValue(eventData.message) ?? stringValue(eventData.error);
+      emitActivity({
+        id: `error-${Date.now()}`,
+        title: "OpenCode error",
+        detail: streamError ?? "OpenCode reported an error.",
+        status: "error",
+      });
+      return;
+    }
+    if (type) {
+      const detail = stringValue(eventData.message) ?? stringValue(part.title) ?? stringValue(part.type);
+      emitActivity({
+        id: stringValue(eventData.id) ?? `${type}-${eventSequence++}`,
+        title: `OpenCode event: ${type}`,
+        detail,
+        status: "running",
+      });
+    }
+  };
+  child.stdout.on("data", output);
+  child.stderr.on("data", outputError);
+  let exitCode: number | null;
+  try {
+    exitCode = await new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+  } catch (error) {
+    assistantMessage.status = "error";
+    assistantMessage.progress = undefined;
+    assistantMessage.durationMs = Date.now() - startedAt;
+    session.updatedAt = Date.now();
+    await saveState(state);
+    event.sender.send("opencode:output", {
+      sessionId,
+      status: "error",
+      durationMs: assistantMessage.durationMs,
+    });
+    throw error;
+  } finally {
+    children.delete(sessionId);
+    clearInterval(heartbeat);
+  }
+  if (pending.trim()) emitLine(pending);
+  if (stderrPending.trim()) emitStderrLine(stderrPending);
+  session.updatedAt = Date.now();
+  if (session.title === "New session") session.title = prompt.slice(0, 48) || "New session";
+  const cancelled = cancelledPrompts.delete(sessionId);
+  assistantMessage.status = cancelled ? "cancelled" : exitCode === 0 && !streamError ? "completed" : "error";
+  assistantMessage.progress = undefined;
+  assistantMessage.durationMs = Date.now() - startedAt;
+  await saveState(state);
+  event.sender.send("opencode:output", {
+    sessionId,
+    status: assistantMessage.status,
+    durationMs: assistantMessage.durationMs,
+  });
+  if ((exitCode !== 0 || streamError) && !cancelled) {
+    throw new Error(streamError ?? `OpenCode exited with code ${exitCode ?? "unknown"}.${stderrPending.trim() ? `\n${stderrPending.trim()}` : ""}`);
+  }
+});
+
+ipcMain.handle("opencode:cancel", (_event, sessionId: string) => {
+  const child = children.get(sessionId);
+  if (child) {
+    cancelledPrompts.add(sessionId);
+    child.kill();
+  }
+});
+
+ipcMain.handle("terminal:run", async (event, projectName: string, runId: string, command: string) => {
+  const state = await loadState();
+  if (!state.projects.some((project) => project.name === projectName)) {
+    throw new Error("Project not found.");
+  }
+  if (!command.trim()) throw new Error("Enter a terminal command.");
+  if (!gitBashPath) throw new Error("Git Bash is not installed. Install Git for Windows to continue.");
+  const childKey = `terminal:${runId}`;
+  if (children.has(childKey)) throw new Error("This terminal command is already running.");
+  const child = spawn(gitBashPath, ["-lc", command], {
+    cwd: projectPath(state.workspacePath, projectName),
+    windowsHide: true,
+  });
+  children.set(childKey, child);
+  child.stdout.on("data", (chunk: Buffer) => {
+    event.sender.send("terminal:output", {
+      projectName,
+      runId,
+      text: chunk.toString(),
+      stream: "stdout",
+    });
+  });
+  child.stderr.on("data", (chunk: Buffer) => {
+    event.sender.send("terminal:output", {
+      projectName,
+      runId,
+      text: chunk.toString(),
+      stream: "stderr",
+    });
+  });
+  try {
+    return await new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+  } finally {
+    children.delete(childKey);
+  }
+});
+
+ipcMain.handle("terminal:cancel", (_event, runId: string) => {
+  const child = children.get(`terminal:${runId}`);
+  if (child) child.kill();
+});
+
+ipcMain.handle("app:check-updates", async () => {
+  const repository = __UPDATE_REPOSITORY__.split("/");
+  if (repository.length !== 2 || !repository.every(Boolean)) {
+    throw new Error("Update checks are unavailable in this build. Configure GITHUB_REPOSITORY in the release workflow.");
+  }
+  const result = await autoUpdater.checkForUpdates();
+  return { version: result?.updateInfo.version ?? app.getVersion() };
+});
+
+ipcMain.handle("app:install-update", () => autoUpdater.quitAndInstall());

@@ -1,0 +1,969 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { FormEvent } from "react";
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  ChevronDown,
+  ChevronRight,
+  FilePlus2,
+  Folder,
+  FolderPlus,
+  GitBranch,
+  LoaderCircle,
+  MessageSquarePlus,
+  MessageSquareText,
+  Paperclip,
+  Plus,
+  RefreshCw,
+  Save,
+  Send,
+  Settings2,
+  Square,
+  Terminal,
+  X,
+} from "lucide-react";
+import type { AppState, ChatMessage, EnvironmentCheck, FileEntry, Project, TerminalOutput } from "./types";
+import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
+
+type OpenFile = { path: string; content: string; editable: boolean; dirty: boolean };
+
+function activeSession(project: Project | null) {
+  return project?.sessions.find((session) => session.id === project.activeSessionId) ?? null;
+}
+
+function formatDuration(durationMs: number, language: Language) {
+  const totalSeconds = Math.floor(durationMs / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (language === "ru") return minutes ? `${minutes} мин ${seconds} сек` : `${seconds} сек`;
+  return minutes ? `${minutes}m ${seconds}s` : `${seconds}s`;
+}
+
+function formatProjectCount(count: number, language: Language) {
+  if (language === "en") return `${count} ${count === 1 ? "project" : "projects"}`;
+  const tens = count % 100;
+  const units = count % 10;
+  const word = tens >= 11 && tens <= 14 ? "проектов"
+    : units === 1 ? "проект"
+      : units >= 2 && units <= 4 ? "проекта"
+        : "проектов";
+  return `${count} ${word}`;
+}
+
+export default function App() {
+  const [state, setState] = useState<AppState | null>(null);
+  const [language, setLanguage] = useState<Language>(() => {
+    const saved = window.localStorage.getItem("opencode-manager-language");
+    if (saved === "en" || saved === "ru") return saved;
+    return window.navigator.language.toLowerCase().startsWith("ru") ? "ru" : "en";
+  });
+  const [selectedProject, setSelectedProject] = useState<string | null>(null);
+  const [sandbox, setSandbox] = useState(false);
+  const [models, setModels] = useState<string[]>([]);
+  const [environment, setEnvironment] = useState<EnvironmentCheck | null>(null);
+  const [status, setStatus] = useState("");
+  const [error, setError] = useState("");
+  const [draft, setDraft] = useState("");
+  const [running, setRunning] = useState(false);
+  const [runningSessionId, setRunningSessionId] = useState<string | null>(null);
+  const [clock, setClock] = useState(Date.now());
+  const [expandedActivities, setExpandedActivities] = useState<Record<string, boolean>>({});
+  const [view, setView] = useState<"chat" | "terminal">("chat");
+  const [terminalCommand, setTerminalCommand] = useState("");
+  const [terminalEntries, setTerminalEntries] = useState<Record<string, TerminalOutput[]>>({});
+  const [terminalRuns, setTerminalRuns] = useState<Record<string, string>>({});
+  const [nameDialog, setNameDialog] = useState<"project" | "file" | null>(null);
+  const [nameDraft, setNameDraft] = useState("");
+  const [openFile, setOpenFile] = useState<OpenFile | null>(null);
+  const [expandedFiles, setExpandedFiles] = useState(true);
+  const [dropActive, setDropActive] = useState(false);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateReady, setUpdateReady] = useState(false);
+  const chatScroll = useRef<HTMLDivElement>(null);
+  const stickToChatBottom = useRef(true);
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const terminalInput = useRef<HTMLInputElement>(null);
+  const terminalScroll = useRef<HTMLDivElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const project = state?.projects.find((item) => item.name === selectedProject) ?? null;
+  const session = activeSession(project);
+  const t = (key: TranslationKey, values?: Record<string, string | number>) => translate(language, key, values);
+  const diagnosticSuffix = (value?: string) => value ? `\n${localizeProbeDiagnostic(value, language)}` : "";
+  const languageControl = (
+    <div className="language-switch" role="group" aria-label={t("language")}>
+      <button type="button" className={language === "en" ? "selected" : ""} onClick={() => setLanguage("en")}>EN</button>
+      <button type="button" className={language === "ru" ? "selected" : ""} onClick={() => setLanguage("ru")}>RU</button>
+    </div>
+  );
+
+  useEffect(() => {
+    window.localStorage.setItem("opencode-manager-language", language);
+  }, [language]);
+
+  const refresh = useCallback(async () => {
+    const fresh = await window.opencode.getState();
+    setState(fresh);
+    setSandbox(fresh.sandbox);
+    if (selectedProject && !fresh.projects.some((item) => item.name === selectedProject)) {
+      setSelectedProject(null);
+    }
+  }, [selectedProject]);
+
+  useEffect(() => {
+    void window.opencode.getState().then((fresh) => {
+      setState(fresh);
+      setSandbox(fresh.sandbox);
+      if (fresh.workspacePath && fresh.gitBashInstalled) {
+        void window.opencode.checkEnvironment()
+          .then(setEnvironment)
+          .catch((reason: unknown) => setError(localizeError(reason instanceof Error ? reason.message : String(reason), language)));
+      }
+    }).catch((reason: unknown) => setError(localizeError(reason instanceof Error ? reason.message : String(reason), language)));
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = window.opencode.onOutput((event) => {
+      const { sessionId, text } = event;
+      setState((current) => {
+        if (!current) return current;
+        return {
+          ...current,
+          projects: current.projects.map((item) => {
+            if (item.name !== selectedProject) return item;
+            return {
+              ...item,
+              sessions: item.sessions.map((entry) => {
+                if (entry.id !== sessionId) return entry;
+                const messages = [...(entry.messages ?? [])];
+                const messageIndex = messages.length - 1;
+                const last = messages[messageIndex];
+                if (last?.role !== "assistant") return entry;
+                let activities = last.activities;
+                if (event.activity) {
+                  activities = [...(activities ?? [])];
+                  const activityIndex = activities.findIndex((activity) => activity.id === event.activity?.id);
+                  if (activityIndex < 0) activities.push(event.activity);
+                  else activities[activityIndex] = event.activity;
+                }
+                messages[messageIndex] = {
+                  ...last,
+                  content: text === undefined ? last.content : last.content + text,
+                  progress: event.progress ?? last.progress,
+                  status: event.status ?? last.status,
+                  durationMs: event.durationMs ?? last.durationMs,
+                  activities,
+                };
+                return { ...entry, messages };
+              }),
+            };
+          }),
+        };
+      });
+    });
+    return unsubscribe;
+  }, [selectedProject]);
+
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => setClock(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+
+  const appendTerminalEntry = useCallback((projectName: string, entry: TerminalOutput) => {
+    setTerminalEntries((current) => {
+      const entries = [...(current[projectName] ?? []), entry];
+      let total = entries.reduce((sum, item) => sum + item.text.length, 0);
+      while (total > 300_000 && entries.length > 1) {
+        total -= entries.shift()!.text.length;
+      }
+      return { ...current, [projectName]: entries };
+    });
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = window.opencode.onTerminalOutput((entry) => {
+      appendTerminalEntry(entry.projectName, entry);
+    });
+    return unsubscribe;
+  }, [appendTerminalEntry]);
+
+  useEffect(() => {
+    const unsubscribe = window.opencode.onUpdateStatus((message) => {
+      setStatus(localizeUpdateStatus(message, language));
+      setUpdateReady(message.includes("ready to install"));
+    });
+    return unsubscribe;
+  }, [language]);
+
+  useEffect(() => {
+    const element = chatScroll.current;
+    if (element && stickToChatBottom.current) {
+      element.scrollTo({ top: element.scrollHeight, behavior: "auto" });
+    }
+  }, [session?.messages]);
+
+  useEffect(() => {
+    if (view === "terminal") terminalScroll.current?.scrollTo({ top: terminalScroll.current.scrollHeight });
+  }, [terminalEntries, selectedProject, view]);
+
+  useEffect(() => {
+    if (!selectedProject || !state?.workspacePath || (sandbox && !environment?.sandbox)) {
+      setModels([]);
+      return;
+    }
+    let active = true;
+    setError("");
+    void window.opencode.getModels(selectedProject, sandbox).then((items) => {
+      if (active) setModels(items);
+    }).catch((reason: unknown) => {
+      if (active) {
+        setModels([]);
+        setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+      }
+    });
+    return () => { active = false; };
+  }, [selectedProject, state?.workspacePath, sandbox, environment?.sandbox, language]);
+
+  const runAction = async (action: () => Promise<unknown>) => {
+    setError("");
+    try {
+      await action();
+    } catch (reason) {
+      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+    }
+  };
+
+  const chooseWorkspace = async () => {
+    await runAction(async () => {
+      const directory = await window.opencode.chooseWorkspace();
+      if (!directory) return;
+      await refresh();
+      const checked = await window.opencode.checkEnvironment();
+      setEnvironment(checked);
+      if (!checked.opencode) throw new Error(t("openCodeMissingGitBash"));
+      if (sandbox && !checked.sandbox) {
+        throw new Error(`${t("sbxUnavailable")}${diagnosticSuffix(checked.sandboxDiagnostic)}`);
+      }
+      setSelectedProject(null);
+    });
+  };
+
+  const createProject = () => {
+    setError("");
+    setNameDraft("");
+    setNameDialog("project");
+  };
+
+  const createProjectWithName = async (name: string) => {
+    await runAction(async () => {
+      const created = await window.opencode.createProject(name);
+      const firstSession = await window.opencode.createSession(created.name);
+      setSelectedProject(created.name);
+      await refresh();
+      await window.opencode.selectSession(created.name, firstSession.id);
+    });
+  };
+
+  const openProject = async (name: string) => {
+    await runAction(async () => {
+      const opened = await window.opencode.openProject(name);
+      setSelectedProject(name);
+      setOpenFile(null);
+      if (opened.sessions.length === 0) {
+        const newSession = await window.opencode.createSession(name);
+        opened.sessions = [newSession];
+        opened.activeSessionId = newSession.id;
+      }
+      await refresh();
+    });
+  };
+
+  const newSession = async () => {
+    if (!project) return;
+    await runAction(async () => {
+      const created = await window.opencode.createSession(project.name);
+      await refresh();
+      setState((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) =>
+          item.name === project.name ? { ...item, activeSessionId: created.id } : item),
+      } : current);
+    });
+  };
+
+  const selectSession = async (id: string) => {
+    if (!project) return;
+    await runAction(async () => {
+      await window.opencode.selectSession(project.name, id);
+      setState((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) =>
+          item.name === project.name ? { ...item, activeSessionId: id } : item),
+      } : current);
+    });
+  };
+
+  const send = async () => {
+    const prompt = draft;
+    if (!project || !session || !prompt.trim() || running) return;
+    if (!environment?.opencode) {
+      setError(t("installOpenCodeRestart"));
+      return;
+    }
+    if (sandbox && !environment.sandbox) {
+      setError(`${t("sbxUnavailable")}${diagnosticSuffix(environment.sandboxDiagnostic)}`);
+      return;
+    }
+    setDraft("");
+    setClock(Date.now());
+    setRunning(true);
+    setRunningSessionId(session.id);
+    setError("");
+    setState((current) => current ? {
+      ...current,
+      projects: current.projects.map((item) => item.name === project.name ? {
+        ...item,
+        sessions: item.sessions.map((entry) => entry.id === session.id ? {
+          ...entry,
+          messages: [
+            ...(entry.messages ?? []),
+            { role: "user", content: prompt },
+            { role: "assistant", content: "", status: "running", progress: "launching", startedAt: Date.now(), activities: [] },
+          ],
+        } : entry),
+      } : item),
+    } : current);
+    try {
+      await window.opencode.sendPrompt(project.name, session.id, prompt, sandbox);
+      const fresh = await window.opencode.getState();
+      setState(fresh);
+    } catch (reason) {
+      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+    } finally {
+      setRunning(false);
+      setRunningSessionId(null);
+      textarea.current?.focus();
+    }
+  };
+
+  const stop = async () => {
+    if (runningSessionId) await window.opencode.cancelPrompt(runningSessionId);
+  };
+
+  const runTerminalCommand = async () => {
+    if (!project || !terminalCommand.trim() || terminalRuns[project.name]) return;
+    const command = terminalCommand;
+    const runId = crypto.randomUUID();
+    setTerminalCommand("");
+    setTerminalRuns((current) => ({ ...current, [project.name]: runId }));
+    setError("");
+    appendTerminalEntry(project.name, {
+      projectName: project.name,
+      runId,
+      text: `$ ${command}\n`,
+      stream: "command",
+    });
+    try {
+      const exitCode = await window.opencode.runTerminalCommand(project.name, runId, command);
+      appendTerminalEntry(project.name, {
+        projectName: project.name,
+        runId,
+        text: exitCode === null ? `${t("processStopped")}\n` : `${t("processExited", { code: exitCode })}\n`,
+        stream: "system",
+      });
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      appendTerminalEntry(project.name, {
+        projectName: project.name,
+        runId,
+        text: `${message}\n`,
+        stream: "stderr",
+      });
+      setError(localizeError(message, language));
+    } finally {
+      setTerminalRuns((current) => {
+        if (current[project.name] !== runId) return current;
+        const next = { ...current };
+        delete next[project.name];
+        return next;
+      });
+      terminalInput.current?.focus();
+    }
+  };
+
+  const stopTerminalCommand = async () => {
+    const runId = project ? terminalRuns[project.name] : undefined;
+    if (runId) await window.opencode.cancelTerminalCommand(runId);
+  };
+
+  const createFile = () => {
+    if (!project) return;
+    setError("");
+    setNameDraft("");
+    setNameDialog("file");
+  };
+
+  const createFileWithName = async (name: string) => {
+    if (!project) return;
+    await runAction(async () => {
+      const file = await window.opencode.createFile(project.name, name);
+      const content = await window.opencode.readFile(project.name, file.path);
+      setOpenFile({ ...file, ...content, dirty: false });
+      await refresh();
+    });
+  };
+
+  const submitNameDialog = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const name = nameDraft.trim();
+    if (!name || !nameDialog) return;
+    const kind = nameDialog;
+    setNameDialog(null);
+    if (kind === "project") await createProjectWithName(name);
+    else await createFileWithName(name);
+  };
+
+  const openEntry = async (entry: FileEntry) => {
+    if (!project || entry.directory) return;
+    await runAction(async () => {
+      const content = await window.opencode.readFile(project.name, entry.path);
+      setOpenFile({ path: entry.path, ...content, dirty: false });
+    });
+  };
+
+  const saveFile = async () => {
+    if (!project || !openFile?.editable) return;
+    await runAction(async () => {
+      await window.opencode.writeFile(project.name, openFile.path, openFile.content);
+      setOpenFile((current) => current ? { ...current, dirty: false } : current);
+      setStatus(t("fileSaved"));
+    });
+  };
+
+  const importFiles = async (files: File[]) => {
+    if (!project || !files.length) return;
+    await runAction(async () => {
+      const paths = window.opencode.droppedFilePaths(files);
+      await window.opencode.addDroppedFiles(project.name, paths);
+      await refresh();
+      setStatus(t("filesAdded", { count: paths.length }));
+    });
+  };
+
+  const toggleSandbox = async () => {
+    const next = !sandbox;
+    await runAction(async () => {
+      const checked = await window.opencode.checkEnvironment();
+      setEnvironment(checked);
+      if (!checked.opencode) throw new Error(t("openCodeMissingGitBash"));
+      if (next && !checked.sandbox) {
+        throw new Error(state?.sandboxPath
+          ? `${t("sbxExecutableFailed")}${diagnosticSuffix(checked.sandboxDiagnostic)}`
+          : `${t("sbxUnavailable")}${diagnosticSuffix(checked.sandboxDiagnostic)}`);
+      }
+      await window.opencode.setSandbox(next);
+      setSandbox(next);
+      setState((current) => current ? { ...current, sandbox: next } : current);
+    });
+  };
+
+  const chooseSandboxExecutable = async () => {
+    await runAction(async () => {
+      const selected = await window.opencode.chooseSandboxExecutable();
+      if (!selected) return;
+      const fresh = await window.opencode.getState();
+      setState(fresh);
+      const checked = await window.opencode.checkEnvironment();
+      setEnvironment(checked);
+      if (!checked.sandbox) {
+        throw new Error(`${t("sbxSelectedFileFailed")}${diagnosticSuffix(checked.sandboxDiagnostic)}`);
+      }
+      setStatus(t("sbxReady"));
+    });
+  };
+
+  const setModel = async (model: string) => {
+    if (!project) return;
+    await runAction(async () => {
+      await window.opencode.setModel(project.name, model);
+      setState((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) => item.name === project.name ? { ...item, model } : item),
+      } : current);
+    });
+  };
+
+  const checkEnvironment = async () => {
+    await runAction(async () => {
+      const checked = await window.opencode.checkEnvironment();
+      setEnvironment(checked);
+      if (!checked.opencode) throw new Error(t("openCodeMissingGitBash"));
+      if (sandbox && !checked.sandbox) {
+        throw new Error(state?.sandboxPath
+          ? `${t("sbxExecutableFailed")}${diagnosticSuffix(checked.sandboxDiagnostic)}`
+          : `${t("sbxUnavailable")}${diagnosticSuffix(checked.sandboxDiagnostic)}`);
+      }
+      setStatus(t("openCodeEnvironmentReady"));
+    });
+  };
+
+  const checkUpdates = async () => {
+    setUpdateBusy(true);
+    setStatus(t("updating"));
+    await runAction(async () => {
+      const result = await window.opencode.checkForUpdates();
+      setStatus(`${t("latestVersion")}: ${result.version}`);
+    });
+    setUpdateBusy(false);
+  };
+
+  const messages = useMemo(() => session?.messages ?? [], [session]);
+  const executionLabel = sandbox
+    ? environment === null ? t("modeChecking") : environment.sandbox ? t("modeActive") : t("modeUnavailable")
+    : t("modeLocal");
+  const executionStatusClass = sandbox
+    ? environment === null ? "checking" : environment.sandbox ? "sandbox" : "unavailable"
+    : "local";
+  const nameDialogContent = nameDialog && (
+    <div
+      className="name-dialog-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) setNameDialog(null);
+      }}
+    >
+      <form
+        className="name-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="name-dialog-title"
+        onSubmit={(event) => void submitNameDialog(event)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") setNameDialog(null);
+        }}
+      >
+        <div className="name-dialog-icon">{nameDialog === "project" ? <FolderPlus size={19} /> : <FilePlus2 size={19} />}</div>
+        <h2 id="name-dialog-title">{nameDialog === "project" ? t("createProject") : t("createFile")}</h2>
+        <p>{nameDialog === "project" ? t("createProjectDescription") : t("createFileDescription")}</p>
+        <label htmlFor="name-dialog-input">{nameDialog === "project" ? t("projectName") : t("fileName")}</label>
+        <input
+          id="name-dialog-input"
+          autoFocus
+          required
+          value={nameDraft}
+          onChange={(event) => setNameDraft(event.target.value)}
+          placeholder={nameDialog === "project" ? "my-project" : "notes.md"}
+          spellCheck={false}
+        />
+        <div className="name-dialog-actions">
+          <button type="button" className="secondary-button" onClick={() => setNameDialog(null)}>{t("cancel")}</button>
+          <button type="submit" className="primary-button" disabled={!nameDraft.trim()}>
+            {nameDialog === "project" ? t("createProject") : t("createFile")}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+
+  if (!state) return <div className="loading"><LoaderCircle className="spin" /> {t("loadingWorkspace")}</div>;
+
+  if (!state.workspacePath) {
+    return (
+      <main className="setup-shell">
+        <header className="setup-topbar">
+          <div className="brand"><div className="brand-mark small"><Terminal size={17} /></div><span>opencode<span className="brand-light"> manager</span></span></div>
+          <div className="setup-topbar-right">
+            {languageControl}
+            <button className="icon-button update-button" title={t("checkForUpdates")} onClick={checkUpdates} disabled={updateBusy}>
+              {updateBusy ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}
+              <span>v{state.version}</span>
+            </button>
+          </div>
+        </header>
+        <div className="setup-card">
+          <div className="brand-mark"><Terminal size={24} /></div>
+          <div className="eyebrow">{t("workspaceEyebrow")}</div>
+          <h1>{t("setupHeadingLineOne")}<br />{t("setupHeadingLineTwo")}</h1>
+          <p>{t("selectOpenCodeFolder")}</p>
+          <button className="primary-button setup-button" onClick={chooseWorkspace}>
+            {t("chooseFolder")} <ArrowUp size={16} />
+          </button>
+          <div className={`setup-note ${state.gitBashInstalled ? "ok" : "warning"}`}>
+            <span className="status-dot" />
+            {state.gitBashInstalled ? t("gitBashDetected") : t("gitBashMissing")}
+          </div>
+          {error && <div className="error-box">{error}</div>}
+        </div>
+        <div className="setup-decoration decoration-one" />
+        <div className="setup-decoration decoration-two" />
+      </main>
+    );
+  }
+
+  if (!selectedProject || !project) {
+    return (
+      <div className="app-shell">
+        <header className="topbar">
+          <div className="brand"><div className="brand-mark small"><Terminal size={17} /></div><span>opencode<span className="brand-light"> manager</span></span></div>
+          <div className="topbar-right">
+            {languageControl}
+            <span className={`environment-pill ${state.gitBashInstalled && environment?.opencode ? "good" : "bad"}`}>
+                <span className="status-dot" /> {!state.gitBashInstalled ? t("gitBashMissing") : !environment?.opencode ? t("openCodeNotFound") : t("openCodeReady")}
+            </span>
+            <button className="icon-button update-button" title={t("checkForUpdates")} onClick={checkUpdates} disabled={updateBusy}>
+              {updateBusy ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}
+              <span>v{state.version}</span>
+            </button>
+          </div>
+        </header>
+        <aside className="project-sidebar">
+          <div className="sidebar-heading"><span>{t("workspace")}</span><button className="plain-button" onClick={chooseWorkspace} title={t("changeProjectsFolder")}><Settings2 size={15} /></button></div>
+          <button className="workspace-location" onClick={chooseWorkspace}><Folder size={15} />{state.workspacePath}</button>
+          <div className="sidebar-section-title"><span>{t("projects")}</span><button className="plain-button" onClick={createProject} title={t("createProject")}><Plus size={16} /></button></div>
+          <div className="project-list">
+            {state.projects.map((item) => (
+              <button key={item.name} className="project-row" onClick={() => openProject(item.name)}>
+                <Folder size={16} /><span>{item.name}</span><ChevronRight size={14} className="row-chevron" />
+              </button>
+            ))}
+            {state.projects.length === 0 && <div className="empty-sidebar">{t("emptyProjects")}</div>}
+          </div>
+          <button className="new-project-button" onClick={createProject}><FolderPlus size={16} /> {t("newProject")}</button>
+          <div className="sidebar-bottom">
+            <div className={`execution-mode ${executionStatusClass}`}>
+              <span>{t("openCodeExecution")}</span>
+              <strong>{executionLabel}</strong>
+            </div>
+            <button className={`sandbox-toggle ${sandbox ? "checked" : ""}`} onClick={toggleSandbox} disabled={running}>
+              <span className="switch"><span /></span>
+              <span>{sandbox ? t("switchToLocal") : t("switchToSbx")}</span>
+            </button>
+            {!environment?.sandbox && <button className="sandbox-config" onClick={chooseSandboxExecutable} disabled={running}>{t("selectSbxExecutable")}</button>}
+            {!environment?.sandbox && environment?.sandboxDiagnostic && <details className="environment-details">
+              <summary>{t("sbxCheckDetails")}</summary><pre>{localizeProbeDiagnostic(environment.sandboxDiagnostic, language)}</pre>
+            </details>}
+            {!environment?.opencode && environment?.opencodeDiagnostic && <details className="environment-details">
+              <summary>{t("openCodeCheckDetails")}</summary><pre>{localizeProbeDiagnostic(environment.opencodeDiagnostic, language)}</pre>
+            </details>}
+            {!state.gitBashInstalled && <p className="mini-warning">{t("gitBashRequired")}</p>}
+          </div>
+        </aside>
+        <main className="welcome-main">
+          <div className="welcome-orbit"><div /><div /><div /><Terminal size={36} /></div>
+          <span className="eyebrow">{t("readyWhenYouAre")}</span>
+          <h1>{t("welcomeTitleLineOne")}<br /><em>{t("welcomeTitleLineTwo")}</em></h1>
+          <p>{t("welcomeDescription")}</p>
+          <button className="primary-button" onClick={createProject}><Plus size={17} /> {t("createProject")}</button>
+          <div className="local-note"><GitBranch size={14} /> {t("localWorkspace")} <span>·</span> {formatProjectCount(state.projects.length, language)}</div>
+        </main>
+        {nameDialogContent}
+        {error && <div className="toast error-toast">{error}<button onClick={() => setError("")}><X size={14} /></button></div>}
+        {status && <div className="toast status-toast">{status}{updateReady && <button className="restart-update" onClick={() => void window.opencode.installUpdate()}>{t("restartUpdate")}</button>}<button onClick={() => setStatus("")}><X size={14} /></button></div>}
+      </div>
+    );
+  }
+
+  const activeMessages: ChatMessage[] = messages;
+
+  return (
+    <div className={`app-shell project-mode ${dropActive ? "drop-active" : ""}`}
+      onDragOver={(event) => { event.preventDefault(); setDropActive(true); }}
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropActive(false);
+      }}
+      onDrop={(event) => {
+        event.preventDefault();
+        setDropActive(false);
+        void importFiles(Array.from(event.dataTransfer.files));
+      }}>
+      <header className="topbar">
+        <div className="brand"><div className="brand-mark small"><Terminal size={17} /></div><span>opencode<span className="brand-light"> manager</span></span></div>
+        <div className="breadcrumb"><button onClick={() => { setSelectedProject(null); setOpenFile(null); }}><ArrowLeft size={15} /> {t("projects")}</button><ChevronRight size={14} /><strong>{project.name}</strong></div>
+        <div className="topbar-right">
+          {languageControl}
+          <span className={`environment-pill ${state.gitBashInstalled && environment?.opencode ? "good" : "bad"}`}><span className="status-dot" /> {!state.gitBashInstalled ? t("gitBashMissing") : !environment?.opencode ? t("openCodeNotFound") : t("openCodeReady")}</span>
+          <button className="icon-button update-button" title={t("checkForUpdates")} onClick={checkUpdates} disabled={updateBusy}>
+            {updateBusy ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}<span>v{state.version}</span>
+          </button>
+        </div>
+      </header>
+      <aside className="project-sidebar">
+        <div className="sidebar-heading"><span>{t("projects")}</span><button className="plain-button" onClick={createProject} title={t("createProject")}><Plus size={16} /></button></div>
+        <div className="project-list">
+          {state.projects.map((item) => (
+            <button key={item.name} className={`project-row ${item.name === project.name ? "selected" : ""}`} onClick={() => openProject(item.name)}>
+              <Folder size={16} /><span>{item.name}</span><ChevronRight size={14} className="row-chevron" />
+            </button>
+          ))}
+        </div>
+        <div className="sidebar-section-title session-heading"><span>{t("sessions")}</span><button className="plain-button" onClick={newSession} title={t("newSession")}><Plus size={16} /></button></div>
+        <div className="session-list">
+          {project.sessions.map((item) => (
+            <button key={item.id} className={`session-row ${item.id === session?.id ? "selected" : ""}`} onClick={() => selectSession(item.id)}>
+              <MessageSquarePlus size={15} /><span>{item.title}</span>
+            </button>
+          ))}
+        </div>
+        <div className="sidebar-bottom">
+          <div className={`execution-mode ${executionStatusClass}`}>
+            <span>{t("openCodeExecution")}</span>
+            <strong>{executionLabel}</strong>
+          </div>
+          <button className={`sandbox-toggle ${sandbox ? "checked" : ""}`} onClick={toggleSandbox} disabled={running}>
+            <span className="switch"><span /></span><span>{sandbox ? t("switchToLocal") : t("switchToSbx")}</span>
+          </button>
+          {!environment?.sandbox && <button className="sandbox-config" onClick={chooseSandboxExecutable} disabled={running}>{t("selectSbxExecutable")}</button>}
+          {!environment?.sandbox && environment?.sandboxDiagnostic && <details className="environment-details">
+            <summary>{t("sbxCheckDetails")}</summary><pre>{localizeProbeDiagnostic(environment.sandboxDiagnostic, language)}</pre>
+          </details>}
+          {!environment?.opencode && environment?.opencodeDiagnostic && <details className="environment-details">
+            <summary>{t("openCodeCheckDetails")}</summary><pre>{localizeProbeDiagnostic(environment.opencodeDiagnostic, language)}</pre>
+          </details>}
+          <button className="workspace-link" onClick={chooseWorkspace}><Settings2 size={14} /> {t("projectsFolder")}</button>
+        </div>
+      </aside>
+      <section className="files-panel">
+        <div className="panel-title"><span>{t("projectFiles")}</span><button className="plain-button" onClick={createFile} title={t("createFile")}><FilePlus2 size={15} /></button></div>
+        <button className="file-root" onClick={() => setExpandedFiles(!expandedFiles)}>
+          {expandedFiles ? <ChevronDown size={14} /> : <ChevronRight size={14} />}<Folder size={15} />{project.name}
+        </button>
+        {expandedFiles && <div className="file-list">
+          {project.files.map((entry) => (
+            <button key={entry.path} className={`file-row ${openFile?.path === entry.path ? "selected" : ""}`} onClick={() => void openEntry(entry)}>
+              {entry.directory ? <Folder size={14} /> : <span className={`file-icon ${entry.name.endsWith(".md") ? "markdown" : ""}`}>{entry.name.split(".").pop()?.slice(0, 3).toUpperCase()}</span>}
+              <span>{entry.name}</span>
+            </button>
+          ))}
+          {project.files.length === 0 && <p className="empty-files">{t("noFilesYet")}</p>}
+        </div>}
+        <button className="file-add-button" onClick={createFile}><Plus size={15} /> {t("newFile")}</button>
+      </section>
+      <main className="work-area">
+        <div className="work-toolbar">
+          <div className="toolbar-context"><span className="context-dot" />{session?.title ?? t("newSession")}</div>
+          <div className="view-switch">
+            <button className={view === "chat" ? "selected" : ""} onClick={() => setView("chat")}><MessageSquareText size={14} /> {t("chat")}</button>
+            <button className={view === "terminal" ? "selected" : ""} onClick={() => setView("terminal")}><Terminal size={14} /> {t("terminal")}</button>
+          </div>
+          <span className={`execution-indicator ${executionStatusClass}`} title={sandbox && !environment?.sandbox ? t("executionModeWarning") : undefined}>
+            <span />{executionLabel}
+          </span>
+          <div className="toolbar-controls">
+            {view === "chat" && <>
+              <label className="model-select">
+                <span>{t("model")}</span>
+                <select value={project.model} onChange={(event) => void setModel(event.target.value)} aria-label={t("selectModel")}>
+                  <option value="">{t("defaultModel")}</option>
+                  {models.map((model) => <option key={model} value={model}>{model}</option>)}
+                </select>
+                <ChevronDown size={13} />
+              </label>
+              <button className="icon-button" title={t("newSession")} onClick={newSession}><MessageSquarePlus size={16} /></button>
+            </>}
+            <button className="icon-button" title={t("checkOpenCodeAndSbx")} onClick={checkEnvironment}><RefreshCw size={15} /></button>
+          </div>
+        </div>
+        {view === "chat" ? <div
+          className="chat-scroll"
+          ref={chatScroll}
+          onScroll={() => {
+            const element = chatScroll.current;
+            if (element) {
+              stickToChatBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80;
+            }
+          }}
+        >
+          {!activeMessages.length ? (
+            <div className="chat-empty">
+              <div className="chat-empty-icon"><Terminal size={23} /></div>
+              <span className="eyebrow">{t("readyWhenYouAre")}</span>
+              <h2>{t("startWithPrompt")}</h2>
+              <p>{t("runningInProject")} <strong>{project.name}</strong>.<br />{t("addContextByDrop")}</p>
+              <div className="prompt-suggestion" onClick={() => setDraft(t("promptSuggestion"))}>
+                <span>↳</span> {t("promptSuggestion")}
+              </div>
+            </div>
+          ) : (
+            <div className="messages">
+              {activeMessages.map((message, index) => (
+                <article key={`${index}-${message.role}`} className={`message ${message.role}`}>
+                  <div className="message-avatar">{message.role === "user" ? "Y" : <Terminal size={14} />}</div>
+                  <div className="message-body">
+                    <div className="message-label">{message.role === "user" ? t("you") : t("openCode")}</div>
+                    <pre>{message.content}</pre>
+                    {message.role === "assistant" && message.status && (() => {
+                      const elapsed = message.durationMs ?? (message.startedAt ? Math.max(0, clock - message.startedAt) : undefined);
+                      const hasOpenCodeActivity = message.activities?.some((activity) =>
+                        activity.id !== "launcher" && !activity.id.startsWith("stderr-"));
+                      const noOutput = !hasOpenCodeActivity && !message.content;
+                      const latestActivity = message.activities?.[message.activities.length - 1];
+                      const progress = message.status === "running" && noOutput && elapsed !== undefined && elapsed > 30_000
+                        ? t("noResponseYet")
+                        : message.progress === "launching" && (elapsed ?? 0) < 10_000
+                          ? t("startingOpenCode")
+                          : message.progress === "working"
+                            ? latestActivity?.title === "Thinking" ? t("thinking")
+                              : latestActivity?.title === "Step complete" ? t("stepComplete")
+                                : latestActivity?.title === "OpenCode error" ? t("openCodeError")
+                                  : latestActivity?.title === "OpenCode CLI" ? t("openCodeCli")
+                                    : latestActivity?.title === "Git Bash" ? t("gitBashLabel")
+                                    : latestActivity?.title.startsWith("OpenCode event: ")
+                                      ? t("openCodeEvent", { type: latestActivity.title.slice("OpenCode event: ".length) })
+                                      : latestActivity?.title ?? t("working")
+                            : t("waitingForOutput");
+                      const statusLabel = message.status === "running"
+                        ? progress
+                        : message.status === "completed" ? t("responseComplete")
+                          : message.status === "cancelled" ? t("stopped")
+                            : t("runFailed");
+                      const activityKey = `${session?.id ?? ""}-${index}`;
+                      const expanded = expandedActivities[activityKey] ?? message.status === "running";
+                      return (
+                        <>
+                          <div className={`message-progress ${message.status}`}>
+                            {message.status === "running" && <LoaderCircle className="spin" size={13} />}
+                            <span>{statusLabel}</span>
+                            {elapsed !== undefined && <time>{formatDuration(elapsed, language)}</time>}
+                          </div>
+                          {!!message.activities?.length && (
+                            <div className="activity-panel">
+                              <button
+                                className="activity-toggle"
+                                aria-expanded={expanded}
+                                onClick={() => setExpandedActivities((current) => ({ ...current, [activityKey]: !expanded }))}
+                              >
+                                {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                                <span>{t("activity")}</span>
+                                <span className="activity-count">{t("stepCount", { count: message.activities.length })}</span>
+                              </button>
+                              {expanded && <div className="activity-list">
+                                {message.activities.map((activity) => (
+                                  <div key={activity.id} className={`activity-row ${activity.status}`}>
+                                    <span className="activity-state-dot" />
+                                    <div>
+                                      <strong>{activity.title === "Thinking" ? t("thinking")
+                                        : activity.title === "Step complete" ? t("stepComplete")
+                                          : activity.title === "OpenCode error" ? t("openCodeError")
+                                            : activity.title === "OpenCode CLI" ? t("openCodeCli")
+                                              : activity.title === "Git Bash" ? t("gitBashLabel")
+                                              : activity.title.startsWith("OpenCode event: ")
+                                                ? t("openCodeEvent", { type: activity.title.slice("OpenCode event: ".length) })
+                                                : activity.title}</strong>
+                                      {activity.detail && <p>{activity.detail}</p>}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>}
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </div> : (
+          <section className="terminal-view">
+            <div className="terminal-meta">
+              <span className="terminal-bash"><span className="status-dot" /> {t("gitBashLabel")}</span>
+              <code>{state.workspacePath.replace(/[\\/]+$/, "")}\\{project.name}</code>
+              <span>{t("projectDirectory")}</span>
+            </div>
+            <div className="terminal-output" ref={terminalScroll}>
+              {(terminalEntries[project.name] ?? []).length === 0 ? (
+                <div className="terminal-welcome">
+                  {!state.gitBashInstalled
+                      ? <>{t("gitBashNotInstalledTerminal")}</>
+                      : <>{t("gitBashTerminalEmpty")}<br />{t("exampleCommand")} <button onClick={() => { setTerminalCommand("git status"); terminalInput.current?.focus(); }}>git status</button></>}
+                </div>
+              ) : (terminalEntries[project.name] ?? []).map((entry, index) => (
+                <pre key={`${entry.runId}-${index}`} className={`terminal-line ${entry.stream}`}>{entry.text}</pre>
+              ))}
+            </div>
+            <form className="terminal-command" onSubmit={(event) => { event.preventDefault(); void runTerminalCommand(); }}>
+              <span className="terminal-prompt">$</span>
+              <input
+                ref={terminalInput}
+                value={terminalCommand}
+                onChange={(event) => setTerminalCommand(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape" && terminalRuns[project.name]) void stopTerminalCommand();
+                }}
+                placeholder={t("terminalPlaceholder")}
+                disabled={!state.gitBashInstalled}
+                readOnly={Boolean(terminalRuns[project.name])}
+              />
+              {terminalRuns[project.name] ? (
+                <button type="button" className="terminal-stop" onClick={() => void stopTerminalCommand()} title={t("stopCommand")}><Square size={13} fill="currentColor" /> {t("stop")}</button>
+              ) : (
+                <button type="submit" className="terminal-run" disabled={!terminalCommand.trim() || !state.gitBashInstalled} title={t("runCommand")}><Send size={14} /> {t("run")}</button>
+              )}
+            </form>
+            <div className="terminal-caption">{t("terminalLimit")}</div>
+          </section>
+        )}
+        {view === "chat" && error && <div className="inline-error"><span>{error}</span><button onClick={() => setError("")}><X size={14} /></button></div>}
+        {view === "chat" && <div className="composer-wrap">
+          {dropActive && <div className="drop-overlay"><Paperclip size={19} /> {t("dropFiles")} {project.name}</div>}
+          <div className="composer">
+            <textarea
+              ref={textarea}
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && running) void stop();
+                if (event.key === "Enter" && !event.shiftKey) {
+                  event.preventDefault();
+                  void send();
+                }
+              }}
+              onPaste={(event) => {
+                const files = Array.from(event.clipboardData.files);
+                if (files.length) void importFiles(files);
+              }}
+              placeholder={t("messageOpenCode")}
+              rows={3}
+              disabled={!state.gitBashInstalled || !environment?.opencode || (sandbox && !environment.sandbox)}
+            />
+            <div className="composer-footer">
+              <div className="composer-hints">
+                  <button className="attach-button" onClick={() => fileInput.current?.click()} title={t("addFiles")}><Paperclip size={15} /></button>
+                <input ref={fileInput} type="file" multiple hidden onChange={(event) => {
+                  void importFiles(Array.from(event.target.files ?? []));
+                  event.target.value = "";
+                }} />
+                <span>Shift</span><span>+</span><kbd>Enter</kbd><span>{t("forNewLine")}</span><kbd>Enter</kbd><span>{t("toSend")}</span>
+              </div>
+              <button className={`send-button ${running ? "stop" : ""}`} onClick={running ? stop : send} disabled={!running && (!draft.trim() || !state.gitBashInstalled)} title={running ? t("stopEscape") : t("sendPrompt")}>
+                {running ? <Square size={15} fill="currentColor" /> : <Send size={16} />}
+              </button>
+            </div>
+          </div>
+          <div className="composer-caption">{t("reviewGeneratedChanges")}</div>
+        </div>}
+      </main>
+      {openFile && (
+        <section className="editor-panel">
+          <div className="editor-toolbar">
+            <div className="editor-name"><span className="file-icon markdown">{openFile.path.split(".").pop()?.slice(0, 3).toUpperCase()}</span>{openFile.path}{openFile.dirty && <span className="dirty-dot" />}</div>
+            <div className="editor-actions">
+              {openFile.editable && <button className="save-button" onClick={saveFile} disabled={!openFile.dirty}><Save size={14} /> {t("save")}</button>}
+              <button className="plain-button" onClick={() => setOpenFile(null)} title={t("closeFile")}><X size={16} /></button>
+            </div>
+          </div>
+          {openFile.editable ? (
+            <textarea className="file-editor" spellCheck={false} value={openFile.content} onChange={(event) => setOpenFile({ ...openFile, content: event.target.value, dirty: true })} />
+          ) : (
+            <div className="unsupported-file"><FilePlus2 size={22} /><strong>{t("unsupportedPreview")}</strong><span>{t("unsupportedFileDescription")}</span></div>
+          )}
+        </section>
+      )}
+      {dropActive && <div className="drop-catcher"><ArrowDown size={20} /> {t("dropFilesProject")}</div>}
+      {nameDialogContent}
+      {status && <div className="toast status-toast">{status}{updateReady && <button className="restart-update" onClick={() => void window.opencode.installUpdate()}>{t("restartUpdate")}</button>}<button onClick={() => setStatus("")}><X size={14} /></button></div>}
+      {error && <div className="toast error-toast">{error}<button onClick={() => setError("")}><X size={14} /></button></div>}
+    </div>
+  );
+}
