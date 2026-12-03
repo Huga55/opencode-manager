@@ -16,6 +16,8 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("session:delete", project, sessionId),
   createFile: (project: string, name: string) =>
     ipcRenderer.invoke("file:create", project, name),
+  listDirectory: (project: string, path: string) =>
+    ipcRenderer.invoke("file:list-directory", project, path),
   readFile: (project: string, path: string) =>
     ipcRenderer.invoke("file:read", project, path),
   writeFile: (project: string, path: string, content: string) =>

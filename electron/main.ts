@@ -422,6 +422,25 @@ ipcMain.handle("project:open", async (_event, name: string) => {
   return { ...project, files: await getEntries(projectPath(state.workspacePath, name)) };
 });
 
+ipcMain.handle("file:list-directory", async (_event, projectName: string, relative: string) => {
+  const state = await loadState();
+  if (!state.projects.some((project) => project.name === projectName)) throw new Error("Project not found.");
+  const root = projectPath(state.workspacePath, projectName);
+  const location = safeFilePath(root, relative);
+  const [rootRealPath, locationRealPath, info] = await Promise.all([
+    realpath(root),
+    realpath(location),
+    stat(location),
+  ]);
+  const relativeToRoot = path.relative(rootRealPath, locationRealPath);
+  if (relativeToRoot === ".." || relativeToRoot.startsWith(`..${path.sep}`) || path.isAbsolute(relativeToRoot)) {
+    throw new Error("File path is outside the project.");
+  }
+  if (!info.isDirectory()) throw new Error("This item is not a folder.");
+  const relativeDirectory = path.relative(root, location).split(path.sep).join("/");
+  return getEntries(locationRealPath, relativeDirectory);
+});
+
 ipcMain.handle("session:create", async (_event, projectName: string) => {
   const state = await loadState();
   const project = state.projects.find((item) => item.name === projectName);

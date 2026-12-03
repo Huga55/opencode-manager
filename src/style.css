@@ -115,7 +115,14 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .file-root { display: flex; align-items: center; gap: 7px; padding: 6px 7px; border: 0; color: #c1c5cb; background: none; font-size: 10px; text-align: left; cursor: pointer; }
 .file-root svg:nth-child(2) { color: #a3ac8e; }
 .file-list { padding-left: 9px; }
-.file-row { gap: 7px; padding: 6px; color: #969ca6; font-size: 10px; }
+.file-tree-branch, .file-tree-children { min-width: 0; }
+.file-tree-children { display: flex; flex-direction: column; gap: 2px; }
+.file-row { min-width: 0; gap: 5px; padding: 6px; color: #969ca6; font-size: 10px; }
+.file-row > svg, .file-tree-caret-spacer { flex: 0 0 13px; }
+.file-row > svg { color: #9097a1; }
+.file-row.file-directory > svg:nth-child(2) { color: #a3ac8e; }
+.file-tree-caret-spacer { width: 13px; height: 13px; }
+.file-tree-name { min-width: 0; flex: 1; }
 .file-icon { width: 19px; height: 19px; flex: 0 0 19px; display: grid; place-items: center; border-radius: 4px; color: #aeb7c6; background: #252a32; font-family: var(--mono); font-size: 7px; }
 .file-icon.markdown { color: #a7c7ed; background: #202a37; }
 .empty-files { padding: 11px 7px; color: #626873; font-size: 10px; line-height: 1.7; }

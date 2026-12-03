@@ -8,6 +8,7 @@ import {
   ChevronRight,
   FilePlus2,
   Folder,
+  FolderOpen,
   FolderPlus,
   GitBranch,
   LoaderCircle,
@@ -35,6 +36,10 @@ type DeleteDialog = { kind: "session"; sessionId: string; name: string } | { kin
 
 function activeSession(project: Project | null) {
   return project?.sessions.find((session) => session.id === project.activeSessionId) ?? null;
+}
+
+function directoryCacheKey(projectName: string, directoryPath: string) {
+  return JSON.stringify([projectName, directoryPath]);
 }
 
 function formatDuration(durationMs: number, language: Language) {
@@ -83,6 +88,9 @@ export default function App() {
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialog | null>(null);
   const [openFile, setOpenFile] = useState<OpenFile | null>(null);
   const [expandedFiles, setExpandedFiles] = useState(true);
+  const [expandedDirectories, setExpandedDirectories] = useState<Record<string, boolean>>({});
+  const [directoryEntries, setDirectoryEntries] = useState<Record<string, FileEntry[]>>({});
+  const [loadingDirectories, setLoadingDirectories] = useState<Record<string, boolean>>({});
   const [dropActive, setDropActive] = useState(false);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateReady, setUpdateReady] = useState(false);
@@ -509,6 +517,25 @@ export default function App() {
       const file = await window.opencode.createFile(project.name, name);
       const content = await window.opencode.readFile(project.name, file.path);
       setOpenFile({ ...file, ...content, dirty: false });
+      const pathSegments = file.path.split("/");
+      if (pathSegments.length > 1) {
+        const parentKey = directoryCacheKey(project.name, pathSegments.slice(0, -1).join("/"));
+        setDirectoryEntries((current) => {
+          const entries = current[parentKey];
+          if (!entries) return current;
+          const nextEntry: FileEntry = {
+            name: pathSegments[pathSegments.length - 1],
+            path: file.path,
+            directory: false,
+          };
+          return {
+            ...current,
+            [parentKey]: [...entries, nextEntry].sort(
+              (a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name),
+            ),
+          };
+        });
+      }
       await refresh();
     });
   };
@@ -531,6 +558,27 @@ export default function App() {
     });
   };
 
+  const toggleDirectory = async (entry: FileEntry) => {
+    if (!project || !entry.directory) return;
+    const key = directoryCacheKey(project.name, entry.path);
+    if (expandedDirectories[key]) {
+      setExpandedDirectories((current) => ({ ...current, [key]: false }));
+      return;
+    }
+    setExpandedDirectories((current) => ({ ...current, [key]: true }));
+    if (directoryEntries[key] || loadingDirectories[key]) return;
+
+    setLoadingDirectories((current) => ({ ...current, [key]: true }));
+    let loaded = false;
+    await runAction(async () => {
+      const entries = await window.opencode.listDirectory(project.name, entry.path);
+      setDirectoryEntries((current) => ({ ...current, [key]: entries }));
+      loaded = true;
+    });
+    setLoadingDirectories((current) => ({ ...current, [key]: false }));
+    if (!loaded) setExpandedDirectories((current) => ({ ...current, [key]: false }));
+  };
+
   const saveFile = async () => {
     if (!project || !openFile?.editable) return;
     await runAction(async () => {
@@ -546,6 +594,9 @@ export default function App() {
     await runAction(async () => {
       await window.opencode.deleteFile(project.name, relativePath);
       setOpenFile(null);
+      setDirectoryEntries((current) => Object.fromEntries(
+        Object.entries(current).map(([key, entries]) => [key, entries.filter((entry) => entry.path !== relativePath)]),
+      ));
       await refresh();
     });
   };
@@ -898,6 +949,44 @@ export default function App() {
     );
   }
 
+  const renderFileEntry = (entry: FileEntry, depth: number) => {
+    const cacheKey = directoryCacheKey(project.name, entry.path);
+    const isExpanded = expandedDirectories[cacheKey] ?? false;
+    const children = directoryEntries[cacheKey];
+    const isLoading = loadingDirectories[cacheKey] ?? false;
+    return (
+      <div className="file-tree-branch" key={entry.path}>
+        <button
+          type="button"
+          className={`file-row ${entry.directory ? "file-directory" : ""} ${openFile?.path === entry.path ? "selected" : ""}`}
+          style={{ paddingLeft: `${6 + Math.min(depth, 5) * 11}px` }}
+          title={entry.path}
+          aria-expanded={entry.directory ? isExpanded : undefined}
+          onClick={() => entry.directory ? void toggleDirectory(entry) : void openEntry(entry)}
+        >
+          {entry.directory
+            ? isLoading
+              ? <LoaderCircle className="spin" size={13} />
+              : isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />
+            : <span className="file-tree-caret-spacer" aria-hidden="true" />}
+          {entry.directory
+            ? isExpanded ? <FolderOpen size={14} /> : <Folder size={14} />
+            : <span className={`file-icon ${entry.name.endsWith(".md") ? "markdown" : ""}`}>{entry.name.split(".").pop()?.slice(0, 3).toUpperCase()}</span>}
+          <span className="file-tree-name">{entry.name}</span>
+        </button>
+        {entry.directory && isExpanded && (
+          <div className="file-tree-children" role="group">
+            {isLoading
+              ? <p className="empty-files">{t("loadingFiles")}</p>
+              : children?.length
+                ? children.map((child) => renderFileEntry(child, depth + 1))
+                : children ? <p className="empty-files">{t("emptyFolder")}</p> : null}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   const activeMessages: ChatMessage[] = messages;
 
   return (
@@ -975,12 +1064,7 @@ export default function App() {
           {expandedFiles ? <ChevronDown size={14} /> : <ChevronRight size={14} />}<Folder size={15} />{project.name}
         </button>
         {expandedFiles && <div className="file-list">
-          {project.files.map((entry) => (
-            <button key={entry.path} className={`file-row ${openFile?.path === entry.path ? "selected" : ""}`} onClick={() => void openEntry(entry)}>
-              {entry.directory ? <Folder size={14} /> : <span className={`file-icon ${entry.name.endsWith(".md") ? "markdown" : ""}`}>{entry.name.split(".").pop()?.slice(0, 3).toUpperCase()}</span>}
-              <span>{entry.name}</span>
-            </button>
-          ))}
+          {project.files.map((entry) => renderFileEntry(entry, 0))}
           {project.files.length === 0 && <p className="empty-files">{t("noFilesYet")}</p>}
         </div>}
         <button className="file-add-button" onClick={createFile}><Plus size={15} /> {t("newFile")}</button>

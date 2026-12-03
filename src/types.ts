@@ -72,6 +72,7 @@ export type OpenCodeBridge = {
   selectSession: (project: string, sessionId: string) => Promise<void>;
   deleteSession: (project: string, sessionId: string) => Promise<void>;
   createFile: (project: string, name: string) => Promise<{ path: string; content: string }>;
+  listDirectory: (project: string, path: string) => Promise<FileEntry[]>;
   readFile: (project: string, path: string) => Promise<{ editable: boolean; content: string }>;
   writeFile: (project: string, path: string, content: string) => Promise<void>;
   deleteFile: (project: string, path: string) => Promise<void>;
