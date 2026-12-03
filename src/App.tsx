@@ -21,12 +21,14 @@ import {
   Settings2,
   Square,
   Terminal,
+  Trash2,
   X,
 } from "lucide-react";
 import type { AppState, ChatMessage, EnvironmentCheck, FileEntry, Project, TerminalOutput } from "./types";
 import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
 
 type OpenFile = { path: string; content: string; editable: boolean; dirty: boolean };
+type DeleteDialog = { kind: "session"; sessionId: string; name: string } | { kind: "file"; path: string };
 
 function activeSession(project: Project | null) {
   return project?.sessions.find((session) => session.id === project.activeSessionId) ?? null;
@@ -75,6 +77,7 @@ export default function App() {
   const [terminalRuns, setTerminalRuns] = useState<Record<string, string>>({});
   const [nameDialog, setNameDialog] = useState<"project" | "file" | null>(null);
   const [nameDraft, setNameDraft] = useState("");
+  const [deleteDialog, setDeleteDialog] = useState<DeleteDialog | null>(null);
   const [openFile, setOpenFile] = useState<OpenFile | null>(null);
   const [expandedFiles, setExpandedFiles] = useState(true);
   const [dropActive, setDropActive] = useState(false);
@@ -304,6 +307,15 @@ export default function App() {
     });
   };
 
+  const deleteSession = async (sessionId: string) => {
+    if (!project) return;
+    setDeleteDialog(null);
+    await runAction(async () => {
+      await window.opencode.deleteSession(project.name, sessionId);
+      await refresh();
+    });
+  };
+
   const send = async () => {
     const prompt = draft;
     if (!project || !session || !prompt.trim() || running) return;
@@ -441,6 +453,16 @@ export default function App() {
     });
   };
 
+  const deleteFile = async (relativePath: string) => {
+    if (!project) return;
+    setDeleteDialog(null);
+    await runAction(async () => {
+      await window.opencode.deleteFile(project.name, relativePath);
+      setOpenFile(null);
+      await refresh();
+    });
+  };
+
   const importFiles = async (files: File[]) => {
     if (!project || !files.length) return;
     await runAction(async () => {
@@ -562,6 +584,45 @@ export default function App() {
           </button>
         </div>
       </form>
+    </div>
+  );
+  const deleteDialogContent = deleteDialog && project && (
+    <div
+      className="name-dialog-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) setDeleteDialog(null);
+      }}
+    >
+      <section
+        className="name-dialog"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="delete-dialog-title"
+        aria-describedby="delete-dialog-description"
+        onKeyDown={(event) => {
+          if (event.key === "Escape") setDeleteDialog(null);
+        }}
+      >
+        <div className="name-dialog-icon danger-dialog-icon"><Trash2 size={19} /></div>
+        <h2 id="delete-dialog-title">{t(deleteDialog.kind === "session" ? "confirmDeleteSessionTitle" : "confirmDeleteFileTitle")}</h2>
+        <p id="delete-dialog-description">
+          {deleteDialog.kind === "session"
+            ? t("confirmDeleteSessionDescription", { name: deleteDialog.name })
+            : t("confirmDeleteFileDescription", { file: deleteDialog.path, project: project.name })}
+        </p>
+        <div className="name-dialog-actions">
+          <button type="button" className="secondary-button" onClick={() => setDeleteDialog(null)}>{t("cancel")}</button>
+          <button
+            type="button"
+            className="danger-button"
+            onClick={() => void (deleteDialog.kind === "session"
+              ? deleteSession(deleteDialog.sessionId)
+              : deleteFile(deleteDialog.path))}
+          >
+            <Trash2 size={13} /> {t("delete")}
+          </button>
+        </div>
+      </section>
     </div>
   );
 
@@ -699,9 +760,20 @@ export default function App() {
         <div className="sidebar-section-title session-heading"><span>{t("sessions")}</span><button className="plain-button" onClick={newSession} title={t("newSession")}><Plus size={16} /></button></div>
         <div className="session-list">
           {project.sessions.map((item) => (
-            <button key={item.id} className={`session-row ${item.id === session?.id ? "selected" : ""}`} onClick={() => selectSession(item.id)}>
-              <MessageSquarePlus size={15} /><span>{item.title}</span>
-            </button>
+            <div key={item.id} className="session-row-item">
+              <button className={`session-row ${item.id === session?.id ? "selected" : ""}`} onClick={() => selectSession(item.id)}>
+                <MessageSquarePlus size={15} /><span>{item.title}</span>
+              </button>
+              <button
+                className="session-delete-button"
+                title={t(runningSessionId === item.id ? "runningSessionDeleteError" : "deleteSession")}
+                aria-label={`${t("deleteSession")}: ${item.title}`}
+                disabled={runningSessionId === item.id}
+                onClick={() => setDeleteDialog({ kind: "session", sessionId: item.id, name: item.title })}
+              >
+                <Trash2 size={13} />
+              </button>
+            </div>
           ))}
         </div>
         <div className="sidebar-bottom">
@@ -754,6 +826,7 @@ export default function App() {
                 <span>{t("model")}</span>
                 <select value={project.model} onChange={(event) => void setModel(event.target.value)} aria-label={t("selectModel")}>
                   <option value="">{t("defaultModel")}</option>
+                  {project.model && !models.includes(project.model) && <option value={project.model}>{project.model}</option>}
                   {models.map((model) => <option key={model} value={model}>{model}</option>)}
                 </select>
                 <ChevronDown size={13} />
@@ -950,6 +1023,14 @@ export default function App() {
             <div className="editor-toolbar">
               <div className="editor-name"><span className="file-icon markdown">{openFile.path.split(".").pop()?.slice(0, 3).toUpperCase()}</span>{openFile.path}{openFile.dirty && <span className="dirty-dot" />}</div>
               <div className="editor-actions">
+                <button
+                  className="delete-file-button"
+                  title={t("deleteFile")}
+                  aria-label={t("deleteFile")}
+                  onClick={() => setDeleteDialog({ kind: "file", path: openFile.path })}
+                >
+                  <Trash2 size={14} /> {t("delete")}
+                </button>
                 {openFile.editable && <button className="save-button" onClick={saveFile} disabled={!openFile.dirty}><Save size={14} /> {t("save")}</button>}
                 <button className="plain-button" onClick={() => setOpenFile(null)} title={t("closeFile")}><X size={16} /></button>
               </div>
@@ -964,6 +1045,7 @@ export default function App() {
       )}
       {dropActive && <div className="drop-catcher"><ArrowDown size={20} /> {t("dropFilesProject")}</div>}
       {nameDialogContent}
+      {deleteDialogContent}
       {status && <div className="toast status-toast">{status}{updateReady && <button className="restart-update" onClick={() => void window.opencode.installUpdate()}>{t("restartUpdate")}</button>}<button onClick={() => setStatus("")}><X size={14} /></button></div>}
       {error && <div className="toast error-toast">{error}<button onClick={() => setError("")}><X size={14} /></button></div>}
     </div>

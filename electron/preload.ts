@@ -11,12 +11,16 @@ contextBridge.exposeInMainWorld("opencode", {
   createSession: (project: string) => ipcRenderer.invoke("session:create", project),
   selectSession: (project: string, sessionId: string) =>
     ipcRenderer.invoke("session:select", project, sessionId),
+  deleteSession: (project: string, sessionId: string) =>
+    ipcRenderer.invoke("session:delete", project, sessionId),
   createFile: (project: string, name: string) =>
     ipcRenderer.invoke("file:create", project, name),
   readFile: (project: string, path: string) =>
     ipcRenderer.invoke("file:read", project, path),
   writeFile: (project: string, path: string, content: string) =>
     ipcRenderer.invoke("file:write", project, path, content),
+  deleteFile: (project: string, path: string) =>
+    ipcRenderer.invoke("file:delete", project, path),
   addDroppedFiles: (project: string, paths: string[]) =>
     ipcRenderer.invoke("file:add-dropped", project, paths),
   droppedFilePaths: (files: File[]) => files.map((file) => webUtils.getPathForFile(file)),

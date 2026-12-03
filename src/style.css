@@ -54,6 +54,12 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .sidebar-section-title { margin: 9px 0 8px; }
 .project-list, .session-list, .file-list { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; scrollbar-color: #363a42 transparent; scrollbar-width: thin; }
 .project-row, .session-row, .file-row { width: 100%; display: flex; align-items: center; gap: 9px; padding: 8px 9px; border: 0; border-radius: 6px; color: #a5aab3; background: transparent; font-size: 11px; text-align: left; cursor: pointer; }
+.session-row-item { display: flex; align-items: center; gap: 2px; }
+.session-row-item .session-row { flex: 1; min-width: 0; }
+.session-delete-button { flex: 0 0 auto; display: grid; place-items: center; padding: 6px; border: 0; border-radius: 5px; color: #777e88; background: transparent; opacity: 0; cursor: pointer; }
+.session-row-item:hover .session-delete-button, .session-row-item:focus-within .session-delete-button { opacity: 1; }
+.session-delete-button:hover { color: #f0a29b; background: #30201f; }
+.session-delete-button:disabled { opacity: .35; cursor: not-allowed; }
 .project-row span, .session-row span, .file-row > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-row svg:first-child { color: #9caa80; }
 .project-row:hover, .session-row:hover, .file-row:hover { background: #1a1d22; color: #e0e2e5; }
@@ -219,6 +225,8 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: #8
 .dirty-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
 .save-button { display: flex; align-items: center; gap: 5px; padding: 6px 8px; border: 1px solid #455236; border-radius: 5px; color: var(--accent); background: #1a2015; font-size: 9px; cursor: pointer; }
 .save-button:disabled { opacity: .45; cursor: default; }
+.delete-file-button { display: flex; align-items: center; gap: 5px; padding: 6px 8px; border: 1px solid #49312f; border-radius: 5px; color: #e19a91; background: #211918; font-size: 9px; cursor: pointer; }
+.delete-file-button:hover { border-color: #70413c; color: #f0b0a8; background: #30201f; }
 .file-editor { flex: 1; resize: none; padding: 22px; border: 0; outline: none; color: #cbd0d7; background: #111317; font-family: var(--mono); font-size: 12px; line-height: 1.7; tab-size: 2; }
 .unsupported-file { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 22px; color: #767d87; text-align: center; }
 .unsupported-file strong { color: #c3c6cc; font-size: 12px; }
@@ -254,6 +262,9 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: #8
 .name-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 19px; }
 .name-dialog-actions .primary-button { padding: 8px 11px; font-size: 10px; }
 .name-dialog-actions .primary-button:disabled { opacity: .5; cursor: not-allowed; transform: none; }
+.danger-dialog-icon { border-color: #583733; color: #e49a91; background: #271a19; }
+.danger-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 11px; border: 1px solid #70413c; border-radius: 7px; color: #f2b1a9; background: #382220; font-size: 10px; cursor: pointer; }
+.danger-button:hover { border-color: #91514a; color: #ffd0ca; background: #4a2a27; }
 .secondary-button { padding: 8px 11px; border: 1px solid #353940; border-radius: 7px; color: #a4aab4; background: #1b1e23; font-size: 10px; cursor: pointer; }
 .secondary-button:hover { color: #e3e5e8; background: #252930; }
 .loading { height: 100vh; display: flex; align-items: center; justify-content: center; gap: 10px; color: #8b929c; background: var(--bg); font-size: 12px; }

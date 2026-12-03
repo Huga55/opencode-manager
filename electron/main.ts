@@ -3,7 +3,7 @@ import { autoUpdater } from "electron-updater";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
-import { copyFile, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 declare const __UPDATE_REPOSITORY__: string;
@@ -38,6 +38,7 @@ type AppState = {
 type FileEntry = { name: string; path: string; directory: boolean };
 type JsonObject = Record<string, unknown>;
 
+const DEFAULT_MODEL = "opencode/big-pickle";
 const statePath = path.join(app.getPath("userData"), "state.json");
 const gitBashCandidates = [
   process.env.PROGRAMFILES && path.join(process.env.PROGRAMFILES, "Git", "bin", "bash.exe"),
@@ -52,12 +53,19 @@ const children = new Map<string, ChildProcess>();
 const cancelledPrompts = new Set<string>();
 let mainWindow: BrowserWindow | undefined;
 
+function withDefaultModel(projects: StoredProject[]): StoredProject[] {
+  return projects.map((project) => ({
+    ...project,
+    model: project.model || DEFAULT_MODEL,
+  }));
+}
+
 async function loadState(): Promise<AppState> {
   try {
     const state = JSON.parse(await readFile(statePath, "utf8")) as Partial<AppState>;
     return {
       workspacePath: typeof state.workspacePath === "string" ? state.workspacePath : "",
-      projects: Array.isArray(state.projects) ? state.projects : [],
+      projects: Array.isArray(state.projects) ? withDefaultModel(state.projects) : [],
       workspaceProjects: state.workspaceProjects && typeof state.workspaceProjects === "object"
         ? state.workspaceProjects
         : {},
@@ -83,6 +91,14 @@ function isInteractiveShellWarning(line: string): boolean {
 
 function stripInteractiveShellWarnings(output: string): string {
   return output.split(/\r?\n/).filter((line) => !isInteractiveShellWarning(line)).join("\n").trim();
+}
+
+function stripTerminalControlSequences(value: string): string {
+  return value
+    .replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, "")
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\u001b\\/g, "")
+    .replace(/\u0007/g, "");
 }
 
 function runBash(command: string, cwd: string, onData?: (text: string) => void, timeoutMs?: number, interactive = false): Promise<string> {
@@ -267,7 +283,7 @@ ipcMain.handle("app:get-state", async () => {
     const known = new Set(state.projects.map((project) => project.name));
     for (const directory of directories) {
       if (directory.isDirectory() && !known.has(directory.name)) {
-        state.projects.push({ name: directory.name, model: "", sessions: [], activeSessionId: "" });
+        state.projects.push({ name: directory.name, model: DEFAULT_MODEL, sessions: [], activeSessionId: "" });
       }
     }
     if (state.projects.some((project) => !known.has(project.name))) await saveState(state);
@@ -291,7 +307,7 @@ ipcMain.handle("workspace:choose", async () => {
   const state = await loadState();
   if (state.workspacePath) state.workspaceProjects[state.workspacePath] = state.projects;
   state.workspacePath = result.filePaths[0];
-  state.projects = state.workspaceProjects[state.workspacePath] ?? [];
+  state.projects = withDefaultModel(state.workspaceProjects[state.workspacePath] ?? []);
   await saveState(state);
   return state.workspacePath;
 });
@@ -302,7 +318,7 @@ ipcMain.handle("workspace:set", async (_event, directory: string) => {
   const state = await loadState();
   if (state.workspacePath) state.workspaceProjects[state.workspacePath] = state.projects;
   state.workspacePath = resolved;
-  state.projects = state.workspaceProjects[resolved] ?? [];
+  state.projects = withDefaultModel(state.workspaceProjects[resolved] ?? []);
   await saveState(state);
   return resolved;
 });
@@ -338,7 +354,7 @@ ipcMain.handle("project:create", async (_event, name: string) => {
   await mkdir(destination, { recursive: false });
   const project: StoredProject = {
     name: normalized,
-    model: "",
+    model: DEFAULT_MODEL,
     sessions: [],
     activeSessionId: "",
   };
@@ -378,6 +394,19 @@ ipcMain.handle("session:select", async (_event, projectName: string, sessionId: 
   await saveState(state);
 });
 
+ipcMain.handle("session:delete", async (_event, projectName: string, sessionId: string) => {
+  const state = await loadState();
+  const project = state.projects.find((item) => item.name === projectName);
+  const sessionIndex = project?.sessions.findIndex((session) => session.id === sessionId) ?? -1;
+  if (!project || sessionIndex < 0) throw new Error("Session not found.");
+  if (children.has(sessionId)) throw new Error("Stop the running session before deleting it.");
+  project.sessions.splice(sessionIndex, 1);
+  if (project.activeSessionId === sessionId) {
+    project.activeSessionId = project.sessions[0]?.id ?? "";
+  }
+  await saveState(state);
+});
+
 ipcMain.handle("file:create", async (_event, projectName: string, name: string) => {
   const state = await loadState();
   const root = projectPath(state.workspacePath, projectName);
@@ -405,6 +434,23 @@ ipcMain.handle("file:write", async (_event, projectName: string, relative: strin
   const state = await loadState();
   const location = safeFilePath(projectPath(state.workspacePath, projectName), relative);
   await writeFile(location, content, "utf8");
+});
+
+ipcMain.handle("file:delete", async (_event, projectName: string, relative: string) => {
+  const state = await loadState();
+  const root = projectPath(state.workspacePath, projectName);
+  const location = safeFilePath(root, relative);
+  const [rootRealPath, parentRealPath, info] = await Promise.all([
+    realpath(root),
+    realpath(path.dirname(location)),
+    lstat(location),
+  ]);
+  const parentRelative = path.relative(rootRealPath, parentRealPath);
+  if (parentRelative === ".." || parentRelative.startsWith(`..${path.sep}`) || path.isAbsolute(parentRelative)) {
+    throw new Error("File path is outside the project.");
+  }
+  if (!info.isFile()) throw new Error("This item is not a file.");
+  await unlink(location);
 });
 
 ipcMain.handle("file:add-dropped", async (_event, projectName: string, paths: string[]) => {
@@ -460,7 +506,7 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
   const session = project?.sessions.find((item) => item.id === sessionId);
   if (!project || !session) throw new Error("Select a valid project session.");
   const opencodeId = sandbox ? session.sandboxOpencodeId : session.opencodeId;
-  const args = ["run", "--print-logs", "--log-level", "INFO"];
+  const args = ["run"];
   if (opencodeId) args.push("--session", quoteShell(opencodeId));
   if (project.model) args.push("--model", quoteShell(project.model));
   args.push("--format", "json");
@@ -519,6 +565,7 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
   };
   let stderrPending = "";
   let stderrCount = 0;
+  let stdoutLogCount = 0;
   let stderrOutput = "";
   let stderrTruncated = false;
   const emitStderrLine = (line: string) => {
@@ -553,25 +600,40 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
     setProgress("working");
     event.sender.send("opencode:output", { sessionId, activity, progress: "working" });
   };
+  const emitPlainText = (text: string) => {
+    const outputText = `${text}\n`;
+    assistantMessage.content += outputText;
+    setProgress("working");
+    event.sender.send("opencode:output", { sessionId, text: outputText, progress: "working" });
+  };
   const emitLine = (line: string) => {
-    if (!line.trim()) return;
+    const cleanLine = stripTerminalControlSequences(line).trimEnd();
+    if (!cleanLine.trim()) return;
+    const logMatch = /timestamp=\d{4}-\d{2}-\d{2}T\S+\s+level=(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL)\b/i.exec(cleanLine);
+    if (logMatch?.index !== undefined) {
+      const precedingText = cleanLine.slice(0, logMatch.index).trimEnd();
+      if (precedingText.trim()) emitPlainText(precedingText);
+      const logLine = cleanLine.slice(logMatch.index);
+      const level = /\blevel=(ERROR|FATAL)\b/i.test(logLine);
+      emitActivity({
+        id: `stdout-log-${stdoutLogCount++}`,
+        title: "OpenCode CLI",
+        detail: logLine.length > 240 ? `${logLine.slice(0, 237)}…` : logLine,
+        status: level ? "error" : "completed",
+      });
+      return;
+    }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(line) as unknown;
+      parsed = JSON.parse(cleanLine) as unknown;
     } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
-      const text = `${line}\n`;
-      assistantMessage.content += text;
-      setProgress("working");
-      event.sender.send("opencode:output", { sessionId, text, progress: "working" });
+      emitPlainText(cleanLine);
       return;
     }
     const eventData = asObject(parsed);
     if (!eventData) {
-      const text = `${line}\n`;
-      assistantMessage.content += text;
-      setProgress("working");
-      event.sender.send("opencode:output", { sessionId, text, progress: "working" });
+      emitPlainText(cleanLine);
       return;
     }
 
