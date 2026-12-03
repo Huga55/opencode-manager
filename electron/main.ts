@@ -76,17 +76,26 @@ async function saveState(state: AppState): Promise<void> {
   await rename(temporaryPath, statePath);
 }
 
-function runBash(command: string, cwd: string, onData?: (text: string) => void, timeoutMs?: number): Promise<string> {
+function isInteractiveShellWarning(line: string): boolean {
+  return /^bash: (?:cannot set terminal process group \(-1\): Inappropriate ioctl for device|no job control in this shell)$/.test(line.trim());
+}
+
+function stripInteractiveShellWarnings(output: string): string {
+  return output.split(/\r?\n/).filter((line) => !isInteractiveShellWarning(line)).join("\n").trim();
+}
+
+function runBash(command: string, cwd: string, onData?: (text: string) => void, timeoutMs?: number, interactive = false): Promise<string> {
   if (!gitBashPath) throw new Error("Git Bash is not installed. Install Git for Windows to continue.");
   return new Promise((resolve, reject) => {
-    const child = spawn(gitBashPath, ["-lc", command], { cwd, windowsHide: true });
+    const child = spawn(gitBashPath, [interactive ? "-lic" : "-lc", command], { cwd, windowsHide: true });
     let output = "";
     let settled = false;
     const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
       if (settled) return;
       settled = true;
       child.kill();
-      reject(new Error(`Command timed out after ${Math.ceil(timeoutMs / 1000)} seconds.${output.trim() ? `\n${output.trim()}` : ""}`));
+      const partialOutput = interactive ? stripInteractiveShellWarnings(output) : output.trim();
+      reject(new Error(`Command timed out after ${Math.ceil(timeoutMs / 1000)} seconds.${partialOutput ? `\n${partialOutput}` : ""}`));
     }, timeoutMs);
     const cleanup = () => {
       if (timer) clearTimeout(timer);
@@ -111,8 +120,9 @@ function runBash(command: string, cwd: string, onData?: (text: string) => void, 
       if (settled) return;
       settled = true;
       cleanup();
-      if (code === 0) resolve(output);
-      else reject(new Error(output.trim() || `Command failed with exit code ${code}`));
+      const result = interactive ? stripInteractiveShellWarnings(output) : output.trim();
+      if (code === 0) resolve(result);
+      else reject(new Error(result || `Command failed with exit code ${code}`));
     });
   });
 }
@@ -418,7 +428,7 @@ ipcMain.handle("opencode:models", async (_event, projectName: string, sandbox: b
   const state = await loadState();
   const root = projectPath(state.workspacePath, projectName);
   const command = `${sandbox ? `${sandboxCommand(state)} ` : ""}opencode models`;
-  return (await runBash(command, root)).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  return (await runBash(command, root, undefined, undefined, sandbox)).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 });
 
 ipcMain.handle("opencode:check", async () => {
@@ -429,7 +439,7 @@ ipcMain.handle("opencode:check", async () => {
   const [opencodeResult, sandboxResult] = await Promise.all([
     runBash("command -v opencode && opencode --version", root, undefined, 15_000)
       .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) })),
-    runBash(`${sandboxCommand(state)} opencode --version`, root, undefined, 15_000)
+    runBash(`${sandboxCommand(state)} opencode models`, root, undefined, 15_000, true)
       .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) })),
   ]);
   return {
@@ -468,7 +478,7 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
   };
   assistantMessage.activities = [launchActivity];
   event.sender.send("opencode:output", { sessionId, activity: launchActivity, progress: "launching" });
-  const child = spawn(gitBashPath, ["-lc", command], {
+  const child = spawn(gitBashPath, [sandbox ? "-lic" : "-lc", command], {
     cwd: workingDirectory,
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
@@ -504,7 +514,7 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
   let stderrCount = 0;
   const emitStderrLine = (line: string) => {
     const detail = line.trim();
-    if (!detail) return;
+    if (!detail || isInteractiveShellWarning(detail)) return;
     emitActivity({
       id: `stderr-${stderrCount++}`,
       title: "OpenCode CLI",
@@ -682,31 +692,32 @@ ipcMain.handle("terminal:run", async (event, projectName: string, runId: string,
   if (!gitBashPath) throw new Error("Git Bash is not installed. Install Git for Windows to continue.");
   const childKey = `terminal:${runId}`;
   if (children.has(childKey)) throw new Error("This terminal command is already running.");
-  const child = spawn(gitBashPath, ["-lc", command], {
+  const child = spawn(gitBashPath, ["-lic", command], {
     cwd: projectPath(state.workspacePath, projectName),
     windowsHide: true,
   });
   children.set(childKey, child);
+  const sendOutput = (text: string, stream: "stdout" | "stderr") => {
+    event.sender.send("terminal:output", { projectName, runId, text, stream });
+  };
+  let pendingStderr = "";
   child.stdout.on("data", (chunk: Buffer) => {
-    event.sender.send("terminal:output", {
-      projectName,
-      runId,
-      text: chunk.toString(),
-      stream: "stdout",
-    });
+    sendOutput(chunk.toString(), "stdout");
   });
   child.stderr.on("data", (chunk: Buffer) => {
-    event.sender.send("terminal:output", {
-      projectName,
-      runId,
-      text: chunk.toString(),
-      stream: "stderr",
-    });
+    pendingStderr += chunk.toString();
+    const lines = pendingStderr.split(/\r?\n/);
+    pendingStderr = lines.pop() ?? "";
+    const visibleLines = lines.filter((line) => !isInteractiveShellWarning(line));
+    if (visibleLines.length) sendOutput(`${visibleLines.join("\n")}\n`, "stderr");
   });
   try {
     return await new Promise<number | null>((resolve, reject) => {
       child.once("error", reject);
-      child.once("close", resolve);
+      child.once("close", (code) => {
+        if (pendingStderr && !isInteractiveShellWarning(pendingStderr)) sendOutput(pendingStderr, "stderr");
+        resolve(code);
+      });
     });
   } finally {
     children.delete(childKey);
