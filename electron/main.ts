@@ -139,8 +139,12 @@ function toGitBashPath(value: string): string {
   return resolved.replace(/\\/g, "/");
 }
 
+function sandboxExecutable(state: AppState): string {
+  return state.sandboxPath ? quoteShell(toGitBashPath(state.sandboxPath)) : "sbx";
+}
+
 function sandboxCommand(state: AppState): string {
-  return `${state.sandboxPath ? quoteShell(toGitBashPath(state.sandboxPath)) : "sbx"} run`;
+  return `${sandboxExecutable(state)} run`;
 }
 
 function asObject(value: unknown): JsonObject | null {
@@ -454,12 +458,14 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
   const project = state.projects.find((item) => item.name === projectName);
   const session = project?.sessions.find((item) => item.id === sessionId);
   if (!project || !session) throw new Error("Select a valid project session.");
-  const args = ["opencode", "run", "--print-logs", "--log-level", "INFO"];
+  const args = ["run", "--print-logs", "--log-level", "INFO"];
   if (session.opencodeId) args.push("--session", quoteShell(session.opencodeId));
   if (project.model) args.push("--model", quoteShell(project.model));
   args.push("--format", "json");
   args.push(quoteShell(prompt));
-  const command = `${sandbox ? `${sandboxCommand(state)} ` : ""}${args.join(" ")}`;
+  const command = sandbox
+    ? `${sandboxCommand(state)} opencode -- ${args.join(" ")}`
+    : `opencode ${args.join(" ")}`;
   if (!gitBashPath) throw new Error("Git Bash is not installed. Install Git for Windows to continue.");
   cancelledPrompts.delete(sessionId);
   const startedAt = Date.now();
@@ -511,6 +517,8 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
   };
   let stderrPending = "";
   let stderrCount = 0;
+  let stderrOutput = "";
+  let stderrTruncated = false;
   const emitStderrLine = (line: string) => {
     const detail = line.trim();
     if (!detail || isInteractiveShellWarning(detail)) return;
@@ -523,7 +531,13 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
   };
   const outputError = (chunk: Buffer) => {
     lastOutputAt = Date.now();
-    stderrPending += chunk.toString();
+    const text = chunk.toString();
+    stderrOutput += text;
+    if (stderrOutput.length > 16_000) {
+      stderrOutput = stderrOutput.slice(-16_000);
+      stderrTruncated = true;
+    }
+    stderrPending += text;
     const lines = stderrPending.split(/\r?\n/);
     stderrPending = lines.pop() ?? "";
     for (const line of lines) emitStderrLine(line);
@@ -670,7 +684,15 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
     durationMs: assistantMessage.durationMs,
   });
   if ((exitCode !== 0 || streamError) && !cancelled) {
-    throw new Error(streamError ?? `OpenCode exited with code ${exitCode ?? "unknown"}.${stderrPending.trim() ? `\n${stderrPending.trim()}` : ""}`);
+    const stderrDetails = stderrOutput.trim();
+    const diagnostics = [
+      streamError,
+      stderrDetails ? `${stderrTruncated ? "[Earlier stderr omitted]\n" : ""}${stderrDetails}` : "",
+    ].filter(Boolean);
+    const failure = exitCode !== 0
+      ? `OpenCode exited with code ${exitCode ?? "unknown"}.`
+      : "OpenCode reported an error.";
+    throw new Error([failure, ...diagnostics].join("\n"));
   }
 });
 
