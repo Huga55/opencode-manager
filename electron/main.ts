@@ -22,6 +22,7 @@ type StoredMessage = {
 type StoredSession = {
   id: string;
   opencodeId?: string;
+  sandboxOpencodeId?: string;
   title: string;
   updatedAt: number;
   messages: StoredMessage[];
@@ -458,8 +459,9 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
   const project = state.projects.find((item) => item.name === projectName);
   const session = project?.sessions.find((item) => item.id === sessionId);
   if (!project || !session) throw new Error("Select a valid project session.");
+  const opencodeId = sandbox ? session.sandboxOpencodeId : session.opencodeId;
   const args = ["run", "--print-logs", "--log-level", "INFO"];
-  if (session.opencodeId) args.push("--session", quoteShell(session.opencodeId));
+  if (opencodeId) args.push("--session", quoteShell(opencodeId));
   if (project.model) args.push("--model", quoteShell(project.model));
   args.push("--format", "json");
   args.push(quoteShell(prompt));
@@ -574,7 +576,10 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
     }
 
     const sessionID = stringValue(eventData.sessionID);
-    if (sessionID) session.opencodeId = sessionID;
+    if (sessionID) {
+      if (sandbox) session.sandboxOpencodeId = sessionID;
+      else session.opencodeId = sessionID;
+    }
     const type = stringValue(eventData.type) ?? "";
     const part = asObject(eventData.part) ?? {};
     const partID = stringValue(part.id);
@@ -684,9 +689,13 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
     durationMs: assistantMessage.durationMs,
   });
   if ((exitCode !== 0 || streamError) && !cancelled) {
-    const stderrDetails = stderrOutput.trim();
+    const stdoutDetails = assistantMessage.content.trim();
+    const stderrDetails = stripInteractiveShellWarnings(stderrOutput);
     const diagnostics = [
       streamError,
+      stdoutDetails
+        ? `OpenCode output:\n${stdoutDetails.length > 8_000 ? `[Earlier output omitted]\n${stdoutDetails.slice(-8_000)}` : stdoutDetails}`
+        : "",
       stderrDetails ? `${stderrTruncated ? "[Earlier stderr omitted]\n" : ""}${stderrDetails}` : "",
     ].filter(Boolean);
     const failure = exitCode !== 0
