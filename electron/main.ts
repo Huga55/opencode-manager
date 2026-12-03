@@ -1,10 +1,11 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Notification, shell } from "electron";
 import { autoUpdater } from "electron-updater";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { DesktopSyncServer, type SyncSnapshot, type SyncStatus } from "./sync";
 
 declare const __UPDATE_REPOSITORY__: string;
 
@@ -52,6 +53,7 @@ const gitBashPath = gitBashCandidates.find(existsSync);
 const children = new Map<string, ChildProcess>();
 const cancelledPrompts = new Set<string>();
 let mainWindow: BrowserWindow | undefined;
+let syncServer: DesktopSyncServer | undefined;
 
 function withDefaultModel(projects: StoredProject[]): StoredProject[] {
   return projects.map((project) => ({
@@ -83,6 +85,35 @@ async function saveState(state: AppState): Promise<void> {
   const temporaryPath = `${statePath}.${randomUUID()}.tmp`;
   await writeFile(temporaryPath, JSON.stringify(state, null, 2), "utf8");
   await rename(temporaryPath, statePath);
+}
+
+async function getSyncSnapshot(): Promise<SyncSnapshot> {
+  const state = await loadState();
+  return {
+    projects: state.projects.map((project) => ({
+      name: project.name,
+      activeSessionId: project.activeSessionId,
+      sessions: project.sessions.map((session) => ({
+        id: session.id,
+        title: session.title,
+        updatedAt: session.updatedAt,
+        messages: session.messages.slice(-100).map((message) => ({
+          ...message,
+          content: message.content.length > 40_000 ? message.content.slice(-40_000) : message.content,
+          activities: message.activities?.slice(-100),
+        })),
+      })),
+    })),
+  };
+}
+
+function getSyncServer(): DesktopSyncServer {
+  if (!syncServer) throw new Error("Desktop sync is not ready.");
+  return syncServer;
+}
+
+function publishSyncSnapshot(): void {
+  void syncServer?.publishSnapshot();
 }
 
 function isInteractiveShellWarning(line: string): boolean {
@@ -245,6 +276,14 @@ function createWindow(): void {
 }
 
 app.whenReady().then(async () => {
+  syncServer = new DesktopSyncServer(
+    app.getPath("userData"),
+    getSyncSnapshot,
+    (status: SyncStatus) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("sync:status", status);
+    },
+  );
+  await syncServer.load();
   createWindow();
   autoUpdater.on("update-available", (info) => {
     mainWindow?.webContents.send("app:update-status", `Downloading version ${info.version}…`);
@@ -275,6 +314,16 @@ app.whenReady().then(async () => {
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
+
+app.on("before-quit", () => {
+  void syncServer?.stop();
+});
+
+ipcMain.handle("sync:get-status", () => getSyncServer().getStatus());
+ipcMain.handle("sync:start", () => getSyncServer().start());
+ipcMain.handle("sync:refresh-code", () => getSyncServer().refreshPairingCode());
+ipcMain.handle("sync:stop", () => getSyncServer().stop());
+ipcMain.handle("sync:revoke-device", (_event, deviceId: string) => getSyncServer().revokeDevice(deviceId));
 
 ipcMain.handle("app:get-state", async () => {
   const state = await loadState();
@@ -309,6 +358,7 @@ ipcMain.handle("workspace:choose", async () => {
   state.workspacePath = result.filePaths[0];
   state.projects = withDefaultModel(state.workspaceProjects[state.workspacePath] ?? []);
   await saveState(state);
+  publishSyncSnapshot();
   return state.workspacePath;
 });
 
@@ -320,6 +370,7 @@ ipcMain.handle("workspace:set", async (_event, directory: string) => {
   state.workspacePath = resolved;
   state.projects = withDefaultModel(state.workspaceProjects[resolved] ?? []);
   await saveState(state);
+  publishSyncSnapshot();
   return resolved;
 });
 
@@ -360,6 +411,7 @@ ipcMain.handle("project:create", async (_event, name: string) => {
   };
   state.projects.push(project);
   await saveState(state);
+  publishSyncSnapshot();
   return { ...project, files: [] };
 });
 
@@ -383,6 +435,7 @@ ipcMain.handle("session:create", async (_event, projectName: string) => {
   project.sessions.unshift(session);
   project.activeSessionId = session.id;
   await saveState(state);
+  publishSyncSnapshot();
   return session;
 });
 
@@ -392,6 +445,7 @@ ipcMain.handle("session:select", async (_event, projectName: string, sessionId: 
   if (!project?.sessions.some((session) => session.id === sessionId)) throw new Error("Session not found.");
   project.activeSessionId = sessionId;
   await saveState(state);
+  publishSyncSnapshot();
 });
 
 ipcMain.handle("session:delete", async (_event, projectName: string, sessionId: string) => {
@@ -405,6 +459,7 @@ ipcMain.handle("session:delete", async (_event, projectName: string, sessionId: 
     project.activeSessionId = project.sessions[0]?.id ?? "";
   }
   await saveState(state);
+  publishSyncSnapshot();
 });
 
 ipcMain.handle("file:create", async (_event, projectName: string, name: string) => {
@@ -521,6 +576,10 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
     { role: "user", content: prompt },
     { role: "assistant", content: "", status: "running", progress: "launching", startedAt, activities: [] },
   );
+  session.updatedAt = startedAt;
+  if (session.title === "New session") session.title = prompt.slice(0, 48) || "New session";
+  await saveState(state);
+  publishSyncSnapshot();
   const assistantMessage = session.messages[session.messages.length - 1];
   const workingDirectory = projectPath(state.workspacePath, projectName);
   const launchActivity: ChatActivity = {
@@ -529,8 +588,34 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
     detail: `${sandbox ? "sbx run opencode" : "opencode"} · ${workingDirectory}`,
     status: "running",
   };
+  const emitOutput = (output: {
+    text?: string;
+    activity?: ChatActivity;
+    progress?: ChatProgress;
+    status?: StoredMessage["status"];
+    durationMs?: number;
+  }) => {
+    event.sender.send("opencode:output", { projectName, sessionId, sessionTitle: session.title, ...output });
+    syncServer?.publish({ projectName, sessionId, sessionTitle: session.title, ...output });
+    if (
+      output.status &&
+      Notification.isSupported() &&
+      !mainWindow?.isFocused()
+    ) {
+      const body = output.status === "completed"
+        ? "Response received"
+        : output.status === "error"
+          ? "The session ended with an error"
+          : output.status === "cancelled"
+            ? "The session was stopped"
+            : null;
+      if (body) {
+        new Notification({ title: `${projectName} · ${session.title}`, body }).show();
+      }
+    }
+  };
   assistantMessage.activities = [launchActivity];
-  event.sender.send("opencode:output", { sessionId, activity: launchActivity, progress: "launching" });
+  emitOutput({ activity: launchActivity, progress: "launching" });
   const child = spawn(gitBashPath, [sandbox ? "-lic" : "-lc", command], {
     cwd: workingDirectory,
     windowsHide: true,
@@ -543,13 +628,13 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
   const setProgress = (progress: ChatProgress) => {
     if (assistantMessage.progress === progress) return;
     assistantMessage.progress = progress;
-    event.sender.send("opencode:output", { sessionId, progress });
+    emitOutput({ progress });
   };
   child.once("spawn", () => {
     lastOutputAt = Date.now();
     const activity: ChatActivity = { ...launchActivity, status: "completed" };
     assistantMessage.activities = [activity];
-    event.sender.send("opencode:output", { sessionId, activity, progress: "waiting" });
+    emitOutput({ activity, progress: "waiting" });
     setProgress("waiting");
   });
   const heartbeat = setInterval(() => {
@@ -598,13 +683,13 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
     else activities[existing] = activity;
     assistantMessage.activities = activities;
     setProgress("working");
-    event.sender.send("opencode:output", { sessionId, activity, progress: "working" });
+    emitOutput({ activity, progress: "working" });
   };
   const emitPlainText = (text: string) => {
     const outputText = `${text}\n`;
     assistantMessage.content += outputText;
     setProgress("working");
-    event.sender.send("opencode:output", { sessionId, text: outputText, progress: "working" });
+    emitOutput({ text: outputText, progress: "working" });
   };
   const emitLine = (line: string) => {
     const cleanLine = stripTerminalControlSequences(line).trimEnd();
@@ -649,7 +734,7 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
     if (type === "text" && typeof part.text === "string") {
       assistantMessage.content += part.text;
       setProgress("working");
-      event.sender.send("opencode:output", { sessionId, text: part.text, progress: "working" });
+      emitOutput({ text: part.text, progress: "working" });
       return;
     }
 
@@ -726,11 +811,11 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
     assistantMessage.durationMs = Date.now() - startedAt;
     session.updatedAt = Date.now();
     await saveState(state);
-    event.sender.send("opencode:output", {
-      sessionId,
+    emitOutput({
       status: "error",
       durationMs: assistantMessage.durationMs,
     });
+    publishSyncSnapshot();
     throw error;
   } finally {
     children.delete(sessionId);
@@ -745,11 +830,11 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
   assistantMessage.progress = undefined;
   assistantMessage.durationMs = Date.now() - startedAt;
   await saveState(state);
-  event.sender.send("opencode:output", {
-    sessionId,
+  emitOutput({
     status: assistantMessage.status,
     durationMs: assistantMessage.durationMs,
   });
+  publishSyncSnapshot();
   if ((exitCode !== 0 || streamError) && !cancelled) {
     const stdoutDetails = assistantMessage.content.trim();
     const stderrDetails = stripInteractiveShellWarnings(stderrOutput);

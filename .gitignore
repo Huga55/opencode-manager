@@ -4,3 +4,4 @@ dist-electron/
 out/
 release/
 *.log
+opencode-pulse/

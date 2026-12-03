@@ -19,13 +19,16 @@ import {
   Save,
   Send,
   Settings2,
+  Smartphone,
   Square,
   Terminal,
   Trash2,
   X,
 } from "lucide-react";
 import type { AppState, ChatMessage, EnvironmentCheck, FileEntry, Project, TerminalOutput } from "./types";
+import type { SyncStatus } from "./types";
 import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
+import QRCode from "qrcode";
 
 type OpenFile = { path: string; content: string; editable: boolean; dirty: boolean };
 type DeleteDialog = { kind: "session"; sessionId: string; name: string } | { kind: "file"; path: string };
@@ -83,6 +86,11 @@ export default function App() {
   const [dropActive, setDropActive] = useState(false);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateReady, setUpdateReady] = useState(false);
+  const [syncDialog, setSyncDialog] = useState(false);
+  const [syncInfo, setSyncInfo] = useState<SyncStatus | null>(null);
+  const [syncAddress, setSyncAddress] = useState("");
+  const [syncQr, setSyncQr] = useState("");
+  const [syncClock, setSyncClock] = useState(Date.now());
   const chatScroll = useRef<HTMLDivElement>(null);
   const stickToChatBottom = useRef(true);
   const textarea = useRef<HTMLTextAreaElement>(null);
@@ -99,10 +107,64 @@ export default function App() {
       <button type="button" className={language === "ru" ? "selected" : ""} onClick={() => setLanguage("ru")}>RU</button>
     </div>
   );
+  const syncButton = (
+    <button className="icon-button sync-button" title={t("mobileSync")} onClick={() => void openSyncDialog()}>
+      <Smartphone size={15} />
+      <span>{t("mobileSync")}</span>
+      {syncInfo?.enabled && <span className="sync-status-dot" />}
+    </button>
+  );
 
   useEffect(() => {
     window.localStorage.setItem("opencode-manager-language", language);
   }, [language]);
+
+  useEffect(() => {
+    let active = true;
+    void window.opencode.getSyncStatus()
+      .then((sync) => {
+        if (active) {
+          setSyncInfo(sync);
+          setSyncAddress((current) => current && sync.addresses.includes(current) ? current : sync.addresses[0] ?? "");
+        }
+      })
+      .catch((reason: unknown) => setError(localizeError(reason instanceof Error ? reason.message : String(reason), language)));
+    const unsubscribe = window.opencode.onSyncStatus((sync) => {
+      setSyncInfo(sync);
+      setSyncAddress((current) => current && sync.addresses.includes(current) ? current : sync.addresses[0] ?? "");
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!syncDialog || !syncInfo?.pairingExpiresAt) return;
+    const timer = window.setInterval(() => setSyncClock(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [syncDialog, syncInfo?.pairingExpiresAt]);
+
+  useEffect(() => {
+    if (!syncInfo?.enabled || !syncInfo.pairingCode || !syncAddress) {
+      setSyncQr("");
+      return;
+    }
+    let active = true;
+    const payload = JSON.stringify({
+      version: 1,
+      host: syncAddress,
+      port: syncInfo.port,
+      code: syncInfo.pairingCode,
+      fingerprint: syncInfo.certificateFingerprint,
+    });
+    void QRCode.toDataURL(payload, { width: 220, margin: 2, color: { dark: "#101216", light: "#ffffff" } })
+      .then((dataUrl) => { if (active) setSyncQr(dataUrl); })
+      .catch((reason: unknown) => {
+        if (active) setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+      });
+    return () => { active = false; };
+  }, [syncInfo, syncAddress, language]);
 
   const refresh = useCallback(async () => {
     const fresh = await window.opencode.getState();
@@ -128,6 +190,9 @@ export default function App() {
   useEffect(() => {
     const unsubscribe = window.opencode.onOutput((event) => {
       const { sessionId, text } = event;
+      if (event.status === "completed") setStatus(`${event.sessionTitle}: ${t("responseComplete")}`);
+      else if (event.status === "error") setStatus(`${event.sessionTitle}: ${t("runFailed")}`);
+      else if (event.status === "cancelled") setStatus(`${event.sessionTitle}: ${t("stopped")}`);
       setState((current) => {
         if (!current) return current;
         return {
@@ -165,7 +230,7 @@ export default function App() {
       });
     });
     return unsubscribe;
-  }, [selectedProject]);
+  }, [selectedProject, language]);
 
   useEffect(() => {
     if (!running) return;
@@ -232,6 +297,28 @@ export default function App() {
     setError("");
     try {
       await action();
+    } catch (reason) {
+      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+    }
+  };
+
+  const runSyncAction = async (action: () => Promise<SyncStatus>) => {
+    setError("");
+    try {
+      const next = await action();
+      setSyncInfo(next);
+      setSyncAddress((current) => current && next.addresses.includes(current) ? current : next.addresses[0] ?? "");
+    } catch (reason) {
+      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+    }
+  };
+
+  const openSyncDialog = async () => {
+    setSyncDialog(true);
+    try {
+      const current = await window.opencode.getSyncStatus();
+      setSyncInfo(current);
+      setSyncAddress((address) => address && current.addresses.includes(address) ? address : current.addresses[0] ?? "");
     } catch (reason) {
       setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
     }
@@ -625,6 +712,89 @@ export default function App() {
       </section>
     </div>
   );
+  const pairingSeconds = syncInfo?.pairingExpiresAt
+    ? Math.max(0, Math.ceil((syncInfo.pairingExpiresAt - syncClock) / 1000))
+    : 0;
+  const syncDialogContent = syncDialog && (
+    <div
+      className="name-dialog-backdrop sync-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) setSyncDialog(false);
+      }}
+    >
+      <section className="sync-dialog" role="dialog" aria-modal="true" aria-labelledby="sync-dialog-title">
+        <div className="sync-dialog-header">
+          <div className="sync-dialog-heading">
+            <div className="sync-dialog-icon"><Smartphone size={18} /></div>
+            <div>
+              <h2 id="sync-dialog-title">{t("mobileSync")}</h2>
+              <p>{t("mobileSyncDescription")}</p>
+            </div>
+          </div>
+          <button className="plain-button" onClick={() => setSyncDialog(false)} title={t("closeFile")}><X size={16} /></button>
+        </div>
+        <div className="sync-controls">
+          <span className={`sync-state ${syncInfo?.enabled ? "active" : ""}`}>
+            <span />{t(syncInfo?.enabled ? "syncRunning" : "syncStopped")}
+          </span>
+          {syncInfo?.enabled
+            ? <button className="secondary-button" onClick={() => void runSyncAction(() => window.opencode.stopSync())}>{t("stopSharing")}</button>
+            : <button className="primary-button" onClick={() => void runSyncAction(() => window.opencode.startSync())}>{t("startSharing")}</button>}
+        </div>
+        {syncInfo?.enabled && (
+          <div className="sync-content">
+            <div className="sync-pairing-card">
+              <div className="sync-qr-frame">
+                {syncQr ? <img src={syncQr} alt={t("mobileSync")} /> : <div className="sync-qr-placeholder"><LoaderCircle className="spin" size={22} /></div>}
+              </div>
+              <div className="sync-code-label">{t("pairingCode")}</div>
+              <div className="sync-code">{syncInfo.pairingCode
+                ? `${syncInfo.pairingCode.slice(0, 4)}-${syncInfo.pairingCode.slice(4)}`
+                : "--------"}</div>
+              {syncInfo.pairingCode
+                ? <div className="sync-expiry">{t("pairingCodeCountdown", { seconds: pairingSeconds })}</div>
+                : <div className="sync-expiry expired">{t("pairingCodeExpired")}</div>}
+              <button
+                className="secondary-button sync-refresh-button"
+                onClick={() => void runSyncAction(async () => window.opencode.refreshSyncCode())}
+              >
+                <RefreshCw size={13} /> {t("refreshPairingCode")}
+              </button>
+            </div>
+            <div className="sync-manual">
+              <div className="sync-field-label">{t("syncAddresses")}</div>
+              {syncInfo.addresses.length > 1
+                ? <select value={syncAddress} onChange={(event) => setSyncAddress(event.target.value)}>
+                  {syncInfo.addresses.map((address) => <option key={address} value={address}>{address}:{syncInfo.port}</option>)}
+                </select>
+                : <code>{syncAddress ? `${syncAddress}:${syncInfo.port}` : t("syncNoNetwork")}</code>}
+              <div className="sync-field-label">{t("syncCertificateFingerprint")}</div>
+              <code className="sync-fingerprint">{syncInfo.certificateFingerprint.match(/.{1,4}/g)?.join(" ")}</code>
+              <p>{t("syncScanQr")}</p>
+              <p>{t("syncSameNetwork")}</p>
+            </div>
+          </div>
+        )}
+        <div className="sync-devices">
+          <div className="sync-devices-title">{t("pairedDevices")} <span>{syncInfo?.devices.length ?? 0}</span></div>
+          {syncInfo?.devices.length
+            ? syncInfo.devices.map((device) => (
+              <div key={device.id} className="sync-device-row">
+                <Smartphone size={15} />
+                <span className="sync-device-name">{device.name}</span>
+                <span className={`sync-device-status ${device.connected ? "connected" : ""}`}>
+                  <span />{t(device.connected ? "deviceOnline" : "deviceOffline")}
+                </span>
+                <button className="sync-revoke-button" onClick={() => void runSyncAction(() => window.opencode.revokeSyncDevice(device.id))}>
+                  {t("revokeDevice")}
+                </button>
+              </div>
+            ))
+            : <p className="sync-empty-devices">{t("noPairedDevices")}</p>}
+        </div>
+      </section>
+    </div>
+  );
 
   if (!state) return <div className="loading"><LoaderCircle className="spin" /> {t("loadingWorkspace")}</div>;
 
@@ -635,6 +805,7 @@ export default function App() {
           <div className="brand"><div className="brand-mark small"><Terminal size={17} /></div><span>opencode<span className="brand-light"> manager</span></span></div>
           <div className="setup-topbar-right">
             {languageControl}
+            {syncButton}
             <button className="icon-button update-button" title={t("checkForUpdates")} onClick={checkUpdates} disabled={updateBusy}>
               {updateBusy ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}
               <span>v{state.version}</span>
@@ -655,6 +826,7 @@ export default function App() {
           </div>
           {error && <div className="error-box">{error}</div>}
         </div>
+        {syncDialogContent}
         <div className="setup-decoration decoration-one" />
         <div className="setup-decoration decoration-two" />
       </main>
@@ -668,6 +840,7 @@ export default function App() {
           <div className="brand"><div className="brand-mark small"><Terminal size={17} /></div><span>opencode<span className="brand-light"> manager</span></span></div>
           <div className="topbar-right">
             {languageControl}
+            {syncButton}
             <span className={`environment-pill ${state.gitBashInstalled && environment?.opencode ? "good" : "bad"}`}>
                 <span className="status-dot" /> {!state.gitBashInstalled ? t("gitBashMissing") : !environment?.opencode ? t("openCodeNotFound") : t("openCodeReady")}
             </span>
@@ -718,6 +891,7 @@ export default function App() {
           <div className="local-note"><GitBranch size={14} /> {t("localWorkspace")} <span>·</span> {formatProjectCount(state.projects.length, language)}</div>
         </main>
         {nameDialogContent}
+        {syncDialogContent}
         {error && <div className="toast error-toast">{error}<button onClick={() => setError("")}><X size={14} /></button></div>}
         {status && <div className="toast status-toast">{status}{updateReady && <button className="restart-update" onClick={() => void window.opencode.installUpdate()}>{t("restartUpdate")}</button>}<button onClick={() => setStatus("")}><X size={14} /></button></div>}
       </div>
@@ -742,6 +916,7 @@ export default function App() {
         <div className="breadcrumb"><button onClick={() => { setSelectedProject(null); setOpenFile(null); }}><ArrowLeft size={15} /> {t("projects")}</button><ChevronRight size={14} /><strong>{project.name}</strong></div>
         <div className="topbar-right">
           {languageControl}
+          {syncButton}
           <span className={`environment-pill ${state.gitBashInstalled && environment?.opencode ? "good" : "bad"}`}><span className="status-dot" /> {!state.gitBashInstalled ? t("gitBashMissing") : !environment?.opencode ? t("openCodeNotFound") : t("openCodeReady")}</span>
           <button className="icon-button update-button" title={t("checkForUpdates")} onClick={checkUpdates} disabled={updateBusy}>
             {updateBusy ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}<span>v{state.version}</span>
@@ -1045,6 +1220,7 @@ export default function App() {
       )}
       {dropActive && <div className="drop-catcher"><ArrowDown size={20} /> {t("dropFilesProject")}</div>}
       {nameDialogContent}
+      {syncDialogContent}
       {deleteDialogContent}
       {status && <div className="toast status-toast">{status}{updateReady && <button className="restart-update" onClick={() => void window.opencode.installUpdate()}>{t("restartUpdate")}</button>}<button onClick={() => setStatus("")}><X size={14} /></button></div>}
       {error && <div className="toast error-toast">{error}<button onClick={() => setError("")}><X size={14} /></button></div>}

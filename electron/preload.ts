@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
+import type { SyncStatus } from "../src/types";
 
 contextBridge.exposeInMainWorld("opencode", {
   getState: () => ipcRenderer.invoke("app:get-state"),
@@ -71,6 +72,16 @@ contextBridge.exposeInMainWorld("opencode", {
     }) => callback(data);
     ipcRenderer.on("terminal:output", listener);
     return () => ipcRenderer.removeListener("terminal:output", listener);
+  },
+  getSyncStatus: () => ipcRenderer.invoke("sync:get-status"),
+  startSync: () => ipcRenderer.invoke("sync:start"),
+  refreshSyncCode: () => ipcRenderer.invoke("sync:refresh-code"),
+  stopSync: () => ipcRenderer.invoke("sync:stop"),
+  revokeSyncDevice: (deviceId: string) => ipcRenderer.invoke("sync:revoke-device", deviceId),
+  onSyncStatus: (callback: (status: SyncStatus) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, status: SyncStatus) => callback(status);
+    ipcRenderer.on("sync:status", listener);
+    return () => ipcRenderer.removeListener("sync:status", listener);
   },
   checkForUpdates: () => ipcRenderer.invoke("app:check-updates"),
   installUpdate: () => ipcRenderer.invoke("app:install-update"),

@@ -1,0 +1,413 @@
+import { createHash, randomBytes, randomUUID, X509Certificate } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { createServer, type Server as HttpsServer } from "node:https";
+import { constants } from "node:fs";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { WebSocket, WebSocketServer } from "ws";
+import { generate } from "selfsigned";
+
+const PORT = 47621;
+const PAIRING_TTL_MS = 60_000;
+const PAIRING_ATTEMPT_WINDOW_MS = 60_000;
+const MAX_PAIRING_ATTEMPTS = 5;
+const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+export type SyncDeviceSnapshot = {
+  id: string;
+  name: string;
+  pairedAt: number;
+  connected: boolean;
+  lastSeenAt: number;
+};
+
+export type SyncStatus = {
+  enabled: boolean;
+  port: number;
+  addresses: string[];
+  certificateFingerprint: string;
+  pairingCode: string | null;
+  pairingExpiresAt: number | null;
+  devices: SyncDeviceSnapshot[];
+};
+
+export type SyncSnapshot = {
+  projects: Array<{
+    name: string;
+    activeSessionId: string;
+    sessions: Array<{
+      id: string;
+      title: string;
+      updatedAt: number;
+      messages: Array<{
+        role: "user" | "assistant";
+        content: string;
+        status?: "running" | "completed" | "cancelled" | "error";
+        progress?: "launching" | "waiting" | "working";
+        startedAt?: number;
+        durationMs?: number;
+        activities?: Array<{
+          id: string;
+          title: string;
+          detail?: string;
+          status: "running" | "completed" | "error";
+        }>;
+      }>;
+    }>;
+  }>;
+};
+
+type StoredDevice = {
+  id: string;
+  name: string;
+  token: string;
+  pairedAt: number;
+  lastSeenAt: number;
+};
+
+type PairRequest = { code?: unknown; deviceName?: unknown };
+type PairResponse = { deviceId: string; token: string };
+type RateLimit = { startedAt: number; attempts: number };
+
+function getLanAddresses(): string[] {
+  const addresses = new Set<string>();
+  for (const entries of Object.values(os.networkInterfaces())) {
+    for (const entry of entries ?? []) {
+      if (entry.family === "IPv4" && !entry.internal && !entry.address.startsWith("169.254.")) {
+        addresses.add(entry.address);
+      }
+    }
+  }
+  return [...addresses].sort();
+}
+
+function createPairingCode(): string {
+  const bytes = randomBytes(5);
+  let code = "";
+  for (const byte of bytes) code += CODE_ALPHABET[byte & 31];
+  return code;
+}
+
+function response(response: ServerResponse, status: number, body: unknown): void {
+  const content = JSON.stringify(body);
+  response.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(content),
+    "cache-control": "no-store",
+  });
+  response.end(content);
+}
+
+async function requestJson(request: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of request) {
+    const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += data.length;
+    if (size > 4096) throw new Error("Request body is too large.");
+    chunks.push(data);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+}
+
+export class DesktopSyncServer {
+  private readonly devicesPath: string;
+  private readonly certificatePath: string;
+  private readonly getSnapshot: () => Promise<SyncSnapshot>;
+  private readonly onStatus: (status: SyncStatus) => void;
+  private readonly devices = new Map<string, StoredDevice>();
+  private readonly connected = new Map<string, WebSocket>();
+  private readonly attempts = new Map<string, RateLimit>();
+  private server: HttpsServer | undefined;
+  private webSockets: WebSocketServer | undefined;
+  private pairingCode: string | null = null;
+  private pairingExpiresAt: number | null = null;
+  private pairingTimer: NodeJS.Timeout | undefined;
+  private heartbeat: NodeJS.Timeout | undefined;
+  private certificateFingerprint = "";
+  private saveQueue: Promise<void> = Promise.resolve();
+
+  constructor(
+    userDataPath: string,
+    getSnapshot: () => Promise<SyncSnapshot>,
+    onStatus: (status: SyncStatus) => void,
+  ) {
+    this.devicesPath = path.join(userDataPath, "sync-devices.json");
+    this.certificatePath = path.join(userDataPath, "sync-tls.json");
+    this.getSnapshot = getSnapshot;
+    this.onStatus = onStatus;
+  }
+
+  async load(): Promise<void> {
+    try {
+      const parsed = JSON.parse(await readFile(this.devicesPath, "utf8")) as StoredDevice[];
+      if (!Array.isArray(parsed)) throw new Error("Invalid paired-device data.");
+      for (const device of parsed) {
+        if (typeof device.id === "string" && typeof device.name === "string" && typeof device.token === "string") {
+          this.devices.set(device.id, device);
+        }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+
+  getStatus(): SyncStatus {
+    return {
+      enabled: Boolean(this.server?.listening),
+      port: PORT,
+      addresses: getLanAddresses(),
+      certificateFingerprint: this.certificateFingerprint,
+      pairingCode: this.pairingExpiresAt && this.pairingExpiresAt > Date.now() ? this.pairingCode : null,
+      pairingExpiresAt: this.pairingExpiresAt && this.pairingExpiresAt > Date.now() ? this.pairingExpiresAt : null,
+      devices: [...this.devices.values()].map(({ id, name, pairedAt, lastSeenAt }) => ({
+        id,
+        name,
+        pairedAt,
+        lastSeenAt,
+        connected: this.connected.get(id)?.readyState === WebSocket.OPEN,
+      })),
+    };
+  }
+
+  async start(): Promise<SyncStatus> {
+    if (!this.server?.listening) await this.startServer();
+    return this.refreshPairingCode();
+  }
+
+  refreshPairingCode(): SyncStatus {
+    if (!this.server?.listening) throw new Error("Start sharing before creating a pairing code.");
+    if (this.pairingTimer) clearTimeout(this.pairingTimer);
+    this.pairingCode = createPairingCode();
+    this.pairingExpiresAt = Date.now() + PAIRING_TTL_MS;
+    this.pairingTimer = setTimeout(() => {
+      this.pairingCode = null;
+      this.pairingExpiresAt = null;
+      this.pairingTimer = undefined;
+      this.publishStatus();
+    }, PAIRING_TTL_MS);
+    this.publishStatus();
+    return this.getStatus();
+  }
+
+  async stop(): Promise<SyncStatus> {
+    if (this.pairingTimer) clearTimeout(this.pairingTimer);
+    if (this.heartbeat) clearInterval(this.heartbeat);
+    this.pairingTimer = undefined;
+    this.heartbeat = undefined;
+    this.pairingCode = null;
+    this.pairingExpiresAt = null;
+    for (const socket of this.connected.values()) socket.close(1001, "Desktop sync stopped");
+    this.connected.clear();
+    const server = this.server;
+    const webSockets = this.webSockets;
+    this.server = undefined;
+    this.webSockets = undefined;
+    if (server) {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => error ? reject(error) : resolve());
+      });
+    }
+    if (webSockets) await new Promise<void>((resolve) => webSockets.close(() => resolve()));
+    this.publishStatus();
+    return this.getStatus();
+  }
+
+  async revokeDevice(deviceId: string): Promise<SyncStatus> {
+    const device = this.devices.get(deviceId);
+    if (!device) throw new Error("Paired device not found.");
+    this.devices.delete(deviceId);
+    this.connected.get(deviceId)?.close(4001, "Device access revoked");
+    this.connected.delete(deviceId);
+    await this.persistDevices();
+    this.publishStatus();
+    return this.getStatus();
+  }
+
+  publish(event: Record<string, unknown>): void {
+    const message = JSON.stringify({ type: "event", ...event });
+    for (const socket of this.connected.values()) {
+      if (socket.readyState === WebSocket.OPEN) socket.send(message);
+    }
+  }
+
+  async publishSnapshot(): Promise<void> {
+    await Promise.all([...this.connected.values()].map((socket) => this.sendSnapshot(socket)));
+  }
+
+  private async startServer(): Promise<void> {
+    const { cert, privateKey } = await this.loadCertificate();
+    this.certificateFingerprint = createHash("sha256")
+      .update(new X509Certificate(cert).raw)
+      .digest("hex")
+      .toUpperCase();
+    const webSockets = new WebSocketServer({ noServer: true, maxPayload: 1024 });
+    const server = createServer({ cert, key: privateKey }, (request, res) => {
+      void this.handleHttpRequest(request, res);
+    });
+    server.on("upgrade", (request, socket, head) => {
+      const requestUrl = new URL(request.url ?? "/", "https://localhost");
+      if (requestUrl.pathname !== "/sync" || request.headers.upgrade?.toLowerCase() !== "websocket") {
+        socket.destroy();
+        return;
+      }
+      const authorization = request.headers.authorization;
+      const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : "";
+      const device = [...this.devices.values()].find((item) => item.token === token);
+      if (!device) {
+        socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        return;
+      }
+      if (!this.server?.listening) {
+        socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        return;
+      }
+      webSockets.handleUpgrade(request, socket, head, (client) => {
+        this.connected.get(device.id)?.close(4000, "Connection replaced");
+        this.connected.set(device.id, client);
+        device.lastSeenAt = Date.now();
+        client.on("message", () => {});
+        client.on("close", () => {
+          if (this.connected.get(device.id) === client) this.connected.delete(device.id);
+          this.publishStatus();
+        });
+        client.on("error", () => {
+          if (this.connected.get(device.id) === client) this.connected.delete(device.id);
+          this.publishStatus();
+        });
+        webSockets.emit("connection", client, request);
+        void this.sendSnapshot(client);
+        this.publishStatus();
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(PORT, "0.0.0.0", () => {
+        server.removeListener("error", reject);
+        resolve();
+      });
+    });
+    this.server = server;
+    this.webSockets = webSockets;
+    this.heartbeat = setInterval(() => {
+      for (const socket of this.connected.values()) {
+        if (socket.readyState === WebSocket.OPEN) socket.ping();
+      }
+    }, 30_000);
+    this.publishStatus();
+  }
+
+  private async loadCertificate(): Promise<{ cert: string; privateKey: string }> {
+    try {
+      const saved = JSON.parse(await readFile(this.certificatePath, "utf8")) as { cert?: unknown; privateKey?: unknown };
+      if (typeof saved.cert === "string" && typeof saved.privateKey === "string") {
+        new X509Certificate(saved.cert);
+        return { cert: saved.cert, privateKey: saved.privateKey };
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    const generated = await generate([{ name: "commonName", value: "OpenCode Manager LAN Sync" }], {
+      keySize: 2048,
+      algorithm: "sha256",
+      notAfterDate: new Date(Date.now() + 10 * 365 * 24 * 60 * 60 * 1000),
+      extensions: [
+        { name: "basicConstraints", cA: false },
+        { name: "keyUsage", digitalSignature: true, keyEncipherment: true },
+        { name: "extKeyUsage", serverAuth: true },
+        { name: "subjectAltName", altNames: [{ type: 2, value: "localhost" }, { type: 7, ip: "127.0.0.1" }] },
+      ],
+    });
+    await mkdir(path.dirname(this.certificatePath), { recursive: true });
+    await writeFile(this.certificatePath, JSON.stringify({ cert: generated.cert, privateKey: generated.private }), {
+      encoding: "utf8",
+      mode: constants.S_IRUSR | constants.S_IWUSR,
+    });
+    return { cert: generated.cert, privateKey: generated.private };
+  }
+
+  private async handleHttpRequest(request: IncomingMessage, res: ServerResponse): Promise<void> {
+    const requestUrl = new URL(request.url ?? "/", "https://localhost");
+    if (request.method !== "POST" || requestUrl.pathname !== "/pair") {
+      response(res, 404, { error: "Not found." });
+      return;
+    }
+    const address = request.socket.remoteAddress ?? "unknown";
+    const now = Date.now();
+    const current = this.attempts.get(address);
+    if (current && now - current.startedAt < PAIRING_ATTEMPT_WINDOW_MS && current.attempts >= MAX_PAIRING_ATTEMPTS) {
+      response(res, 429, { error: "Too many pairing attempts." });
+      return;
+    }
+    const rateLimit = current && now - current.startedAt < PAIRING_ATTEMPT_WINDOW_MS
+      ? current
+      : { startedAt: now, attempts: 0 };
+    rateLimit.attempts += 1;
+    this.attempts.set(address, rateLimit);
+    let payload: PairRequest;
+    try {
+      const parsed = await requestJson(request);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid request.");
+      payload = parsed as PairRequest;
+    } catch {
+      response(res, 400, { error: "Invalid pairing request." });
+      return;
+    }
+    const code = typeof payload.code === "string" ? payload.code.toUpperCase().replace(/[\s-]/g, "") : "";
+    if (!this.pairingCode || !this.pairingExpiresAt || this.pairingExpiresAt <= now) {
+      response(res, 410, { error: "Pairing code expired." });
+      return;
+    }
+    if (code !== this.pairingCode || typeof payload.deviceName !== "string" || !payload.deviceName.trim()) {
+      response(res, 401, { error: "Pairing code rejected." });
+      return;
+    }
+    const device: StoredDevice = {
+      id: randomUUID(),
+      name: payload.deviceName.trim().slice(0, 40),
+      token: randomBytes(32).toString("base64url"),
+      pairedAt: now,
+      lastSeenAt: now,
+    };
+    this.devices.set(device.id, device);
+    this.pairingCode = null;
+    this.pairingExpiresAt = null;
+    if (this.pairingTimer) clearTimeout(this.pairingTimer);
+    this.pairingTimer = undefined;
+    try {
+      await this.persistDevices();
+    } catch (error) {
+      this.devices.delete(device.id);
+      response(res, 500, { error: "Could not save paired device." });
+      return;
+    }
+    response(res, 200, { deviceId: device.id, token: device.token } satisfies PairResponse);
+    this.publishStatus();
+  }
+
+  private async sendSnapshot(socket: WebSocket): Promise<void> {
+    try {
+      const snapshot = await this.getSnapshot();
+      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "snapshot", ...snapshot }));
+    } catch {
+      socket.close(1011, "Could not load session snapshot");
+    }
+  }
+
+  private async persistDevices(): Promise<void> {
+    const operation = this.saveQueue.then(async () => {
+      await mkdir(path.dirname(this.devicesPath), { recursive: true });
+      const temporaryPath = `${this.devicesPath}.${randomUUID()}.tmp`;
+      await writeFile(temporaryPath, JSON.stringify([...this.devices.values()], null, 2), "utf8");
+      await rename(temporaryPath, this.devicesPath);
+    });
+    this.saveQueue = operation.catch(() => {});
+    await operation;
+  }
+
+  private publishStatus(): void {
+    this.onStatus(this.getStatus());
+  }
+}

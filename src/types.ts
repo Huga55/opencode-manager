@@ -43,6 +43,22 @@ export type AppState = {
   gitBashInstalled: boolean;
   version: string;
 };
+export type SyncDevice = {
+  id: string;
+  name: string;
+  pairedAt: number;
+  connected: boolean;
+  lastSeenAt: number;
+};
+export type SyncStatus = {
+  enabled: boolean;
+  port: number;
+  addresses: string[];
+  certificateFingerprint: string;
+  pairingCode: string | null;
+  pairingExpiresAt: number | null;
+  devices: SyncDevice[];
+};
 
 export type OpenCodeBridge = {
   getState: () => Promise<AppState>;
@@ -67,7 +83,9 @@ export type OpenCodeBridge = {
   sendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean) => Promise<void>;
   cancelPrompt: (sessionId: string) => Promise<void>;
   onOutput: (callback: (event: {
+    projectName: string;
     sessionId: string;
+    sessionTitle: string;
     text?: string;
     activity?: ChatActivity;
     progress?: ChatProgress;
@@ -77,6 +95,12 @@ export type OpenCodeBridge = {
   runTerminalCommand: (project: string, runId: string, command: string) => Promise<number | null>;
   cancelTerminalCommand: (runId: string) => Promise<void>;
   onTerminalOutput: (callback: (event: TerminalOutput) => void) => () => void;
+  getSyncStatus: () => Promise<SyncStatus>;
+  startSync: () => Promise<SyncStatus>;
+  refreshSyncCode: () => Promise<SyncStatus>;
+  stopSync: () => Promise<SyncStatus>;
+  revokeSyncDevice: (deviceId: string) => Promise<SyncStatus>;
+  onSyncStatus: (callback: (status: SyncStatus) => void) => () => void;
   checkForUpdates: () => Promise<{ version: string }>;
   installUpdate: () => Promise<void>;
   onUpdateStatus: (callback: (status: string) => void) => () => void;
