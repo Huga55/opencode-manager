@@ -20,8 +20,8 @@ contextBridge.exposeInMainWorld("opencode", {
   addDroppedFiles: (project: string, paths: string[]) =>
     ipcRenderer.invoke("file:add-dropped", project, paths),
   droppedFilePaths: (files: File[]) => files.map((file) => webUtils.getPathForFile(file)),
-  getModels: (project: string, sandbox: boolean) =>
-    ipcRenderer.invoke("opencode:models", project, sandbox),
+  getModels: (project: string) =>
+    ipcRenderer.invoke("opencode:models", project),
   checkEnvironment: () => ipcRenderer.invoke("opencode:check"),
   setModel: (project: string, model: string) =>
     ipcRenderer.invoke("project:set-model", project, model),

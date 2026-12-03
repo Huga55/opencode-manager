@@ -208,13 +208,13 @@ export default function App() {
   }, [terminalEntries, selectedProject, view]);
 
   useEffect(() => {
-    if (!selectedProject || !state?.workspacePath || (sandbox && !environment?.sandbox)) {
+    if (!selectedProject || !state?.workspacePath) {
       setModels([]);
       return;
     }
     let active = true;
     setError("");
-    void window.opencode.getModels(selectedProject, sandbox).then((items) => {
+    void window.opencode.getModels(selectedProject).then((items) => {
       if (active) setModels(items);
     }).catch((reason: unknown) => {
       if (active) {
@@ -223,7 +223,7 @@ export default function App() {
       }
     });
     return () => { active = false; };
-  }, [selectedProject, state?.workspacePath, sandbox, environment?.sandbox, language]);
+  }, [selectedProject, state?.workspacePath, language]);
 
   const runAction = async (action: () => Promise<unknown>) => {
     setError("");

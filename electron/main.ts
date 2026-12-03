@@ -424,11 +424,10 @@ ipcMain.handle("project:set-model", async (_event, projectName: string, model: s
   await saveState(state);
 });
 
-ipcMain.handle("opencode:models", async (_event, projectName: string, sandbox: boolean) => {
+ipcMain.handle("opencode:models", async (_event, projectName: string) => {
   const state = await loadState();
   const root = projectPath(state.workspacePath, projectName);
-  const command = `${sandbox ? `${sandboxCommand(state)} ` : ""}opencode models`;
-  return (await runBash(command, root, undefined, undefined, sandbox)).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  return (await runBash("opencode models", root)).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 });
 
 ipcMain.handle("opencode:check", async () => {
@@ -439,7 +438,7 @@ ipcMain.handle("opencode:check", async () => {
   const [opencodeResult, sandboxResult] = await Promise.all([
     runBash("command -v opencode && opencode --version", root, undefined, 15_000)
       .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) })),
-    runBash(`${sandboxCommand(state)} opencode models`, root, undefined, 15_000, true)
+    runBash(`${sandboxCommand(state)} --help`, root, undefined, 15_000, true)
       .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) })),
   ]);
   return {
