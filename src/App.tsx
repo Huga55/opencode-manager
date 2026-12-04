@@ -28,7 +28,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AppState, ChatMessage, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, Project, TerminalOutput } from "./types";
+import type { AppState, ChatMessage, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, Project, RawPromptOutput, TerminalOutput } from "./types";
 import type { SyncStatus } from "./types";
 import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
 import QRCode from "qrcode";
@@ -133,6 +133,9 @@ export default function App() {
   const [runningSessionId, setRunningSessionId] = useState<string | null>(null);
   const [clock, setClock] = useState(Date.now());
   const [expandedActivities, setExpandedActivities] = useState<Record<string, boolean>>({});
+  const [expandedRawOutput, setExpandedRawOutput] = useState<Record<string, boolean>>({});
+  const [rawOutputCache, setRawOutputCache] = useState<Record<string, RawPromptOutput>>({});
+  const [loadingRawOutput, setLoadingRawOutput] = useState<Record<string, boolean>>({});
   const [view, setView] = useState<"chat" | "terminal">("chat");
   const [terminalCommand, setTerminalCommand] = useState("");
   const [terminalEntries, setTerminalEntries] = useState<Record<string, TerminalOutput[]>>({});
@@ -334,6 +337,7 @@ export default function App() {
                   content: text === undefined ? last.content : last.content + text,
                   progress: event.progress ?? last.progress,
                   status: event.status ?? last.status,
+                  rawOutputAvailable: event.rawOutputAvailable ?? last.rawOutputAvailable,
                   durationMs: event.durationMs ?? last.durationMs,
                   activities,
                 };
@@ -459,6 +463,23 @@ export default function App() {
       }, 1500);
     } catch (reason) {
       setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+    }
+  };
+
+  const toggleRawOutput = async (messageId: string) => {
+    const shouldExpand = !(expandedRawOutput[messageId] ?? false);
+    setExpandedRawOutput((current) => ({ ...current, [messageId]: shouldExpand }));
+    if (!shouldExpand || rawOutputCache[messageId] || loadingRawOutput[messageId] || !project || !session) return;
+
+    setLoadingRawOutput((current) => ({ ...current, [messageId]: true }));
+    try {
+      const output = await window.opencode.getRawOutput(project.name, session.id, messageId);
+      setRawOutputCache((current) => ({ ...current, [messageId]: output }));
+    } catch (reason) {
+      setExpandedRawOutput((current) => ({ ...current, [messageId]: false }));
+      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+    } finally {
+      setLoadingRawOutput((current) => ({ ...current, [messageId]: false }));
     }
   };
 
@@ -1407,7 +1428,12 @@ export default function App() {
             </div>
           ) : (
             <div className="messages">
-              {activeMessages.map((message, index) => (
+              {activeMessages.map((message, index) => {
+                const rawOutputId = message.id;
+                const rawOutput = rawOutputId ? rawOutputCache[rawOutputId] : undefined;
+                const rawOutputOpen = rawOutputId ? expandedRawOutput[rawOutputId] ?? false : false;
+                const rawOutputIsLoading = rawOutputId ? loadingRawOutput[rawOutputId] ?? false : false;
+                return (
                 <article key={`${index}-${message.role}`} className={`message ${message.role}`}>
                   <div className="message-avatar">{message.role === "user" ? "Y" : <Terminal size={14} />}</div>
                   <div className="message-body">
@@ -1498,9 +1524,44 @@ export default function App() {
                         </>
                       );
                     })()}
+                    {message.role === "assistant" && message.rawOutputAvailable && rawOutputId && (
+                      <section className="raw-output-section">
+                        <button
+                          type="button"
+                          className="raw-output-toggle"
+                          aria-expanded={rawOutputOpen}
+                          onClick={() => void toggleRawOutput(rawOutputId)}
+                        >
+                          {rawOutputOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                          <span>{t("rawOutput")}</span>
+                          {rawOutputIsLoading && <LoaderCircle className="spin" size={13} />}
+                        </button>
+                        {rawOutputOpen && (
+                          <div className="raw-output-viewer">
+                            {rawOutputIsLoading && <p className="raw-output-loading">{t("rawOutputLoading")}</p>}
+                            {rawOutput && (
+                              <>
+                                {(rawOutput.stdoutTruncated || rawOutput.stderrTruncated) && (
+                                  <p className="raw-output-truncated">{t("rawOutputTruncated")}</p>
+                                )}
+                                <div className="raw-output-stream">
+                                  <h4>{t("stdout")}</h4>
+                                  <pre>{rawOutput.stdout || t("rawOutputEmpty")}</pre>
+                                </div>
+                                <div className="raw-output-stream">
+                                  <h4>{t("stderr")}</h4>
+                                  <pre>{rawOutput.stderr || t("rawOutputEmpty")}</pre>
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </section>
+                    )}
                   </div>
                 </article>
-              ))}
+                );
+              })}
             </div>
           )}
         </div> : (

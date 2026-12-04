@@ -11,11 +11,26 @@ declare const __UPDATE_REPOSITORY__: string;
 
 type ChatActivity = { id: string; title: string; detail?: string; status: "running" | "completed" | "error" };
 type ChatProgress = "launching" | "waiting" | "working";
+type RawOutputCapture = {
+  stdout: Buffer[];
+  stderr: Buffer[];
+  stdoutBytes: number;
+  stderrBytes: number;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+};
+type RawPromptOutput = {
+  stdout: string;
+  stderr: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+};
 type StoredMessage = {
   id?: string;
   role: "user" | "assistant";
   content: string;
   sourceDevice?: string;
+  rawOutputAvailable?: boolean;
   status?: "running" | "completed" | "cancelled" | "error";
   progress?: ChatProgress;
   startedAt?: number;
@@ -33,6 +48,7 @@ type PromptOutput = {
   activity?: ChatActivity;
   progress?: ChatProgress;
   status?: StoredMessage["status"];
+  rawOutputAvailable?: boolean;
   durationMs?: number;
 };
 type PromptOutputUpdate = Omit<PromptOutput, "projectName" | "sessionId" | "sessionTitle" | "messageId" | "sourceDevice">;
@@ -58,6 +74,8 @@ type JsonObject = Record<string, unknown>;
 
 const DEFAULT_MODEL = "opencode/big-pickle";
 const statePath = path.join(app.getPath("userData"), "state.json");
+const rawOutputDirectory = path.join(app.getPath("userData"), "raw-output");
+const maxRawOutputBytesPerStream = 5 * 1024 * 1024;
 const gitBashCandidates = [
   process.env.PROGRAMFILES && path.join(process.env.PROGRAMFILES, "Git", "bin", "bash.exe"),
   process.env["PROGRAMFILES(X86)"] && path.join(process.env["PROGRAMFILES(X86)"], "Git", "bin", "bash.exe"),
@@ -104,6 +122,44 @@ async function saveState(state: AppState): Promise<void> {
   const temporaryPath = `${statePath}.${randomUUID()}.tmp`;
   await writeFile(temporaryPath, JSON.stringify(state, null, 2), "utf8");
   await rename(temporaryPath, statePath);
+}
+
+function rawOutputFilePath(messageId: string): string {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(messageId)) {
+    throw new Error("Invalid raw output message ID.");
+  }
+  return path.join(rawOutputDirectory, `${messageId}.json`);
+}
+
+function captureRawOutput(capture: RawOutputCapture, stream: "stdout" | "stderr", chunk: Buffer): void {
+  const bytesKey = stream === "stdout" ? "stdoutBytes" : "stderrBytes";
+  const truncatedKey = stream === "stdout" ? "stdoutTruncated" : "stderrTruncated";
+  const remaining = Math.max(0, maxRawOutputBytesPerStream - capture[bytesKey]);
+  const captured = chunk.subarray(0, remaining);
+  if (captured.length) {
+    capture[stream].push(Buffer.from(captured));
+    capture[bytesKey] += captured.length;
+  }
+  if (captured.length < chunk.length) capture[truncatedKey] = true;
+}
+
+async function writeRawOutput(messageId: string, capture: RawOutputCapture): Promise<void> {
+  await mkdir(rawOutputDirectory, { recursive: true });
+  const output: Record<string, string | boolean> = {
+    stdout: Buffer.concat(capture.stdout).toString("base64"),
+    stderr: Buffer.concat(capture.stderr).toString("base64"),
+    stdoutTruncated: capture.stdoutTruncated,
+    stderrTruncated: capture.stderrTruncated,
+  };
+  await writeFile(rawOutputFilePath(messageId), JSON.stringify(output), "utf8");
+}
+
+async function removeRawOutput(messageId: string): Promise<void> {
+  try {
+    await unlink(rawOutputFilePath(messageId));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
 }
 
 async function getSyncSnapshot(): Promise<SyncSnapshot> {
@@ -562,12 +618,41 @@ ipcMain.handle("session:delete", async (_event, projectName: string, sessionId: 
   const sessionIndex = project?.sessions.findIndex((session) => session.id === sessionId) ?? -1;
   if (!project || sessionIndex < 0) throw new Error("Session not found.");
   if (children.has(sessionId)) throw new Error("Stop the running session before deleting it.");
+  for (const message of project.sessions[sessionIndex].messages) {
+    if (message.id && message.rawOutputAvailable) await removeRawOutput(message.id);
+  }
   project.sessions.splice(sessionIndex, 1);
   if (project.activeSessionId === sessionId) {
     project.activeSessionId = project.sessions[0]?.id ?? "";
   }
   await saveState(state);
   publishSyncSnapshot();
+});
+
+ipcMain.handle("opencode:get-raw-output", async (_event, projectName: string, sessionId: string, messageId: string) => {
+  const state = await loadState();
+  const message = state.projects.find((item) => item.name === projectName)
+    ?.sessions.find((item) => item.id === sessionId)
+    ?.messages.find((item) => item.id === messageId && item.role === "assistant");
+  if (!message?.rawOutputAvailable) throw new Error("Raw output is not available for this message.");
+
+  const parsed: unknown = JSON.parse(await readFile(rawOutputFilePath(messageId), "utf8"));
+  const stored = asObject(parsed);
+  if (
+    !stored ||
+    typeof stored.stdout !== "string" ||
+    typeof stored.stderr !== "string" ||
+    typeof stored.stdoutTruncated !== "boolean" ||
+    typeof stored.stderrTruncated !== "boolean"
+  ) {
+    throw new Error("Saved raw output is invalid.");
+  }
+  return {
+    stdout: Buffer.from(stored.stdout, "base64").toString("utf8"),
+    stderr: Buffer.from(stored.stderr, "base64").toString("utf8"),
+    stdoutTruncated: stored.stdoutTruncated,
+    stderrTruncated: stored.stderrTruncated,
+  } satisfies RawPromptOutput;
 });
 
 ipcMain.handle("file:create", async (_event, projectName: string, name: string) => {
@@ -807,8 +892,9 @@ async function runPromptInternal(
     content: prompt,
     ...(sourceDevice ? { sourceDevice } : {}),
   };
+  const assistantMessageId = randomUUID();
   const assistantMessage: StoredMessage = {
-    id: randomUUID(),
+    id: assistantMessageId,
     role: "assistant",
     content: "",
     status: "running",
@@ -883,8 +969,17 @@ async function runPromptInternal(
   const heartbeat = setInterval(() => {
     if (Date.now() - lastOutputAt >= 8_000) setProgress("waiting");
   }, 4_000);
+  const rawOutputCapture: RawOutputCapture = {
+    stdout: [],
+    stderr: [],
+    stdoutBytes: 0,
+    stderrBytes: 0,
+    stdoutTruncated: false,
+    stderrTruncated: false,
+  };
   let pending = "";
   const output = (chunk: Buffer) => {
+    captureRawOutput(rawOutputCapture, "stdout", chunk);
     lastOutputAt = Date.now();
     pending += chunk.toString();
     const lines = pending.split(/\r?\n/);
@@ -907,6 +1002,7 @@ async function runPromptInternal(
     });
   };
   const outputError = (chunk: Buffer) => {
+    captureRawOutput(rawOutputCapture, "stderr", chunk);
     lastOutputAt = Date.now();
     const text = chunk.toString();
     stderrOutput += text;
@@ -1071,6 +1167,17 @@ async function runPromptInternal(
   }
   if (pending.trim()) emitLine(pending);
   if (stderrPending.trim()) emitStderrLine(stderrPending);
+  try {
+    await writeRawOutput(assistantMessageId, rawOutputCapture);
+    assistantMessage.rawOutputAvailable = true;
+  } catch (reason) {
+    emitActivity({
+      id: "raw-output-save-error",
+      title: "Raw output capture failed",
+      detail: reason instanceof Error ? reason.message : String(reason),
+      status: "error",
+    });
+  }
   const stdoutDetails = assistantMessage.content.trim();
   const hadAssistantText = Boolean(stdoutDetails);
   const stderrDetails = stripInteractiveShellWarnings(stderrOutput);
@@ -1097,6 +1204,7 @@ async function runPromptInternal(
     ...(visibleFailure ? { text: visibleFailure } : {}),
     ...(emptyResponseNotice ? { text: emptyResponseNotice } : {}),
     status: assistantMessage.status,
+    rawOutputAvailable: assistantMessage.rawOutputAvailable,
     durationMs: assistantMessage.durationMs,
   });
   publishSyncSnapshot();

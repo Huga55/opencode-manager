@@ -21,11 +21,18 @@ export type ChatMessage = {
   role: "user" | "assistant";
   content: string;
   sourceDevice?: string;
+  rawOutputAvailable?: boolean;
   status?: "running" | "completed" | "cancelled" | "error";
   progress?: ChatProgress;
   startedAt?: number;
   durationMs?: number;
   activities?: ChatActivity[];
+};
+export type RawPromptOutput = {
+  stdout: string;
+  stderr: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
 };
 export type EnvironmentCheck = {
   opencode: boolean;
@@ -88,6 +95,7 @@ export type OpenCodeBridge = {
   checkEnvironment: () => Promise<EnvironmentCheck>;
   setModel: (project: string, model: string) => Promise<void>;
   sendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean) => Promise<void>;
+  getRawOutput: (project: string, sessionId: string, messageId: string) => Promise<RawPromptOutput>;
   cancelPrompt: (sessionId: string) => Promise<void>;
   onOutput: (callback: (event: {
     projectName: string;
@@ -100,6 +108,7 @@ export type OpenCodeBridge = {
     activity?: ChatActivity;
     progress?: ChatProgress;
     status?: ChatMessage["status"];
+    rawOutputAvailable?: boolean;
     durationMs?: number;
   }) => void) => () => void;
   runTerminalCommand: (project: string, runId: string, command: string) => Promise<number | null>;

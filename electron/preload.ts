@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import type { ImportedFile, SyncStatus } from "../src/types";
+import type { ImportedFile, RawPromptOutput, SyncStatus } from "../src/types";
 
 contextBridge.exposeInMainWorld("opencode", {
   getState: () => ipcRenderer.invoke("app:get-state"),
@@ -36,6 +36,8 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("project:set-model", project, model),
   sendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:prompt", project, sessionId, prompt, sandbox),
+  getRawOutput: (project: string, sessionId: string, messageId: string): Promise<RawPromptOutput> =>
+    ipcRenderer.invoke("opencode:get-raw-output", project, sessionId, messageId),
   cancelPrompt: (sessionId: string) =>
     ipcRenderer.invoke("opencode:cancel", sessionId),
   runTerminalCommand: (project: string, runId: string, command: string) =>
@@ -48,6 +50,7 @@ contextBridge.exposeInMainWorld("opencode", {
     activity?: { id: string; title: string; detail?: string; status: "running" | "completed" | "error" };
     progress?: "launching" | "waiting" | "working";
     status?: "running" | "completed" | "cancelled" | "error";
+    rawOutputAvailable?: boolean;
     durationMs?: number;
   }) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, data: {
@@ -56,6 +59,7 @@ contextBridge.exposeInMainWorld("opencode", {
       activity?: { id: string; title: string; detail?: string; status: "running" | "completed" | "error" };
       progress?: "launching" | "waiting" | "working";
       status?: "running" | "completed" | "cancelled" | "error";
+      rawOutputAvailable?: boolean;
       durationMs?: number;
     }) =>
       callback(data);

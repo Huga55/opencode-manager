@@ -222,6 +222,15 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .activity-row.error .activity-state-dot { background: #e5a099; }
 .activity-row strong { color: #cbd0d7; font-weight: 500; }
 .activity-row p { margin: 2px 0 0; color: #808792; font-family: var(--mono); font-size: 9px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.raw-output-section { margin-top: 8px; border: 1px solid #282c32; border-radius: 7px; background: #121519; }
+.raw-output-toggle { width: 100%; display: flex; align-items: center; gap: 7px; padding: 8px 10px; border: 0; color: #aeb4bd; background: transparent; font-size: 10px; text-align: left; cursor: pointer; }
+.raw-output-toggle:hover { color: #e0e4e9; }
+.raw-output-toggle .spin { margin-left: auto; }
+.raw-output-viewer { max-height: 360px; overflow: auto; padding: 0 10px 10px; }
+.raw-output-loading, .raw-output-truncated { margin: 0 0 8px; color: #e2bd82; font-size: 9px; }
+.raw-output-stream + .raw-output-stream { margin-top: 10px; }
+.raw-output-stream h4 { margin: 0 0 4px; color: #858d99; font-family: var(--mono); font-size: 9px; font-weight: 500; text-transform: uppercase; }
+.raw-output-stream pre { max-height: 220px; overflow: auto; margin: 0; padding: 8px; border: 1px solid #252a31; border-radius: 5px; color: #c6ccd5; background: #0d1013; font-family: var(--mono); font-size: 9px; line-height: 1.5; white-space: pre; }
 .composer-wrap { padding: 10px 22px 12px; background: linear-gradient(transparent, #0d0f12 14%); }
 .composer { max-width: 880px; margin: 0 auto; padding: 12px 13px 9px; border: 1px solid #34383e; border-radius: 10px; background: #171a1f; box-shadow: 0 12px 32px #0000001c; }
 .composer:focus-within { border-color: #626c4e; box-shadow: 0 0 0 1px #8ba36120; }
