@@ -1072,6 +1072,7 @@ async function runPromptInternal(
   if (pending.trim()) emitLine(pending);
   if (stderrPending.trim()) emitStderrLine(stderrPending);
   const stdoutDetails = assistantMessage.content.trim();
+  const hadAssistantText = Boolean(stdoutDetails);
   const stderrDetails = stripInteractiveShellWarnings(stderrOutput);
   const failureOutput = [streamError, stderrDetails].filter(Boolean).join("\n");
   const usageLimit = /Free usage limit reached\.[^\r\n]*/i
@@ -1083,17 +1084,23 @@ async function runPromptInternal(
   session.updatedAt = Date.now();
   if (session.title === "New session") session.title = prompt.slice(0, 48) || "New session";
   const cancelled = cancelledPrompts.delete(sessionId);
-  assistantMessage.status = cancelled ? "cancelled" : exitCode === 0 && !streamError ? "completed" : "error";
+  const emptyResponse = exitCode === 0 && !streamError && !cancelled && !hadAssistantText;
+  const emptyResponseNotice = emptyResponse
+    ? "OpenCode completed successfully but did not send any text to the chat. The selected model or provider may have returned an empty response; check it or try another model."
+    : undefined;
+  if (emptyResponseNotice) assistantMessage.content = emptyResponseNotice;
+  assistantMessage.status = cancelled ? "cancelled" : exitCode === 0 && !streamError && !emptyResponse ? "completed" : "error";
   assistantMessage.progress = undefined;
   assistantMessage.durationMs = Date.now() - startedAt;
   await saveState(state);
   emitOutput({
     ...(visibleFailure ? { text: visibleFailure } : {}),
+    ...(emptyResponseNotice ? { text: emptyResponseNotice } : {}),
     status: assistantMessage.status,
     durationMs: assistantMessage.durationMs,
   });
   publishSyncSnapshot();
-  if ((exitCode !== 0 || streamError) && !cancelled) {
+  if ((exitCode !== 0 || streamError || emptyResponse) && !cancelled) {
     const diagnostics = [
       streamError,
       stdoutDetails
@@ -1101,7 +1108,9 @@ async function runPromptInternal(
         : "",
       stderrDetails ? `${stderrTruncated ? "[Earlier stderr omitted]\n" : ""}${stderrDetails}` : "",
     ].filter(Boolean);
-    const failure = exitCode !== 0
+    const failure = emptyResponse
+      ? "OpenCode completed without returning any text."
+      : exitCode !== 0
       ? `OpenCode exited with code ${exitCode ?? "unknown"}.`
       : "OpenCode reported an error.";
     throw new Error([failure, ...diagnostics].join("\n"));
