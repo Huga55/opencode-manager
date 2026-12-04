@@ -14,6 +14,7 @@ const en = {
   workspace: "WORKSPACE",
   projects: "PROJECTS",
   sessions: "SESSIONS",
+  unreadMessages: "Unread messages",
   projectFiles: "PROJECT FILES",
   emptyProjects: "Your projects will appear here.",
   newProject: "New project",
@@ -65,6 +66,7 @@ const en = {
   refreshPairingCode: "Generate new code",
   pairingCode: "Pairing code",
   pairingCodeExpired: "Code expired. Generate a new one to pair another device.",
+  pairingCodeUnavailable: "Refresh the code to pair a new device.",
   pairingCodeCountdown: "Code expires in {seconds}s",
   syncAddresses: "Desktop address",
   syncNoNetwork: "No local network address found.",
@@ -192,6 +194,7 @@ const ru: Record<keyof typeof en, string> = {
   workspace: "РАБОЧАЯ ПАПКА",
   projects: "ПРОЕКТЫ",
   sessions: "СЕССИИ",
+  unreadMessages: "Непрочитанные сообщения",
   projectFiles: "ФАЙЛЫ ПРОЕКТА",
   emptyProjects: "Здесь появятся ваши проекты.",
   newProject: "Новый проект",
@@ -243,6 +246,7 @@ const ru: Record<keyof typeof en, string> = {
   refreshPairingCode: "Создать новый код",
   pairingCode: "Код подключения",
   pairingCodeExpired: "Срок кода истёк. Создайте новый, чтобы подключить устройство.",
+  pairingCodeUnavailable: "Создайте код, чтобы подключить новое устройство.",
   pairingCodeCountdown: "Код истечёт через {seconds} с",
   syncAddresses: "Адрес компьютера",
   syncNoNetwork: "Адрес локальной сети не найден.",
@@ -423,6 +427,8 @@ export function localizeUpdateStatus(message: string, language: Language): strin
   if (ready) return `Обновление ${ready[1]} готово к установке.`;
   const failed = /^Update download failed: (.+)$/.exec(message);
   if (failed) return `Не удалось скачать обновление: ${failed[1]}`;
+  const updateFailed = /^Update failed: (.+)$/.exec(message);
+  if (updateFailed) return `Не удалось установить обновление: ${updateFailed[1]}`;
   return message;
 }
 

@@ -17,8 +17,10 @@ export type ChatActivity = {
 };
 export type ChatProgress = "launching" | "waiting" | "working";
 export type ChatMessage = {
+  id?: string;
   role: "user" | "assistant";
   content: string;
+  sourceDevice?: string;
   status?: "running" | "completed" | "cancelled" | "error";
   progress?: ChatProgress;
   startedAt?: number;
@@ -91,6 +93,9 @@ export type OpenCodeBridge = {
     projectName: string;
     sessionId: string;
     sessionTitle: string;
+    messageId?: string;
+    sourceDevice?: string;
+    startedMessages?: ChatMessage[];
     text?: string;
     activity?: ChatActivity;
     progress?: ChatProgress;

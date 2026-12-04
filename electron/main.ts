@@ -12,14 +12,30 @@ declare const __UPDATE_REPOSITORY__: string;
 type ChatActivity = { id: string; title: string; detail?: string; status: "running" | "completed" | "error" };
 type ChatProgress = "launching" | "waiting" | "working";
 type StoredMessage = {
+  id?: string;
   role: "user" | "assistant";
   content: string;
+  sourceDevice?: string;
   status?: "running" | "completed" | "cancelled" | "error";
   progress?: ChatProgress;
   startedAt?: number;
   durationMs?: number;
   activities?: ChatActivity[];
 };
+type PromptOutput = {
+  projectName: string;
+  sessionId: string;
+  sessionTitle: string;
+  messageId?: string;
+  sourceDevice?: string;
+  startedMessages?: StoredMessage[];
+  text?: string;
+  activity?: ChatActivity;
+  progress?: ChatProgress;
+  status?: StoredMessage["status"];
+  durationMs?: number;
+};
+type PromptOutputUpdate = Omit<PromptOutput, "projectName" | "sessionId" | "sessionTitle" | "messageId" | "sourceDevice">;
 type StoredSession = {
   id: string;
   opencodeId?: string;
@@ -35,6 +51,7 @@ type AppState = {
   workspaceProjects: Record<string, StoredProject[]>;
   sandbox: boolean;
   sandboxPath: string;
+  syncEnabled: boolean;
 };
 type FileEntry = { name: string; path: string; directory: boolean };
 type JsonObject = Record<string, unknown>;
@@ -74,10 +91,11 @@ async function loadState(): Promise<AppState> {
         : {},
       sandbox: state.sandbox === true,
       sandboxPath: typeof state.sandboxPath === "string" ? state.sandboxPath : "",
+      syncEnabled: state.syncEnabled === true,
     };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    return { workspacePath: "", projects: [], workspaceProjects: {}, sandbox: false, sandboxPath: "" };
+    return { workspacePath: "", projects: [], workspaceProjects: {}, sandbox: false, sandboxPath: "", syncEnabled: false };
   }
 }
 
@@ -305,11 +323,28 @@ app.whenReady().then(async () => {
         request.prompt,
         state.sandbox,
         (output) => window.webContents.send("opencode:output", output),
+        request.deviceName,
       );
     },
   );
   await syncServer.load();
+  const state = await loadState();
+  let syncRestoreError: string | undefined;
+  if (state.syncEnabled) {
+    try {
+      await syncServer.start(false);
+    } catch (error) {
+      syncRestoreError = error instanceof Error ? error.message : String(error);
+    }
+  }
   createWindow();
+  const restoreError = syncRestoreError;
+  const window = mainWindow;
+  if (restoreError && window) {
+    window.once("ready-to-show", () => {
+      dialog.showErrorBox("Mobile sharing could not be restored", restoreError);
+    });
+  }
   autoUpdater.on("update-available", (info) => {
     mainWindow?.webContents.send("app:update-status", `Downloading version ${info.version}…`);
     void autoUpdater.downloadUpdate().catch((error: unknown) => {
@@ -319,6 +354,9 @@ app.whenReady().then(async () => {
   });
   autoUpdater.on("update-not-available", () => {
     mainWindow?.webContents.send("app:update-status", "You are using the latest version.");
+  });
+  autoUpdater.on("error", (error) => {
+    mainWindow?.webContents.send("app:update-status", `Update failed: ${error.message}`);
   });
   autoUpdater.on("download-progress", (progress) => {
     mainWindow?.webContents.send("app:update-status", `Downloading update: ${Math.round(progress.percent)}%`);
@@ -345,9 +383,33 @@ app.on("before-quit", () => {
 });
 
 ipcMain.handle("sync:get-status", () => getSyncServer().getStatus());
-ipcMain.handle("sync:start", () => getSyncServer().start());
+ipcMain.handle("sync:start", async () => {
+  const state = await loadState();
+  const previous = state.syncEnabled;
+  state.syncEnabled = true;
+  await saveState(state);
+  try {
+    return await getSyncServer().start();
+  } catch (error) {
+    state.syncEnabled = previous;
+    await saveState(state);
+    throw error;
+  }
+});
 ipcMain.handle("sync:refresh-code", () => getSyncServer().refreshPairingCode());
-ipcMain.handle("sync:stop", () => getSyncServer().stop());
+ipcMain.handle("sync:stop", async () => {
+  const state = await loadState();
+  const previous = state.syncEnabled;
+  state.syncEnabled = false;
+  await saveState(state);
+  try {
+    return await getSyncServer().stop();
+  } catch (error) {
+    state.syncEnabled = previous;
+    await saveState(state);
+    throw error;
+  }
+});
 ipcMain.handle("sync:revoke-device", (_event, deviceId: string) => getSyncServer().revokeDevice(deviceId));
 ipcMain.handle("sync:set-device-prompt-permission", (_event, deviceId: string, allowed: boolean) =>
   getSyncServer().setDevicePromptPermission(deviceId, allowed));
@@ -701,23 +763,15 @@ async function runPrompt(
   sessionId: string,
   prompt: string,
   sandbox: boolean,
-  sendOutput: (output: {
-    projectName: string;
-    sessionId: string;
-    sessionTitle: string;
-    text?: string;
-    activity?: ChatActivity;
-    progress?: ChatProgress;
-    status?: StoredMessage["status"];
-    durationMs?: number;
-  }) => void,
+  sendOutput: (output: PromptOutput) => void,
+  sourceDevice?: string,
 ): Promise<void> {
   if (activePromptSessions.has(sessionId) || children.has(sessionId)) {
     throw new Error("Stop the running session before sending another prompt.");
   }
   activePromptSessions.add(sessionId);
   try {
-    await runPromptInternal(projectName, sessionId, prompt, sandbox, sendOutput);
+    await runPromptInternal(projectName, sessionId, prompt, sandbox, sendOutput, sourceDevice);
   } finally {
     activePromptSessions.delete(sessionId);
   }
@@ -728,16 +782,8 @@ async function runPromptInternal(
   sessionId: string,
   prompt: string,
   sandbox: boolean,
-  sendOutput: (output: {
-    projectName: string;
-    sessionId: string;
-    sessionTitle: string;
-    text?: string;
-    activity?: ChatActivity;
-    progress?: ChatProgress;
-    status?: StoredMessage["status"];
-    durationMs?: number;
-  }) => void,
+  sendOutput: (output: PromptOutput) => void,
+  sourceDevice?: string,
 ): Promise<void> {
   const state = await loadState();
   const project = state.projects.find((item) => item.name === projectName);
@@ -756,15 +802,25 @@ async function runPromptInternal(
   if (!gitBashPath) throw new Error("Git Bash is not installed. Install Git for Windows to continue.");
   cancelledPrompts.delete(sessionId);
   const startedAt = Date.now();
-  session.messages.push(
-    { role: "user", content: prompt },
-    { role: "assistant", content: "", status: "running", progress: "launching", startedAt, activities: [] },
-  );
+  const userMessage: StoredMessage = {
+    role: "user",
+    content: prompt,
+    ...(sourceDevice ? { sourceDevice } : {}),
+  };
+  const assistantMessage: StoredMessage = {
+    id: randomUUID(),
+    role: "assistant",
+    content: "",
+    status: "running",
+    progress: "launching",
+    startedAt,
+    activities: [],
+  };
+  session.messages.push(userMessage, assistantMessage);
   session.updatedAt = startedAt;
   if (session.title === "New session") session.title = prompt.slice(0, 48) || "New session";
   await saveState(state);
   publishSyncSnapshot();
-  const assistantMessage = session.messages[session.messages.length - 1];
   const workingDirectory = projectPath(state.workspacePath, projectName);
   const launchActivity: ChatActivity = {
     id: "launcher",
@@ -772,15 +828,17 @@ async function runPromptInternal(
     detail: `${sandbox ? "sbx run opencode" : "opencode"} · ${workingDirectory}`,
     status: "running",
   };
-  const emitOutput = (output: {
-    text?: string;
-    activity?: ChatActivity;
-    progress?: ChatProgress;
-    status?: StoredMessage["status"];
-    durationMs?: number;
-  }) => {
-    sendOutput({ projectName, sessionId, sessionTitle: session.title, ...output });
-    syncServer?.publish({ projectName, sessionId, sessionTitle: session.title, ...output });
+  const emitOutput = (output: PromptOutputUpdate) => {
+    const event: PromptOutput = {
+      projectName,
+      sessionId,
+      sessionTitle: session.title,
+      messageId: assistantMessage.id,
+      ...(sourceDevice ? { sourceDevice } : {}),
+      ...output,
+    };
+    sendOutput(event);
+    syncServer?.publish(event);
     if (
       output.status &&
       Notification.isSupported() &&
@@ -799,7 +857,7 @@ async function runPromptInternal(
     }
   };
   assistantMessage.activities = [launchActivity];
-  emitOutput({ activity: launchActivity, progress: "launching" });
+  emitOutput({ startedMessages: [userMessage, assistantMessage], activity: launchActivity, progress: "launching" });
   const child = spawn(gitBashPath, [sandbox ? "-lic" : "-lc", command], {
     cwd: workingDirectory,
     windowsHide: true,

@@ -66,6 +66,8 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .project-row svg:first-child { color: #9caa80; }
 .project-row:hover, .session-row:hover, .file-row:hover { background: #1a1d22; color: #e0e2e5; }
 .project-row.selected, .session-row.selected, .file-row.selected { color: #e7ebdd; background: #20251b; }
+.project-row.unread, .session-row.unread { color: #e6edda; font-weight: 600; }
+.project-row .unread-indicator, .session-row .unread-indicator { width: 7px; height: 7px; flex: 0 0 7px; overflow: visible; border-radius: 50%; background: var(--accent); box-shadow: 0 0 7px #c7f36b70; }
 .row-chevron { margin-left: auto; opacity: 0; }
 .project-row:hover .row-chevron, .project-row.selected .row-chevron { opacity: .7; }
 .empty-sidebar { padding: 10px; color: #626873; font-size: 11px; line-height: 1.6; }
@@ -303,6 +305,7 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: #8
 .sync-qr-frame { width: 180px; height: 180px; display: grid; place-items: center; overflow: hidden; border-radius: 7px; background: #fff; }
 .sync-qr-frame img { width: 100%; height: 100%; object-fit: contain; }
 .sync-qr-placeholder { color: #8b929c; }
+.sync-qr-placeholder-text { max-width: 150px; color: #59616b; font-size: 11px; line-height: 1.5; text-align: center; }
 .sync-code-label, .sync-field-label { margin-top: 12px; color: #878e98; font-family: var(--mono); font-size: 8px; letter-spacing: .8px; text-transform: uppercase; }
 .sync-code { margin-top: 4px; color: #e2edcf; font-family: var(--mono); font-size: 25px; font-weight: 700; letter-spacing: 3px; }
 .sync-expiry { min-height: 16px; margin-top: 5px; color: #9298a2; font-size: 9px; line-height: 1.5; }

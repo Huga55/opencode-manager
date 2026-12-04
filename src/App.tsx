@@ -35,9 +35,23 @@ import QRCode from "qrcode";
 
 type OpenFile = { path: string; content: string; editable: boolean; dirty: boolean };
 type DeleteDialog = { kind: "session"; sessionId: string; name: string } | { kind: "file"; path: string };
+const UNREAD_SESSIONS_STORAGE_KEY = "opencode-manager-unread-sessions";
 
 function activeSession(project: Project | null) {
   return project?.sessions.find((session) => session.id === project.activeSessionId) ?? null;
+}
+
+function sessionReadKey(projectName: string, sessionId: string) {
+  return JSON.stringify([projectName, sessionId]);
+}
+
+function loadUnreadSessions(): Set<string> {
+  try {
+    const stored: unknown = JSON.parse(window.localStorage.getItem(UNREAD_SESSIONS_STORAGE_KEY) ?? "[]");
+    return new Set(Array.isArray(stored) ? stored.filter((key): key is string => typeof key === "string") : []);
+  } catch {
+    return new Set();
+  }
 }
 
 function directoryCacheKey(projectName: string, directoryPath: string) {
@@ -136,6 +150,7 @@ export default function App() {
   const [dropTargetDirectory, setDropTargetDirectory] = useState<string | null>(null);
   const [pendingPromptPermission, setPendingPromptPermission] = useState<SyncStatus["devices"][number] | null>(null);
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
+  const [unreadSessions, setUnreadSessions] = useState<Set<string>>(loadUnreadSessions);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateReady, setUpdateReady] = useState(false);
   const [syncDialog, setSyncDialog] = useState(false);
@@ -153,6 +168,24 @@ export default function App() {
   const session = activeSession(project);
   const t = (key: TranslationKey, values?: Record<string, string | number>) => translate(language, key, values);
   const diagnosticSuffix = (value?: string) => value ? `\n${localizeProbeDiagnostic(value, language)}` : "";
+  const markSessionRead = useCallback((projectName: string, sessionId: string) => {
+    const key = sessionReadKey(projectName, sessionId);
+    setUnreadSessions((current) => {
+      if (!current.has(key)) return current;
+      const next = new Set(current);
+      next.delete(key);
+      return next;
+    });
+  }, []);
+  const markSessionUnread = useCallback((projectName: string, sessionId: string) => {
+    const key = sessionReadKey(projectName, sessionId);
+    setUnreadSessions((current) => {
+      if (current.has(key)) return current;
+      const next = new Set(current);
+      next.add(key);
+      return next;
+    });
+  }, []);
   const languageControl = (
     <div className="language-switch" role="group" aria-label={t("language")}>
       <button type="button" className={language === "en" ? "selected" : ""} onClick={() => setLanguage("en")}>EN</button>
@@ -170,6 +203,20 @@ export default function App() {
   useEffect(() => {
     window.localStorage.setItem("opencode-manager-language", language);
   }, [language]);
+
+  useEffect(() => {
+    window.localStorage.setItem(UNREAD_SESSIONS_STORAGE_KEY, JSON.stringify([...unreadSessions]));
+  }, [unreadSessions]);
+
+  useEffect(() => {
+    const handleFocus = () => {
+      if (view === "chat" && project?.name && session?.id) {
+        markSessionRead(project.name, session.id);
+      }
+    };
+    window.addEventListener("focus", handleFocus);
+    return () => window.removeEventListener("focus", handleFocus);
+  }, [markSessionRead, project?.name, session?.id, view]);
 
   useEffect(() => {
     let active = true;
@@ -245,20 +292,36 @@ export default function App() {
       if (event.status === "completed") setStatus(`${event.sessionTitle}: ${t("responseComplete")}`);
       else if (event.status === "error") setStatus(`${event.sessionTitle}: ${t("runFailed")}`);
       else if (event.status === "cancelled") setStatus(`${event.sessionTitle}: ${t("stopped")}`);
+      const currentChatVisible = selectedProject === event.projectName &&
+        session?.id === sessionId &&
+        view === "chat" &&
+        document.hasFocus();
+      if (event.sourceDevice && (event.startedMessages || event.status)) {
+        if (currentChatVisible) markSessionRead(event.projectName, sessionId);
+        else markSessionUnread(event.projectName, sessionId);
+      }
       setState((current) => {
         if (!current) return current;
         return {
           ...current,
           projects: current.projects.map((item) => {
-            if (item.name !== selectedProject) return item;
             return {
               ...item,
               sessions: item.sessions.map((entry) => {
                 if (entry.id !== sessionId) return entry;
                 const messages = [...(entry.messages ?? [])];
-                const messageIndex = messages.length - 1;
+                const incomingAssistant = event.startedMessages?.find((message) => message.role === "assistant");
+                if (
+                  event.startedMessages?.length &&
+                  (!incomingAssistant?.id || !messages.some((message) => message.id === incomingAssistant.id))
+                ) {
+                  messages.push(...event.startedMessages);
+                }
+                const messageIndex = event.messageId
+                  ? messages.findIndex((message) => message.id === event.messageId)
+                  : messages.length - 1;
                 const last = messages[messageIndex];
-                if (last?.role !== "assistant") return entry;
+                if (!last || last.role !== "assistant") return { ...entry, messages };
                 let activities = last.activities;
                 if (event.activity) {
                   activities = [...(activities ?? [])];
@@ -274,7 +337,13 @@ export default function App() {
                   durationMs: event.durationMs ?? last.durationMs,
                   activities,
                 };
-                return { ...entry, messages };
+                const lastUpdatedAt = event.startedMessages?.find((message) => message.role === "assistant")?.startedAt;
+                return {
+                  ...entry,
+                  title: event.sessionTitle || entry.title,
+                  updatedAt: event.status ? Date.now() : lastUpdatedAt ?? entry.updatedAt,
+                  messages,
+                };
               }),
             };
           }),
@@ -282,7 +351,7 @@ export default function App() {
       });
     });
     return unsubscribe;
-  }, [selectedProject, language]);
+  }, [language, markSessionRead, markSessionUnread, selectedProject, session?.id, view]);
 
   useEffect(() => {
     if (!running) return;
@@ -451,6 +520,7 @@ export default function App() {
         opened.activeSessionId = newSession.id;
       }
       await refresh();
+      if (opened.activeSessionId) markSessionRead(name, opened.activeSessionId);
     });
   };
 
@@ -471,6 +541,7 @@ export default function App() {
     if (!project) return;
     await runAction(async () => {
       await window.opencode.selectSession(project.name, id);
+      markSessionRead(project.name, id);
       setState((current) => current ? {
         ...current,
         projects: current.projects.map((item) =>
@@ -484,6 +555,7 @@ export default function App() {
     setDeleteDialog(null);
     await runAction(async () => {
       await window.opencode.deleteSession(project.name, sessionId);
+      markSessionRead(project.name, sessionId);
       await refresh();
     });
   };
@@ -504,20 +576,6 @@ export default function App() {
     setRunning(true);
     setRunningSessionId(session.id);
     setError("");
-    setState((current) => current ? {
-      ...current,
-      projects: current.projects.map((item) => item.name === project.name ? {
-        ...item,
-        sessions: item.sessions.map((entry) => entry.id === session.id ? {
-          ...entry,
-          messages: [
-            ...(entry.messages ?? []),
-            { role: "user", content: prompt },
-            { role: "assistant", content: "", status: "running", progress: "launching", startedAt: Date.now(), activities: [] },
-          ],
-        } : entry),
-      } : item),
-    } : current);
     try {
       await window.opencode.sendPrompt(project.name, session.id, prompt, sandbox);
       const fresh = await window.opencode.getState();
@@ -821,6 +879,14 @@ export default function App() {
     setUpdateBusy(false);
   };
 
+  const installUpdate = async () => {
+    try {
+      await window.opencode.installUpdate();
+    } catch (reason) {
+      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+    }
+  };
+
   const messages = useMemo(() => session?.messages ?? [], [session]);
   const executionLabel = sandbox
     ? environment === null ? t("modeChecking") : environment.sandbox ? t("modeActive") : t("modeUnavailable")
@@ -947,7 +1013,11 @@ export default function App() {
           <div className="sync-content">
             <div className="sync-pairing-card">
               <div className="sync-qr-frame">
-                {syncQr ? <img src={syncQr} alt={t("mobileSync")} /> : <div className="sync-qr-placeholder"><LoaderCircle className="spin" size={22} /></div>}
+                {syncQr
+                  ? <img src={syncQr} alt={t("mobileSync")} />
+                  : syncInfo.pairingCode
+                    ? <div className="sync-qr-placeholder"><LoaderCircle className="spin" size={22} /></div>
+                    : <span className="sync-qr-placeholder-text">{t("pairingCodeUnavailable")}</span>}
               </div>
               <div className="sync-code-label">{t("pairingCode")}</div>
               <div className="sync-code">{syncInfo.pairingCode
@@ -1124,7 +1194,7 @@ export default function App() {
         {nameDialogContent}
         {syncDialogContent}
         {error && <div className="toast error-toast">{error}<button onClick={() => setError("")}><X size={14} /></button></div>}
-        {status && <div className="toast status-toast">{status}{updateReady && <button className="restart-update" onClick={() => void window.opencode.installUpdate()}>{t("restartUpdate")}</button>}<button onClick={() => setStatus("")}><X size={14} /></button></div>}
+        {status && <div className="toast status-toast">{status}{updateReady && <button className="restart-update" onClick={() => void installUpdate()}>{t("restartUpdate")}</button>}<button onClick={() => setStatus("")}><X size={14} /></button></div>}
       </div>
     );
   }
@@ -1219,18 +1289,25 @@ export default function App() {
       <aside className="project-sidebar">
         <div className="sidebar-heading"><span>{t("projects")}</span><button className="plain-button" onClick={createProject} title={t("createProject")}><Plus size={16} /></button></div>
         <div className="project-list">
-          {state.projects.map((item) => (
-            <button key={item.name} className={`project-row ${item.name === project.name ? "selected" : ""}`} onClick={() => openProject(item.name)}>
-              <Folder size={16} /><span>{item.name}</span><ChevronRight size={14} className="row-chevron" />
-            </button>
-          ))}
+          {state.projects.map((item) => {
+            const hasUnread = item.sessions.some((entry) => unreadSessions.has(sessionReadKey(item.name, entry.id)));
+            return (
+              <button key={item.name} className={`project-row ${item.name === project.name ? "selected" : ""} ${hasUnread ? "unread" : ""}`} onClick={() => openProject(item.name)}>
+                <Folder size={16} /><span>{item.name}</span>
+                {hasUnread && <span className="unread-indicator" title={t("unreadMessages")} />}
+                <ChevronRight size={14} className="row-chevron" />
+              </button>
+            );
+          })}
         </div>
         <div className="sidebar-section-title session-heading"><span>{t("sessions")}</span><button className="plain-button" onClick={newSession} title={t("newSession")}><Plus size={16} /></button></div>
         <div className="session-list">
-          {project.sessions.map((item) => (
+          {[...project.sessions].sort((left, right) => right.updatedAt - left.updatedAt).map((item) => (
             <div key={item.id} className="session-row-item">
-              <button className={`session-row ${item.id === session?.id ? "selected" : ""}`} onClick={() => selectSession(item.id)}>
+              <button className={`session-row ${item.id === session?.id ? "selected" : ""} ${unreadSessions.has(sessionReadKey(project.name, item.id)) ? "unread" : ""}`} onClick={() => selectSession(item.id)}>
                 <MessageSquarePlus size={15} /><span>{item.title}</span>
+                {unreadSessions.has(sessionReadKey(project.name, item.id)) &&
+                  <span className="unread-indicator" title={t("unreadMessages")} />}
               </button>
               <button
                 className="session-delete-button"
@@ -1335,7 +1412,11 @@ export default function App() {
                   <div className="message-avatar">{message.role === "user" ? "Y" : <Terminal size={14} />}</div>
                   <div className="message-body">
                     <div className="message-heading">
-                      <div className="message-label">{message.role === "user" ? t("you") : t("openCode")}</div>
+                      <div className="message-label">
+                        {message.role === "user"
+                          ? message.sourceDevice ? `${t("you")} (${message.sourceDevice})` : t("you")
+                          : t("openCode")}
+                      </div>
                       {message.role === "assistant" && message.content && message.status !== "running" && (
                         <button
                           type="button"
@@ -1532,7 +1613,7 @@ export default function App() {
       {nameDialogContent}
       {syncDialogContent}
       {deleteDialogContent}
-      {status && <div className="toast status-toast">{status}{updateReady && <button className="restart-update" onClick={() => void window.opencode.installUpdate()}>{t("restartUpdate")}</button>}<button onClick={() => setStatus("")}><X size={14} /></button></div>}
+      {status && <div className="toast status-toast">{status}{updateReady && <button className="restart-update" onClick={() => void installUpdate()}>{t("restartUpdate")}</button>}<button onClick={() => setStatus("")}><X size={14} /></button></div>}
       {error && <div className="toast error-toast">{error}<button onClick={() => setError("")}><X size={14} /></button></div>}
     </div>
   );

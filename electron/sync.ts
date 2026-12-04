@@ -42,8 +42,10 @@ export type SyncSnapshot = {
       title: string;
       updatedAt: number;
       messages: Array<{
+        id?: string;
         role: "user" | "assistant";
         content: string;
+        sourceDevice?: string;
         status?: "running" | "completed" | "cancelled" | "error";
         progress?: "launching" | "waiting" | "working";
         startedAt?: number;
@@ -71,7 +73,13 @@ type StoredDevice = {
 type PairRequest = { code?: unknown; deviceName?: unknown };
 type PairResponse = { deviceId: string; token: string };
 type RateLimit = { startedAt: number; attempts: number };
-export type SyncPromptRequest = { requestId: string; projectName: string; sessionId: string; prompt: string };
+export type SyncPromptRequest = {
+  requestId: string;
+  projectName: string;
+  sessionId: string;
+  prompt: string;
+  deviceName: string;
+};
 
 const MAX_PROMPT_BYTES = 24 * 1024;
 const REQUEST_ID_PATTERN = /^[0-9a-f-]{36}$/i;
@@ -182,9 +190,9 @@ export class DesktopSyncServer {
     };
   }
 
-  async start(): Promise<SyncStatus> {
+  async start(createPairingCode = true): Promise<SyncStatus> {
     if (!this.server?.listening) await this.startServer();
-    return this.refreshPairingCode();
+    return createPairingCode ? this.refreshPairingCode() : this.getStatus();
   }
 
   refreshPairingCode(): SyncStatus {
@@ -513,7 +521,7 @@ export class DesktopSyncServer {
       return;
     }
     try {
-      await this.onPrompt(deviceId, { requestId, projectName, sessionId, prompt });
+      await this.onPrompt(deviceId, { requestId, projectName, sessionId, prompt, deviceName: device.name });
       this.sendCommandResult(socket, requestId, true);
     } catch (error) {
       this.sendCommandResult(socket, requestId, false, error instanceof Error ? error.message : String(error));
