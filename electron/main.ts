@@ -866,6 +866,7 @@ async function runPromptInternal(
   children.set(sessionId, child);
   let lastOutputAt = startedAt;
   let eventSequence = 0;
+  let rootSessionID = opencodeId;
   let streamError: string | undefined;
   const setProgress = (progress: ChatProgress) => {
     if (assistantMessage.progress === progress) return;
@@ -966,9 +967,13 @@ async function runPromptInternal(
 
     const sessionID = stringValue(eventData.sessionID);
     if (sessionID) {
-      if (sandbox) session.sandboxOpencodeId = sessionID;
-      else session.opencodeId = sessionID;
+      if (!rootSessionID) rootSessionID = sessionID;
+      if (sessionID === rootSessionID) {
+        if (sandbox) session.sandboxOpencodeId = sessionID;
+        else session.opencodeId = sessionID;
+      }
     }
+    const isRootSessionEvent = !sessionID || !rootSessionID || sessionID === rootSessionID;
     const type = stringValue(eventData.type) ?? "";
     const part = asObject(eventData.part) ?? {};
     const partID = stringValue(part.id);
@@ -1020,11 +1025,12 @@ async function runPromptInternal(
 
     if (type === "error") {
       const error = asObject(eventData.error);
-      streamError = stringValue(error?.message) ?? stringValue(eventData.message) ?? stringValue(eventData.error);
+      const errorMessage = stringValue(error?.message) ?? stringValue(eventData.message) ?? stringValue(eventData.error);
+      if (isRootSessionEvent) streamError = errorMessage;
       emitActivity({
         id: `error-${Date.now()}`,
         title: "OpenCode error",
-        detail: streamError ?? "OpenCode reported an error.",
+        detail: errorMessage ?? "OpenCode reported an error.",
         status: "error",
       });
       return;
@@ -1065,6 +1071,15 @@ async function runPromptInternal(
   }
   if (pending.trim()) emitLine(pending);
   if (stderrPending.trim()) emitStderrLine(stderrPending);
+  const stdoutDetails = assistantMessage.content.trim();
+  const stderrDetails = stripInteractiveShellWarnings(stderrOutput);
+  const failureOutput = [streamError, stderrDetails].filter(Boolean).join("\n");
+  const usageLimit = /Free usage limit reached\.[^\r\n]*/i
+    .exec(stripTerminalControlSequences(failureOutput))?.[0].trim();
+  const visibleFailure = usageLimit && !assistantMessage.content.includes(usageLimit)
+    ? `${assistantMessage.content.trim() ? "\n\n" : ""}[OpenCode error] ${usageLimit}`
+    : undefined;
+  if (visibleFailure) assistantMessage.content += visibleFailure;
   session.updatedAt = Date.now();
   if (session.title === "New session") session.title = prompt.slice(0, 48) || "New session";
   const cancelled = cancelledPrompts.delete(sessionId);
@@ -1073,13 +1088,12 @@ async function runPromptInternal(
   assistantMessage.durationMs = Date.now() - startedAt;
   await saveState(state);
   emitOutput({
+    ...(visibleFailure ? { text: visibleFailure } : {}),
     status: assistantMessage.status,
     durationMs: assistantMessage.durationMs,
   });
   publishSyncSnapshot();
   if ((exitCode !== 0 || streamError) && !cancelled) {
-    const stdoutDetails = assistantMessage.content.trim();
-    const stderrDetails = stripInteractiveShellWarnings(stderrOutput);
     const diagnostics = [
       streamError,
       stdoutDetails
