@@ -1,4 +1,6 @@
 export type FileEntry = { name: string; path: string; directory: boolean };
+export type DroppedFile = { file: File; relativePath: string };
+export type ImportedFile = { sourcePath: string; relativePath: string };
 export type Session = { id: string; title: string; updatedAt: number; messages?: ChatMessage[] };
 export type Project = {
   name: string;
@@ -49,6 +51,7 @@ export type SyncDevice = {
   pairedAt: number;
   connected: boolean;
   lastSeenAt: number;
+  canSendPrompts: boolean;
 };
 export type SyncStatus = {
   enabled: boolean;
@@ -72,11 +75,12 @@ export type OpenCodeBridge = {
   selectSession: (project: string, sessionId: string) => Promise<void>;
   deleteSession: (project: string, sessionId: string) => Promise<void>;
   createFile: (project: string, name: string) => Promise<{ path: string; content: string }>;
+  createDirectory: (project: string, name: string) => Promise<FileEntry>;
   listDirectory: (project: string, path: string) => Promise<FileEntry[]>;
   readFile: (project: string, path: string) => Promise<{ editable: boolean; content: string }>;
   writeFile: (project: string, path: string, content: string) => Promise<void>;
   deleteFile: (project: string, path: string) => Promise<void>;
-  addDroppedFiles: (project: string, paths: string[]) => Promise<FileEntry[]>;
+  addDroppedFiles: (project: string, files: ImportedFile[], directory: string) => Promise<FileEntry[]>;
   droppedFilePaths: (files: File[]) => string[];
   getModels: (project: string) => Promise<string[]>;
   checkEnvironment: () => Promise<EnvironmentCheck>;
@@ -101,6 +105,7 @@ export type OpenCodeBridge = {
   refreshSyncCode: () => Promise<SyncStatus>;
   stopSync: () => Promise<SyncStatus>;
   revokeSyncDevice: (deviceId: string) => Promise<SyncStatus>;
+  setSyncDevicePromptPermission: (deviceId: string, allowed: boolean) => Promise<SyncStatus>;
   onSyncStatus: (callback: (status: SyncStatus) => void) => () => void;
   checkForUpdates: () => Promise<{ version: string }>;
   installUpdate: () => Promise<void>;

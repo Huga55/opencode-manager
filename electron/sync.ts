@@ -20,6 +20,7 @@ export type SyncDeviceSnapshot = {
   pairedAt: number;
   connected: boolean;
   lastSeenAt: number;
+  canSendPrompts: boolean;
 };
 
 export type SyncStatus = {
@@ -64,11 +65,16 @@ type StoredDevice = {
   token: string;
   pairedAt: number;
   lastSeenAt: number;
+  canSendPrompts?: boolean;
 };
 
 type PairRequest = { code?: unknown; deviceName?: unknown };
 type PairResponse = { deviceId: string; token: string };
 type RateLimit = { startedAt: number; attempts: number };
+export type SyncPromptRequest = { requestId: string; projectName: string; sessionId: string; prompt: string };
+
+const MAX_PROMPT_BYTES = 24 * 1024;
+const REQUEST_ID_PATTERN = /^[0-9a-f-]{36}$/i;
 
 function getLanAddresses(): string[] {
   const addresses = new Set<string>();
@@ -116,8 +122,10 @@ export class DesktopSyncServer {
   private readonly certificatePath: string;
   private readonly getSnapshot: () => Promise<SyncSnapshot>;
   private readonly onStatus: (status: SyncStatus) => void;
+  private readonly onPrompt: (deviceId: string, prompt: SyncPromptRequest) => Promise<void>;
   private readonly devices = new Map<string, StoredDevice>();
   private readonly connected = new Map<string, WebSocket>();
+  private readonly permissionUpdates = new Set<string>();
   private readonly attempts = new Map<string, RateLimit>();
   private server: HttpsServer | undefined;
   private webSockets: WebSocketServer | undefined;
@@ -132,11 +140,13 @@ export class DesktopSyncServer {
     userDataPath: string,
     getSnapshot: () => Promise<SyncSnapshot>,
     onStatus: (status: SyncStatus) => void,
+    onPrompt: (deviceId: string, prompt: SyncPromptRequest) => Promise<void>,
   ) {
     this.devicesPath = path.join(userDataPath, "sync-devices.json");
     this.certificatePath = path.join(userDataPath, "sync-tls.json");
     this.getSnapshot = getSnapshot;
     this.onStatus = onStatus;
+    this.onPrompt = onPrompt;
   }
 
   async load(): Promise<void> {
@@ -161,12 +171,13 @@ export class DesktopSyncServer {
       certificateFingerprint: this.certificateFingerprint,
       pairingCode: this.pairingExpiresAt && this.pairingExpiresAt > Date.now() ? this.pairingCode : null,
       pairingExpiresAt: this.pairingExpiresAt && this.pairingExpiresAt > Date.now() ? this.pairingExpiresAt : null,
-      devices: [...this.devices.values()].map(({ id, name, pairedAt, lastSeenAt }) => ({
+      devices: [...this.devices.values()].map(({ id, name, pairedAt, lastSeenAt, canSendPrompts }) => ({
         id,
         name,
         pairedAt,
         lastSeenAt,
         connected: this.connected.get(id)?.readyState === WebSocket.OPEN,
+        canSendPrompts: canSendPrompts === true,
       })),
     };
   }
@@ -219,10 +230,35 @@ export class DesktopSyncServer {
     const device = this.devices.get(deviceId);
     if (!device) throw new Error("Paired device not found.");
     this.devices.delete(deviceId);
+    try {
+      await this.persistDevices();
+    } catch (error) {
+      this.devices.set(deviceId, device);
+      throw error;
+    }
     this.connected.get(deviceId)?.close(4001, "Device access revoked");
     this.connected.delete(deviceId);
-    await this.persistDevices();
     this.publishStatus();
+    return this.getStatus();
+  }
+
+  async setDevicePromptPermission(deviceId: string, canSendPrompts: boolean): Promise<SyncStatus> {
+    const device = this.devices.get(deviceId);
+    if (!device) throw new Error("Paired device not found.");
+    if (typeof canSendPrompts !== "boolean") throw new Error("Invalid device permission.");
+    const previous = device.canSendPrompts;
+    this.permissionUpdates.add(deviceId);
+    device.canSendPrompts = canSendPrompts;
+    try {
+      await this.persistDevices();
+    } catch (error) {
+      device.canSendPrompts = previous;
+      throw error;
+    } finally {
+      this.permissionUpdates.delete(deviceId);
+    }
+    this.publishStatus();
+    await this.publishSnapshot();
     return this.getStatus();
   }
 
@@ -234,7 +270,8 @@ export class DesktopSyncServer {
   }
 
   async publishSnapshot(): Promise<void> {
-    await Promise.all([...this.connected.values()].map((socket) => this.sendSnapshot(socket)));
+    await Promise.all([...this.connected.entries()].map(([deviceId, socket]) =>
+      this.sendSnapshot(socket, this.devices.get(deviceId))));
   }
 
   private async startServer(): Promise<void> {
@@ -243,7 +280,7 @@ export class DesktopSyncServer {
       .update(new X509Certificate(cert).raw)
       .digest("hex")
       .toUpperCase();
-    const webSockets = new WebSocketServer({ noServer: true, maxPayload: 1024 });
+    const webSockets = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 });
     const server = createServer({ cert, key: privateKey }, (request, res) => {
       void this.handleHttpRequest(request, res);
     });
@@ -268,7 +305,9 @@ export class DesktopSyncServer {
         this.connected.get(device.id)?.close(4000, "Connection replaced");
         this.connected.set(device.id, client);
         device.lastSeenAt = Date.now();
-        client.on("message", () => {});
+        client.on("message", (data) => {
+          void this.handleClientMessage(device.id, client, data.toString());
+        });
         client.on("close", () => {
           if (this.connected.get(device.id) === client) this.connected.delete(device.id);
           this.publishStatus();
@@ -278,7 +317,7 @@ export class DesktopSyncServer {
           this.publishStatus();
         });
         webSockets.emit("connection", client, request);
-        void this.sendSnapshot(client);
+        void this.sendSnapshot(client, device);
         this.publishStatus();
       });
     });
@@ -370,6 +409,7 @@ export class DesktopSyncServer {
       token: randomBytes(32).toString("base64url"),
       pairedAt: now,
       lastSeenAt: now,
+      canSendPrompts: false,
     };
     this.devices.set(device.id, device);
     this.pairingCode = null;
@@ -387,13 +427,107 @@ export class DesktopSyncServer {
     this.publishStatus();
   }
 
-  private async sendSnapshot(socket: WebSocket): Promise<void> {
+  private async sendSnapshot(socket: WebSocket, device?: StoredDevice): Promise<void> {
     try {
       const snapshot = await this.getSnapshot();
-      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "snapshot", ...snapshot }));
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({
+          type: "snapshot",
+          ...snapshot,
+          deviceName: device?.name ?? "",
+          permissions: { canSendPrompts: device?.canSendPrompts === true },
+        }));
+      }
     } catch {
       socket.close(1011, "Could not load session snapshot");
     }
+  }
+
+  private async handleClientMessage(deviceId: string, socket: WebSocket, text: string): Promise<void> {
+    if (this.connected.get(deviceId) !== socket) return;
+    let payload: unknown;
+    try {
+      payload = JSON.parse(text) as unknown;
+    } catch {
+      this.sendCommandResult(socket, "", false, "Invalid request.");
+      return;
+    }
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      this.sendCommandResult(socket, "", false, "Invalid request.");
+      return;
+    }
+    const command = payload as Record<string, unknown>;
+    const requestId = typeof command.requestId === "string" && REQUEST_ID_PATTERN.test(command.requestId)
+      ? command.requestId
+      : "";
+    if (!requestId) {
+      this.sendCommandResult(socket, "", false, "Invalid request.");
+      return;
+    }
+
+    const device = this.devices.get(deviceId);
+    if (!device) {
+      socket.close(4001, "Device access revoked");
+      return;
+    }
+    device.lastSeenAt = Date.now();
+
+    if (command.type === "rename-device") {
+      const name = typeof command.name === "string" ? command.name.trim().slice(0, 40) : "";
+      if (!name) {
+        this.sendCommandResult(socket, requestId, false, "Enter a device name.");
+        return;
+      }
+      const previous = device.name;
+      device.name = name;
+      try {
+        await this.persistDevices();
+      } catch {
+        device.name = previous;
+        this.sendCommandResult(socket, requestId, false, "Could not save the device name.");
+        return;
+      }
+      this.publishStatus();
+      this.sendCommandResult(socket, requestId, true);
+      await this.sendSnapshot(socket, device);
+      return;
+    }
+
+    if (command.type !== "prompt") {
+      this.sendCommandResult(socket, requestId, false, "Unsupported request.");
+      return;
+    }
+    if (device.canSendPrompts !== true || this.permissionUpdates.has(deviceId)) {
+      this.sendCommandResult(socket, requestId, false, "This device is not allowed to send prompts.");
+      return;
+    }
+    const projectName = typeof command.projectName === "string" ? command.projectName.trim() : "";
+    const sessionId = typeof command.sessionId === "string" ? command.sessionId.trim() : "";
+    const prompt = typeof command.prompt === "string" ? command.prompt : "";
+    if (
+      !projectName || projectName.length > 200 ||
+      !sessionId || sessionId.length > 200 ||
+      !prompt.trim() || Buffer.byteLength(prompt, "utf8") > MAX_PROMPT_BYTES
+    ) {
+      this.sendCommandResult(socket, requestId, false, "Invalid prompt request.");
+      return;
+    }
+    try {
+      await this.onPrompt(deviceId, { requestId, projectName, sessionId, prompt });
+      this.sendCommandResult(socket, requestId, true);
+    } catch (error) {
+      this.sendCommandResult(socket, requestId, false, error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private sendCommandResult(socket: WebSocket, requestId: string, ok: boolean, error?: string): void {
+    if (socket.readyState !== WebSocket.OPEN) return;
+    socket.send(JSON.stringify({
+      type: "command-result",
+      requestId,
+      ok,
+      ...(error ? { error } : {}),
+    }));
   }
 
   private async persistDevices(): Promise<void> {

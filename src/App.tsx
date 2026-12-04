@@ -4,8 +4,10 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   FilePlus2,
   Folder,
   FolderOpen,
@@ -26,7 +28,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AppState, ChatMessage, EnvironmentCheck, FileEntry, Project, TerminalOutput } from "./types";
+import type { AppState, ChatMessage, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, Project, TerminalOutput } from "./types";
 import type { SyncStatus } from "./types";
 import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
 import QRCode from "qrcode";
@@ -61,6 +63,44 @@ function formatProjectCount(count: number, language: Language) {
   return `${count} ${word}`;
 }
 
+async function collectDroppedFiles(dataTransfer: DataTransfer): Promise<DroppedFile[]> {
+  const fallbackFiles = Array.from(dataTransfer.files);
+  const items = Array.from(dataTransfer.items).map((item) => ({
+    entry: item.webkitGetAsEntry(),
+    file: item.getAsFile(),
+  }));
+  const readFileEntry = (entry: FileSystemFileEntry): Promise<File> =>
+    new Promise((resolve, reject) => entry.file(resolve, reject));
+  const readDirectoryEntries = async (entry: FileSystemDirectoryEntry): Promise<FileSystemEntry[]> => {
+    const reader = entry.createReader();
+    const entries: FileSystemEntry[] = [];
+    while (true) {
+      const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject));
+      if (!batch.length) return entries;
+      entries.push(...batch);
+    }
+  };
+  const visit = async (entry: FileSystemEntry, relativePath: string): Promise<DroppedFile[]> => {
+    if (entry.name === ".git") return [];
+    if (entry.isFile) {
+      const file = await readFileEntry(entry as FileSystemFileEntry);
+      return [{ file, relativePath }];
+    }
+    if (!entry.isDirectory) return [];
+    const children = await readDirectoryEntries(entry as FileSystemDirectoryEntry);
+    const descendants = await Promise.all(children
+      .filter((child) => child.name !== ".git")
+      .map((child) => visit(child, `${relativePath}/${child.name}`)));
+    return descendants.flat();
+  };
+
+  const collected = await Promise.all(items.map((item) => item.entry
+    ? visit(item.entry, item.entry.name)
+    : item.file ? Promise.resolve([{ file: item.file, relativePath: item.file.name }]) : Promise.resolve([])));
+  if (collected.some((files) => files.length)) return collected.flat();
+  return fallbackFiles.map((file) => ({ file, relativePath: file.name }));
+}
+
 export default function App() {
   const [state, setState] = useState<AppState | null>(null);
   const [language, setLanguage] = useState<Language>(() => {
@@ -83,8 +123,9 @@ export default function App() {
   const [terminalCommand, setTerminalCommand] = useState("");
   const [terminalEntries, setTerminalEntries] = useState<Record<string, TerminalOutput[]>>({});
   const [terminalRuns, setTerminalRuns] = useState<Record<string, string>>({});
-  const [nameDialog, setNameDialog] = useState<"project" | "file" | null>(null);
+  const [nameDialog, setNameDialog] = useState<"project" | "file" | "folder" | null>(null);
   const [nameDraft, setNameDraft] = useState("");
+  const [fileParentDirectory, setFileParentDirectory] = useState("");
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialog | null>(null);
   const [openFile, setOpenFile] = useState<OpenFile | null>(null);
   const [expandedFiles, setExpandedFiles] = useState(true);
@@ -92,6 +133,9 @@ export default function App() {
   const [directoryEntries, setDirectoryEntries] = useState<Record<string, FileEntry[]>>({});
   const [loadingDirectories, setLoadingDirectories] = useState<Record<string, boolean>>({});
   const [dropActive, setDropActive] = useState(false);
+  const [dropTargetDirectory, setDropTargetDirectory] = useState<string | null>(null);
+  const [pendingPromptPermission, setPendingPromptPermission] = useState<SyncStatus["devices"][number] | null>(null);
+  const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateReady, setUpdateReady] = useState(false);
   const [syncDialog, setSyncDialog] = useState(false);
@@ -321,6 +365,34 @@ export default function App() {
     }
   };
 
+  const setDevicePromptPermission = (device: SyncStatus["devices"][number], allowed: boolean) => {
+    if (allowed) {
+      setPendingPromptPermission(device);
+      return;
+    }
+    void runSyncAction(() => window.opencode.setSyncDevicePromptPermission(device.id, false));
+  };
+
+  const confirmDevicePromptPermission = () => {
+    if (!pendingPromptPermission) return;
+    const device = pendingPromptPermission;
+    setPendingPromptPermission(null);
+    void runSyncAction(() => window.opencode.setSyncDevicePromptPermission(device.id, true));
+  };
+
+  const copyResponse = async (messageId: string, content: string) => {
+    try {
+      await window.navigator.clipboard.writeText(content);
+      setCopiedMessageId(messageId);
+      setStatus(t("answerCopied"));
+      window.setTimeout(() => {
+        setCopiedMessageId((current) => current === messageId ? null : current);
+      }, 1500);
+    } catch (reason) {
+      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+    }
+  };
+
   const openSyncDialog = async () => {
     setSyncDialog(true);
     try {
@@ -330,6 +402,11 @@ export default function App() {
     } catch (reason) {
       setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
     }
+  };
+
+  const closeSyncDialog = () => {
+    setSyncDialog(false);
+    setPendingPromptPermission(null);
   };
 
   const chooseWorkspace = async () => {
@@ -504,17 +581,27 @@ export default function App() {
     if (runId) await window.opencode.cancelTerminalCommand(runId);
   };
 
-  const createFile = () => {
+  const createFile = (directory = "") => {
     if (!project) return;
     setError("");
     setNameDraft("");
+    setFileParentDirectory(directory);
     setNameDialog("file");
+  };
+
+  const createFolder = (directory = "") => {
+    if (!project) return;
+    setError("");
+    setNameDraft("");
+    setFileParentDirectory(directory);
+    setNameDialog("folder");
   };
 
   const createFileWithName = async (name: string) => {
     if (!project) return;
     await runAction(async () => {
-      const file = await window.opencode.createFile(project.name, name);
+      const relativePath = fileParentDirectory ? `${fileParentDirectory}/${name}` : name;
+      const file = await window.opencode.createFile(project.name, relativePath);
       const content = await window.opencode.readFile(project.name, file.path);
       setOpenFile({ ...file, ...content, dirty: false });
       const pathSegments = file.path.split("/");
@@ -540,6 +627,29 @@ export default function App() {
     });
   };
 
+  const createFolderWithName = async (name: string) => {
+    if (!project) return;
+    await runAction(async () => {
+      const relativePath = fileParentDirectory ? `${fileParentDirectory}/${name}` : name;
+      const created = await window.opencode.createDirectory(project.name, relativePath);
+      if (fileParentDirectory) {
+        const parentKey = directoryCacheKey(project.name, fileParentDirectory);
+        setDirectoryEntries((current) => {
+          const entries = current[parentKey];
+          if (!entries) return current;
+          return {
+            ...current,
+            [parentKey]: [...entries, created].sort(
+              (a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name),
+            ),
+          };
+        });
+      } else {
+        await refresh();
+      }
+    });
+  };
+
   const submitNameDialog = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const name = nameDraft.trim();
@@ -547,6 +657,7 @@ export default function App() {
     const kind = nameDialog;
     setNameDialog(null);
     if (kind === "project") await createProjectWithName(name);
+    else if (kind === "folder") await createFolderWithName(name);
     else await createFileWithName(name);
   };
 
@@ -601,14 +712,46 @@ export default function App() {
     });
   };
 
-  const importFiles = async (files: File[]) => {
+  const importFiles = async (files: File[], directory = "", relativePaths?: string[]) => {
     if (!project || !files.length) return;
     await runAction(async () => {
       const paths = window.opencode.droppedFilePaths(files);
-      await window.opencode.addDroppedFiles(project.name, paths);
-      await refresh();
+      if (paths.length !== files.length || paths.some((sourcePath) => !sourcePath)) {
+        throw new Error(t("cannotAccessDroppedPath"));
+      }
+      const imports: ImportedFile[] = paths.map((sourcePath, index) => ({
+        sourcePath,
+        relativePath: relativePaths?.[index] ?? (files[index].webkitRelativePath || files[index].name),
+      }));
+      const added = await window.opencode.addDroppedFiles(project.name, imports, directory);
+      if (directory) {
+        const key = directoryCacheKey(project.name, directory);
+        setDirectoryEntries((current) => {
+          const entries = current[key];
+          if (!entries) return current;
+          return {
+            ...current,
+            [key]: [...entries, ...added].sort(
+              (a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name),
+            ),
+          };
+        });
+      } else {
+        await refresh();
+      }
       setStatus(t("filesAdded", { count: paths.length }));
     });
+  };
+
+  const importDrop = async (dataTransfer: DataTransfer, directory = "") => {
+    setDropActive(false);
+    setDropTargetDirectory(null);
+    try {
+      const dropped = await collectDroppedFiles(dataTransfer);
+      await importFiles(dropped.map((item) => item.file), directory, dropped.map((item) => item.relativePath));
+    } catch (reason) {
+      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+    }
   };
 
   const toggleSandbox = async () => {
@@ -702,9 +845,16 @@ export default function App() {
           if (event.key === "Escape") setNameDialog(null);
         }}
       >
-        <div className="name-dialog-icon">{nameDialog === "project" ? <FolderPlus size={19} /> : <FilePlus2 size={19} />}</div>
-        <h2 id="name-dialog-title">{nameDialog === "project" ? t("createProject") : t("createFile")}</h2>
-        <p>{nameDialog === "project" ? t("createProjectDescription") : t("createFileDescription")}</p>
+        <div className="name-dialog-icon">
+          {nameDialog === "project" ? <FolderPlus size={19} /> : nameDialog === "folder" ? <Folder size={19} /> : <FilePlus2 size={19} />}
+        </div>
+        <h2 id="name-dialog-title">{nameDialog === "project" ? t("createProject")
+          : nameDialog === "folder" ? t("createFolder")
+            : t("createFile")}</h2>
+        <p>{nameDialog === "project" ? t("createProjectDescription")
+          : fileParentDirectory
+            ? t(nameDialog === "folder" ? "createFolderInFolder" : "createFileInFolder", { folder: fileParentDirectory })
+            : t(nameDialog === "folder" ? "createFolderDescription" : "createFileDescription")}</p>
         <label htmlFor="name-dialog-input">{nameDialog === "project" ? t("projectName") : t("fileName")}</label>
         <input
           id="name-dialog-input"
@@ -712,13 +862,13 @@ export default function App() {
           required
           value={nameDraft}
           onChange={(event) => setNameDraft(event.target.value)}
-          placeholder={nameDialog === "project" ? "my-project" : "notes.md"}
+          placeholder={nameDialog === "project" ? "my-project" : nameDialog === "folder" ? "new-folder" : "notes.md"}
           spellCheck={false}
         />
         <div className="name-dialog-actions">
           <button type="button" className="secondary-button" onClick={() => setNameDialog(null)}>{t("cancel")}</button>
           <button type="submit" className="primary-button" disabled={!nameDraft.trim()}>
-            {nameDialog === "project" ? t("createProject") : t("createFile")}
+            {nameDialog === "project" ? t("createProject") : nameDialog === "folder" ? t("createFolder") : t("createFile")}
           </button>
         </div>
       </form>
@@ -767,13 +917,14 @@ export default function App() {
     ? Math.max(0, Math.ceil((syncInfo.pairingExpiresAt - syncClock) / 1000))
     : 0;
   const syncDialogContent = syncDialog && (
-    <div
-      className="name-dialog-backdrop sync-backdrop"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) setSyncDialog(false);
-      }}
-    >
-      <section className="sync-dialog" role="dialog" aria-modal="true" aria-labelledby="sync-dialog-title">
+    <>
+      <div
+        className="name-dialog-backdrop sync-backdrop"
+        onMouseDown={(event) => {
+          if (event.target === event.currentTarget) closeSyncDialog();
+        }}
+      >
+        <section className="sync-dialog" role="dialog" aria-modal="true" aria-labelledby="sync-dialog-title">
         <div className="sync-dialog-header">
           <div className="sync-dialog-heading">
             <div className="sync-dialog-icon"><Smartphone size={18} /></div>
@@ -782,7 +933,7 @@ export default function App() {
               <p>{t("mobileSyncDescription")}</p>
             </div>
           </div>
-          <button className="plain-button" onClick={() => setSyncDialog(false)} title={t("closeFile")}><X size={16} /></button>
+          <button className="plain-button" onClick={closeSyncDialog} title={t("closeFile")}><X size={16} /></button>
         </div>
         <div className="sync-controls">
           <span className={`sync-state ${syncInfo?.enabled ? "active" : ""}`}>
@@ -832,19 +983,48 @@ export default function App() {
             ? syncInfo.devices.map((device) => (
               <div key={device.id} className="sync-device-row">
                 <Smartphone size={15} />
-                <span className="sync-device-name">{device.name}</span>
-                <span className={`sync-device-status ${device.connected ? "connected" : ""}`}>
-                  <span />{t(device.connected ? "deviceOnline" : "deviceOffline")}
-                </span>
-                <button className="sync-revoke-button" onClick={() => void runSyncAction(() => window.opencode.revokeSyncDevice(device.id))}>
-                  {t("revokeDevice")}
-                </button>
+                <div className="sync-device-details">
+                  <span className="sync-device-name">{device.name}</span>
+                  <span className={`sync-device-status ${device.connected ? "connected" : ""}`}>
+                    <span />{t(device.connected ? "deviceOnline" : "deviceOffline")}
+                  </span>
+                </div>
+                <div className="sync-device-actions">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={device.canSendPrompts}
+                    className={`sync-permission-toggle ${device.canSendPrompts ? "enabled" : ""}`}
+                    onClick={() => setDevicePromptPermission(device, !device.canSendPrompts)}
+                    title={t("mobilePromptPermission")}
+                  >
+                    <span className="switch"><span /></span>
+                    {t(device.canSendPrompts ? "mobilePromptsAllowed" : "mobilePromptsBlocked")}
+                  </button>
+                  <button className="sync-revoke-button" onClick={() => void runSyncAction(() => window.opencode.revokeSyncDevice(device.id))}>
+                    {t("revokeDevice")}
+                  </button>
+                </div>
               </div>
             ))
             : <p className="sync-empty-devices">{t("noPairedDevices")}</p>}
         </div>
-      </section>
-    </div>
+        </section>
+      </div>
+      {pendingPromptPermission && (
+        <div className="name-dialog-backdrop permission-backdrop">
+          <section className="name-dialog" role="alertdialog" aria-modal="true" aria-labelledby="permission-dialog-title">
+            <div className="name-dialog-icon danger-dialog-icon"><Smartphone size={19} /></div>
+            <h2 id="permission-dialog-title">{t("allowMobilePromptsTitle")}</h2>
+            <p>{t("allowMobilePromptsDescription", { device: pendingPromptPermission.name })}</p>
+            <div className="name-dialog-actions">
+              <button type="button" className="secondary-button" onClick={() => setPendingPromptPermission(null)}>{t("cancel")}</button>
+              <button type="button" className="danger-button" onClick={confirmDevicePromptPermission}>{t("allowMobilePrompts")}</button>
+            </div>
+          </section>
+        </div>
+      )}
+    </>
   );
 
   if (!state) return <div className="loading"><LoaderCircle className="spin" /> {t("loadingWorkspace")}</div>;
@@ -958,11 +1138,26 @@ export default function App() {
       <div className="file-tree-branch" key={entry.path}>
         <button
           type="button"
-          className={`file-row ${entry.directory ? "file-directory" : ""} ${openFile?.path === entry.path ? "selected" : ""}`}
           style={{ paddingLeft: `${6 + Math.min(depth, 5) * 11}px` }}
           title={entry.path}
           aria-expanded={entry.directory ? isExpanded : undefined}
+          onDragOver={entry.directory ? (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            event.dataTransfer.dropEffect = "copy";
+            setDropTargetDirectory(entry.path);
+          } : undefined}
+          onDragLeave={entry.directory ? (event) => {
+            event.stopPropagation();
+            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropTargetDirectory(null);
+          } : undefined}
+          onDrop={entry.directory ? (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            void importDrop(event.dataTransfer, entry.path);
+          } : undefined}
           onClick={() => entry.directory ? void toggleDirectory(entry) : void openEntry(entry)}
+          className={`file-row ${entry.directory ? "file-directory" : ""} ${openFile?.path === entry.path ? "selected" : ""} ${dropTargetDirectory === entry.path ? "drop-target" : ""}`}
         >
           {entry.directory
             ? isLoading
@@ -974,6 +1169,16 @@ export default function App() {
             : <span className={`file-icon ${entry.name.endsWith(".md") ? "markdown" : ""}`}>{entry.name.split(".").pop()?.slice(0, 3).toUpperCase()}</span>}
           <span className="file-tree-name">{entry.name}</span>
         </button>
+        {entry.directory && (
+          <div className="file-tree-actions">
+            <button type="button" className="plain-button" title={t("createFile")} aria-label={`${t("createFile")}: ${entry.path}`} onClick={() => createFile(entry.path)}>
+              <FilePlus2 size={12} />
+            </button>
+            <button type="button" className="plain-button" title={t("createFolder")} aria-label={`${t("createFolder")}: ${entry.path}`} onClick={() => createFolder(entry.path)}>
+              <FolderPlus size={12} />
+            </button>
+          </div>
+        )}
         {entry.directory && isExpanded && (
           <div className="file-tree-children" role="group">
             {isLoading
@@ -997,8 +1202,7 @@ export default function App() {
       }}
       onDrop={(event) => {
         event.preventDefault();
-        setDropActive(false);
-        void importFiles(Array.from(event.dataTransfer.files));
+        void importDrop(event.dataTransfer);
       }}>
       <header className="topbar">
         <div className="brand"><div className="brand-mark small"><Terminal size={17} /></div><span>opencode<span className="brand-light"> manager</span></span></div>
@@ -1059,7 +1263,13 @@ export default function App() {
         </div>
       </aside>
       <section className="files-panel">
-        <div className="panel-title"><span>{t("projectFiles")}</span><button className="plain-button" onClick={createFile} title={t("createFile")}><FilePlus2 size={15} /></button></div>
+        <div className="panel-title">
+          <span>{t("projectFiles")}</span>
+          <div className="file-panel-actions">
+            <button className="plain-button" onClick={() => createFile()} title={t("createFile")}><FilePlus2 size={15} /></button>
+            <button className="plain-button" onClick={() => createFolder()} title={t("createFolder")}><FolderPlus size={15} /></button>
+          </div>
+        </div>
         <button className="file-root" onClick={() => setExpandedFiles(!expandedFiles)}>
           {expandedFiles ? <ChevronDown size={14} /> : <ChevronRight size={14} />}<Folder size={15} />{project.name}
         </button>
@@ -1067,7 +1277,10 @@ export default function App() {
           {project.files.map((entry) => renderFileEntry(entry, 0))}
           {project.files.length === 0 && <p className="empty-files">{t("noFilesYet")}</p>}
         </div>}
-        <button className="file-add-button" onClick={createFile}><Plus size={15} /> {t("newFile")}</button>
+        <div className="file-add-actions">
+          <button className="file-add-button" onClick={() => createFile()}><Plus size={15} /> {t("newFile")}</button>
+          <button className="file-add-button" onClick={() => createFolder()}><FolderPlus size={14} /> {t("createFolder")}</button>
+        </div>
       </section>
       <main className="work-area">
         <div className="work-toolbar">
@@ -1121,7 +1334,20 @@ export default function App() {
                 <article key={`${index}-${message.role}`} className={`message ${message.role}`}>
                   <div className="message-avatar">{message.role === "user" ? "Y" : <Terminal size={14} />}</div>
                   <div className="message-body">
-                    <div className="message-label">{message.role === "user" ? t("you") : t("openCode")}</div>
+                    <div className="message-heading">
+                      <div className="message-label">{message.role === "user" ? t("you") : t("openCode")}</div>
+                      {message.role === "assistant" && message.content && message.status !== "running" && (
+                        <button
+                          type="button"
+                          className="copy-answer-button"
+                          title={t("copyAnswer")}
+                          aria-label={t("copyAnswer")}
+                          onClick={() => void copyResponse(`${session?.id ?? ""}-${index}`, message.content)}
+                        >
+                          {copiedMessageId === `${session?.id ?? ""}-${index}` ? <Check size={12} /> : <Copy size={12} />}
+                        </button>
+                      )}
+                    </div>
                     <pre>{message.content}</pre>
                     {message.role === "assistant" && message.status && (() => {
                       const elapsed = message.durationMs ?? (message.startedAt ? Math.max(0, clock - message.startedAt) : undefined);

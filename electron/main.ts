@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { DesktopSyncServer, type SyncSnapshot, type SyncStatus } from "./sync";
+import { DesktopSyncServer, type SyncPromptRequest, type SyncSnapshot, type SyncStatus } from "./sync";
 
 declare const __UPDATE_REPOSITORY__: string;
 
@@ -52,6 +52,7 @@ const gitBashCandidates = [
 const gitBashPath = gitBashCandidates.find(existsSync);
 const children = new Map<string, ChildProcess>();
 const cancelledPrompts = new Set<string>();
+const activePromptSessions = new Set<string>();
 let mainWindow: BrowserWindow | undefined;
 let syncServer: DesktopSyncServer | undefined;
 
@@ -235,6 +236,13 @@ function safeFilePath(root: string, relativePath: string): string {
   return target;
 }
 
+function assertInsideProject(root: string, target: string): void {
+  const relative = path.relative(root, target);
+  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new Error("File path is outside the project.");
+  }
+}
+
 async function getEntries(directory: string, relative = ""): Promise<FileEntry[]> {
   const entries = await readdir(directory, { withFileTypes: true });
   return entries
@@ -282,6 +290,23 @@ app.whenReady().then(async () => {
     (status: SyncStatus) => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("sync:status", status);
     },
+    async (_deviceId: string, request: SyncPromptRequest) => {
+      const state = await loadState();
+      const project = state.projects.find((item) => item.name === request.projectName);
+      if (!project?.sessions.some((session) => session.id === request.sessionId)) {
+        throw new Error("Select a valid project session.");
+      }
+      if (children.has(request.sessionId)) throw new Error("Stop the running session before sending another prompt.");
+      const window = mainWindow;
+      if (!window || window.isDestroyed()) throw new Error("The desktop app is not ready.");
+      await runPrompt(
+        request.projectName,
+        request.sessionId,
+        request.prompt,
+        state.sandbox,
+        (output) => window.webContents.send("opencode:output", output),
+      );
+    },
   );
   await syncServer.load();
   createWindow();
@@ -324,6 +349,8 @@ ipcMain.handle("sync:start", () => getSyncServer().start());
 ipcMain.handle("sync:refresh-code", () => getSyncServer().refreshPairingCode());
 ipcMain.handle("sync:stop", () => getSyncServer().stop());
 ipcMain.handle("sync:revoke-device", (_event, deviceId: string) => getSyncServer().revokeDevice(deviceId));
+ipcMain.handle("sync:set-device-prompt-permission", (_event, deviceId: string, allowed: boolean) =>
+  getSyncServer().setDevicePromptPermission(deviceId, allowed));
 
 ipcMain.handle("app:get-state", async () => {
   const state = await loadState();
@@ -483,12 +510,28 @@ ipcMain.handle("session:delete", async (_event, projectName: string, sessionId: 
 
 ipcMain.handle("file:create", async (_event, projectName: string, name: string) => {
   const state = await loadState();
+  if (!state.projects.some((project) => project.name === projectName)) throw new Error("Project not found.");
   const root = projectPath(state.workspacePath, projectName);
   const destination = safeFilePath(root, name.trim());
   if (destination === root || !name.trim()) throw new Error("Enter a file name.");
-  await mkdir(path.dirname(destination), { recursive: true });
-  await writeFile(destination, "", { flag: "wx" });
-  return { path: path.relative(root, destination).split(path.sep).join("/"), content: "" };
+  const [rootRealPath, parentRealPath] = await Promise.all([realpath(root), realpath(path.dirname(destination))]);
+  assertInsideProject(rootRealPath, parentRealPath);
+  const safeDestination = path.join(parentRealPath, path.basename(destination));
+  await writeFile(safeDestination, "", { flag: "wx" });
+  return { path: path.relative(rootRealPath, safeDestination).split(path.sep).join("/"), content: "" };
+});
+
+ipcMain.handle("file:create-directory", async (_event, projectName: string, name: string) => {
+  const state = await loadState();
+  if (!state.projects.some((project) => project.name === projectName)) throw new Error("Project not found.");
+  const root = projectPath(state.workspacePath, projectName);
+  const destination = safeFilePath(root, name.trim());
+  if (destination === root || !name.trim()) throw new Error("Enter a folder name.");
+  const [rootRealPath, parentRealPath] = await Promise.all([realpath(root), realpath(path.dirname(destination))]);
+  assertInsideProject(rootRealPath, parentRealPath);
+  const safeDestination = path.join(parentRealPath, path.basename(destination));
+  await mkdir(safeDestination, { recursive: false });
+  return { name: path.basename(safeDestination), path: path.relative(rootRealPath, safeDestination).split(path.sep).join("/"), directory: true };
 });
 
 ipcMain.handle("file:read", async (_event, projectName: string, relative: string) => {
@@ -527,19 +570,98 @@ ipcMain.handle("file:delete", async (_event, projectName: string, relative: stri
   await unlink(location);
 });
 
-ipcMain.handle("file:add-dropped", async (_event, projectName: string, paths: string[]) => {
-  const state = await loadState();
-  const root = projectPath(state.workspacePath, projectName);
-  const copied: FileEntry[] = [];
-  for (const source of paths) {
-    const info = await stat(source);
-    if (!info.isFile()) continue;
-    const destination = safeFilePath(root, path.basename(source));
-    await copyFile(source, destination, constants.COPYFILE_EXCL);
-    copied.push({ name: path.basename(destination), path: path.basename(destination), directory: false });
-  }
-  return copied;
-});
+ipcMain.handle(
+  "file:add-dropped",
+  async (
+    _event,
+    projectName: string,
+    files: Array<{ sourcePath: string; relativePath: string }>,
+    relativeDirectory = "",
+  ) => {
+    const state = await loadState();
+    if (!state.projects.some((project) => project.name === projectName)) throw new Error("Project not found.");
+    if (!Array.isArray(files) || typeof relativeDirectory !== "string") throw new Error("Invalid dropped files.");
+    const root = projectPath(state.workspacePath, projectName);
+    const targetDirectory = safeFilePath(root, relativeDirectory);
+    const [rootRealPath, targetRealPath, targetInfo] = await Promise.all([
+      realpath(root),
+      realpath(targetDirectory),
+      stat(targetDirectory),
+    ]);
+    assertInsideProject(rootRealPath, targetRealPath);
+    if (!targetInfo.isDirectory()) throw new Error("This item is not a folder.");
+
+    const copyEntry = async (source: string, destination: string): Promise<FileEntry> => {
+      const sourceInfo = await lstat(source);
+      if (sourceInfo.isSymbolicLink()) throw new Error(`Cannot import symbolic link: ${source}`);
+      const destinationParent = await realpath(path.dirname(destination));
+      assertInsideProject(rootRealPath, destinationParent);
+      const safeDestination = path.join(destinationParent, path.basename(destination));
+      if (sourceInfo.isDirectory()) {
+        await mkdir(safeDestination, { recursive: false });
+        for (const child of await readdir(source, { withFileTypes: true })) {
+          if (child.name === ".git") continue;
+          await copyEntry(path.join(source, child.name), path.join(safeDestination, child.name));
+        }
+        return {
+          name: path.basename(safeDestination),
+          path: path.relative(rootRealPath, safeDestination).split(path.sep).join("/"),
+          directory: true,
+        };
+      }
+      if (!sourceInfo.isFile()) throw new Error(`Cannot import unsupported file system entry: ${source}`);
+      await copyFile(source, safeDestination, constants.COPYFILE_EXCL);
+      return {
+        name: path.basename(safeDestination),
+        path: path.relative(rootRealPath, safeDestination).split(path.sep).join("/"),
+        directory: false,
+      };
+    };
+
+    const ensureSafeDirectory = async (directory: string) => {
+      const relative = path.relative(targetRealPath, directory);
+      assertInsideProject(targetRealPath, directory);
+      let current = targetRealPath;
+      for (const segment of relative.split(path.sep).filter(Boolean)) {
+        current = path.join(current, segment);
+        try {
+          await mkdir(current);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
+        const info = await lstat(current);
+        if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("Cannot import files through a project symlink.");
+        const currentRealPath = await realpath(current);
+        assertInsideProject(rootRealPath, currentRealPath);
+        current = currentRealPath;
+      }
+    };
+    const imported = new Map<string, FileEntry>();
+    for (const file of files) {
+      if (
+        !file || typeof file.sourcePath !== "string" || typeof file.relativePath !== "string" ||
+        path.isAbsolute(file.relativePath) ||
+        file.relativePath.split(/[\\/]/).some((segment) => !segment || segment === "." || segment === "..")
+      ) {
+        throw new Error("Invalid dropped file path.");
+      }
+      const segments = file.relativePath.split(/[\\/]/);
+      if (segments.includes(".git")) continue;
+      const destination = safeFilePath(targetRealPath, file.relativePath);
+      await ensureSafeDirectory(path.dirname(destination));
+      const copied = await copyEntry(file.sourcePath, destination);
+      const topName = segments[0];
+      const topRelativePath = path.relative(rootRealPath, path.join(targetRealPath, topName)).split(path.sep).join("/");
+      const existing = imported.get(topName);
+      imported.set(topName, {
+        name: topName,
+        path: topRelativePath,
+        directory: Boolean(existing?.directory || segments.length > 1 || copied.directory),
+      });
+    }
+    return [...imported.values()];
+  },
+);
 
 ipcMain.handle("project:set-model", async (_event, projectName: string, model: string) => {
   const state = await loadState();
@@ -574,11 +696,54 @@ ipcMain.handle("opencode:check", async () => {
   };
 });
 
-ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: string, prompt: string, sandbox: boolean) => {
+async function runPrompt(
+  projectName: string,
+  sessionId: string,
+  prompt: string,
+  sandbox: boolean,
+  sendOutput: (output: {
+    projectName: string;
+    sessionId: string;
+    sessionTitle: string;
+    text?: string;
+    activity?: ChatActivity;
+    progress?: ChatProgress;
+    status?: StoredMessage["status"];
+    durationMs?: number;
+  }) => void,
+): Promise<void> {
+  if (activePromptSessions.has(sessionId) || children.has(sessionId)) {
+    throw new Error("Stop the running session before sending another prompt.");
+  }
+  activePromptSessions.add(sessionId);
+  try {
+    await runPromptInternal(projectName, sessionId, prompt, sandbox, sendOutput);
+  } finally {
+    activePromptSessions.delete(sessionId);
+  }
+}
+
+async function runPromptInternal(
+  projectName: string,
+  sessionId: string,
+  prompt: string,
+  sandbox: boolean,
+  sendOutput: (output: {
+    projectName: string;
+    sessionId: string;
+    sessionTitle: string;
+    text?: string;
+    activity?: ChatActivity;
+    progress?: ChatProgress;
+    status?: StoredMessage["status"];
+    durationMs?: number;
+  }) => void,
+): Promise<void> {
   const state = await loadState();
   const project = state.projects.find((item) => item.name === projectName);
   const session = project?.sessions.find((item) => item.id === sessionId);
   if (!project || !session) throw new Error("Select a valid project session.");
+  if (children.has(sessionId)) throw new Error("Stop the running session before sending another prompt.");
   const opencodeId = sandbox ? session.sandboxOpencodeId : session.opencodeId;
   const args = ["run"];
   if (opencodeId) args.push("--session", quoteShell(opencodeId));
@@ -614,7 +779,7 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
     status?: StoredMessage["status"];
     durationMs?: number;
   }) => {
-    event.sender.send("opencode:output", { projectName, sessionId, sessionTitle: session.title, ...output });
+    sendOutput({ projectName, sessionId, sessionTitle: session.title, ...output });
     syncServer?.publish({ projectName, sessionId, sessionTitle: session.title, ...output });
     if (
       output.status &&
@@ -869,7 +1034,10 @@ ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: 
       : "OpenCode reported an error.";
     throw new Error([failure, ...diagnostics].join("\n"));
   }
-});
+}
+
+ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: string, prompt: string, sandbox: boolean) =>
+  runPrompt(projectName, sessionId, prompt, sandbox, (output) => event.sender.send("opencode:output", output)));
 
 ipcMain.handle("opencode:cancel", (_event, sessionId: string) => {
   const child = children.get(sessionId);

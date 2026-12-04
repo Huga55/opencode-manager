@@ -116,7 +116,13 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .file-root svg:nth-child(2) { color: #a3ac8e; }
 .file-list { padding-left: 9px; }
 .file-tree-branch, .file-tree-children { min-width: 0; }
+.file-tree-branch { position: relative; }
 .file-tree-children { display: flex; flex-direction: column; gap: 2px; }
+.file-row.file-directory { padding-right: 42px; }
+.file-tree-actions { position: absolute; top: 2px; right: 3px; display: flex; gap: 1px; opacity: .7; }
+.file-tree-branch:hover > .file-tree-actions, .file-tree-branch:focus-within > .file-tree-actions { opacity: 1; }
+.file-tree-actions .plain-button { padding: 4px; }
+.file-row.drop-target { outline: 1px solid #9ab85e; outline-offset: -1px; color: var(--accent); background: #232b1d; }
 .file-row { min-width: 0; gap: 5px; padding: 6px; color: #969ca6; font-size: 10px; }
 .file-row > svg, .file-tree-caret-spacer { flex: 0 0 13px; }
 .file-row > svg { color: #9097a1; }
@@ -126,7 +132,8 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .file-icon { width: 19px; height: 19px; flex: 0 0 19px; display: grid; place-items: center; border-radius: 4px; color: #aeb7c6; background: #252a32; font-family: var(--mono); font-size: 7px; }
 .file-icon.markdown { color: #a7c7ed; background: #202a37; }
 .empty-files { padding: 11px 7px; color: #626873; font-size: 10px; line-height: 1.7; }
-.file-add-button { display: flex; align-items: center; gap: 7px; margin-top: 8px; padding: 7px; border: 0; border-radius: 5px; color: #828994; background: transparent; font-size: 10px; cursor: pointer; }
+.file-add-actions { display: flex; flex-direction: column; gap: 2px; margin-top: 8px; }
+.file-add-button { display: flex; align-items: center; gap: 7px; padding: 7px; border: 0; border-radius: 5px; color: #828994; background: transparent; font-size: 10px; cursor: pointer; }
 .file-add-button:hover { color: var(--accent); background: #1a1d22; }
 .session-heading { margin-top: 21px; }
 .session-list { max-height: 38%; }
@@ -188,7 +195,11 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .message { display: flex; gap: 12px; align-items: flex-start; }
 .message-avatar { width: 26px; height: 26px; flex: 0 0 26px; display: grid; place-items: center; border: 1px solid #34383f; border-radius: 8px; color: #a2aa94; background: #1b1f18; font-size: 10px; }
 .message.user .message-avatar { color: #c5cbd6; background: #1d222a; border-color: #353b45; }
-.message-label { margin: 2px 0 7px; color: #737b85; font-family: var(--mono); font-size: 8px; letter-spacing: 1px; }
+.message-heading { display: flex; align-items: center; gap: 6px; min-height: 20px; margin-bottom: 4px; }
+.message-label { margin: 2px 0; color: #737b85; font-family: var(--mono); font-size: 8px; letter-spacing: 1px; }
+.copy-answer-button { display: inline-flex; align-items: center; justify-content: center; padding: 3px; border: 0; border-radius: 4px; color: #737b85; background: transparent; cursor: pointer; opacity: .7; }
+.message:hover .copy-answer-button, .copy-answer-button:focus-visible { opacity: 1; }
+.copy-answer-button:hover { color: var(--accent); background: #24272d; }
 .message-body { min-width: 0; flex: 1; }
 .message-body pre { margin: 0; color: #d1d4d9; font-family: "Segoe UI Variable", "Segoe UI", sans-serif; font-size: 12px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
 .message.user pre { color: #eef0f3; }
@@ -307,11 +318,21 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: #8
 .sync-devices-title { display: flex; align-items: center; gap: 7px; margin-bottom: 9px; color: #9da3ad; font-family: var(--mono); font-size: 9px; letter-spacing: .7px; text-transform: uppercase; }
 .sync-devices-title span { color: #717883; }
 .sync-device-row { display: flex; align-items: center; gap: 9px; min-height: 38px; padding: 6px 8px; border: 1px solid #292d33; border-radius: 6px; color: #9198a2; background: #111317; }
+.sync-device-details { min-width: 115px; flex: 1; display: flex; align-items: center; gap: 12px; }
 .sync-device-name { min-width: 0; flex: 1; overflow: hidden; color: #c6cbd2; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .sync-device-status { font-size: 9px; white-space: nowrap; }
 .sync-device-status > span { width: 6px; height: 6px; }
+.sync-device-actions { display: flex; align-items: center; gap: 8px; }
+.sync-permission-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 4px 5px; border: 0; border-radius: 5px; color: #858b96; background: transparent; font-size: 9px; white-space: nowrap; cursor: pointer; }
+.sync-permission-toggle:hover { color: #d7dbe1; background: #202329; }
+.sync-permission-toggle.enabled { color: #c7e69a; }
+.sync-permission-toggle .switch { width: 23px; height: 13px; flex: 0 0 23px; }
+.sync-permission-toggle .switch span { width: 9px; height: 9px; }
+.sync-permission-toggle.enabled .switch { background: #6c8545; }
+.sync-permission-toggle.enabled .switch span { transform: translateX(10px); background: #e7ffbd; }
 .sync-revoke-button { padding: 5px 7px; border: 1px solid #49312f; border-radius: 5px; color: #d99a91; background: #211918; font-size: 9px; cursor: pointer; }
 .sync-revoke-button:hover { border-color: #70413c; color: #f0b0a8; background: #30201f; }
+.permission-backdrop { z-index: 25; }
 .sync-empty-devices { margin: 0; color: #737a84; font-size: 10px; }
 .secondary-button { padding: 8px 11px; border: 1px solid #353940; border-radius: 7px; color: #a4aab4; background: #1b1e23; font-size: 10px; cursor: pointer; }
 .secondary-button:hover { color: #e3e5e8; background: #252930; }

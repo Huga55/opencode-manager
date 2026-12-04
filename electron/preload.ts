@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import type { SyncStatus } from "../src/types";
+import type { ImportedFile, SyncStatus } from "../src/types";
 
 contextBridge.exposeInMainWorld("opencode", {
   getState: () => ipcRenderer.invoke("app:get-state"),
@@ -16,6 +16,8 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("session:delete", project, sessionId),
   createFile: (project: string, name: string) =>
     ipcRenderer.invoke("file:create", project, name),
+  createDirectory: (project: string, name: string) =>
+    ipcRenderer.invoke("file:create-directory", project, name),
   listDirectory: (project: string, path: string) =>
     ipcRenderer.invoke("file:list-directory", project, path),
   readFile: (project: string, path: string) =>
@@ -24,8 +26,8 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("file:write", project, path, content),
   deleteFile: (project: string, path: string) =>
     ipcRenderer.invoke("file:delete", project, path),
-  addDroppedFiles: (project: string, paths: string[]) =>
-    ipcRenderer.invoke("file:add-dropped", project, paths),
+  addDroppedFiles: (project: string, files: ImportedFile[], directory: string) =>
+    ipcRenderer.invoke("file:add-dropped", project, files, directory),
   droppedFilePaths: (files: File[]) => files.map((file) => webUtils.getPathForFile(file)),
   getModels: (project: string) =>
     ipcRenderer.invoke("opencode:models", project),
@@ -80,6 +82,8 @@ contextBridge.exposeInMainWorld("opencode", {
   refreshSyncCode: () => ipcRenderer.invoke("sync:refresh-code"),
   stopSync: () => ipcRenderer.invoke("sync:stop"),
   revokeSyncDevice: (deviceId: string) => ipcRenderer.invoke("sync:revoke-device", deviceId),
+  setSyncDevicePromptPermission: (deviceId: string, allowed: boolean) =>
+    ipcRenderer.invoke("sync:set-device-prompt-permission", deviceId, allowed),
   onSyncStatus: (callback: (status: SyncStatus) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, status: SyncStatus) => callback(status);
     ipcRenderer.on("sync:status", listener);
