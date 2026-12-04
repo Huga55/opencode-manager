@@ -137,6 +137,7 @@ export default function App() {
   const [rawOutputCache, setRawOutputCache] = useState<Record<string, RawPromptOutput>>({});
   const [loadingRawOutput, setLoadingRawOutput] = useState<Record<string, boolean>>({});
   const [view, setView] = useState<"chat" | "terminal">("chat");
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [terminalCommand, setTerminalCommand] = useState("");
   const [terminalEntries, setTerminalEntries] = useState<Record<string, TerminalOutput[]>>({});
   const [terminalRuns, setTerminalRuns] = useState<Record<string, string>>({});
@@ -163,6 +164,7 @@ export default function App() {
   const [syncClock, setSyncClock] = useState(Date.now());
   const chatScroll = useRef<HTMLDivElement>(null);
   const stickToChatBottom = useRef(true);
+  const chatScrollAnimation = useRef<number | null>(null);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const terminalInput = useRef<HTMLInputElement>(null);
   const terminalScroll = useRef<HTMLDivElement>(null);
@@ -390,8 +392,43 @@ export default function App() {
   }, [language]);
 
   useEffect(() => {
+    stickToChatBottom.current = true;
+    setShowScrollToBottom(false);
+    if (chatScrollAnimation.current !== null) {
+      cancelAnimationFrame(chatScrollAnimation.current);
+      chatScrollAnimation.current = null;
+    }
+  }, [selectedProject, session?.id]);
+
+  const scrollChatToBottom = useCallback(() => {
     const element = chatScroll.current;
-    if (element && stickToChatBottom.current) {
+    if (!element) return;
+    if (chatScrollAnimation.current !== null) cancelAnimationFrame(chatScrollAnimation.current);
+    const startTop = element.scrollTop;
+    const startedAt = performance.now();
+    const duration = 650;
+    stickToChatBottom.current = true;
+    setShowScrollToBottom(false);
+    const animate = (now: number) => {
+      const progress = Math.min((now - startedAt) / duration, 1);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      const bottom = Math.max(0, element.scrollHeight - element.clientHeight);
+      element.scrollTop = startTop + (bottom - startTop) * eased;
+      if (progress < 1) {
+        chatScrollAnimation.current = requestAnimationFrame(animate);
+      } else {
+        element.scrollTop = element.scrollHeight;
+        chatScrollAnimation.current = null;
+        stickToChatBottom.current = true;
+        setShowScrollToBottom(false);
+      }
+    };
+    chatScrollAnimation.current = requestAnimationFrame(animate);
+  }, []);
+
+  useEffect(() => {
+    const element = chatScroll.current;
+    if (element && stickToChatBottom.current && chatScrollAnimation.current === null) {
       element.scrollTo({ top: element.scrollHeight, behavior: "auto" });
     }
   }, [session?.messages]);
@@ -1412,7 +1449,14 @@ export default function App() {
           onScroll={() => {
             const element = chatScroll.current;
             if (element) {
-              stickToChatBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80;
+              if (chatScrollAnimation.current !== null) {
+                stickToChatBottom.current = true;
+                setShowScrollToBottom(false);
+              } else {
+                const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 80;
+                stickToChatBottom.current = atBottom;
+                setShowScrollToBottom(!atBottom);
+              }
             }
           }}
         >
@@ -1606,6 +1650,13 @@ export default function App() {
         )}
         {view === "chat" && error && <div className="inline-error"><span>{error}</span><button onClick={() => setError("")}><X size={14} /></button></div>}
         {view === "chat" && <div className="composer-wrap">
+          {showScrollToBottom && <button
+            type="button"
+            className="scroll-to-bottom"
+            title={t("scrollToBottom")}
+            aria-label={t("scrollToBottom")}
+            onClick={scrollChatToBottom}
+          ><ArrowDown size={14} />{t("scrollToBottom")}</button>}
           {dropActive && <div className="drop-overlay"><Paperclip size={19} /> {t("dropFiles")} {project.name}</div>}
           <div className="composer">
             <textarea

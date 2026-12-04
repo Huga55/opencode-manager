@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { DesktopSyncServer, type SyncPromptRequest, type SyncSnapshot, type SyncStatus } from "./sync";
 
 declare const __UPDATE_REPOSITORY__: string;
@@ -189,6 +190,16 @@ function getSyncServer(): DesktopSyncServer {
 
 function publishSyncSnapshot(): void {
   void syncServer?.publishSnapshot();
+}
+
+function sendTerminalOutput(
+  projectName: string,
+  runId: string,
+  text: string,
+  stream: "command" | "stdout" | "stderr" | "system",
+): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send("terminal:output", { projectName, runId, text, stream });
 }
 
 function isInteractiveShellWarning(line: string): boolean {
@@ -943,6 +954,12 @@ async function runPromptInternal(
     }
   };
   assistantMessage.activities = [launchActivity];
+  sendTerminalOutput(
+    projectName,
+    assistantMessageId,
+    `\n--- OpenCode process: ${session.title} | session ${sessionId} | model ${project.model} ---\ncwd: ${workingDirectory}\n`,
+    "system",
+  );
   emitOutput({ startedMessages: [userMessage, assistantMessage], activity: launchActivity, progress: "launching" });
   const child = spawn(gitBashPath, [sandbox ? "-lic" : "-lc", command], {
     cwd: workingDirectory,
@@ -977,9 +994,22 @@ async function runPromptInternal(
     stdoutTruncated: false,
     stderrTruncated: false,
   };
+  const stdoutDecoder = new StringDecoder("utf8");
+  const stderrDecoder = new StringDecoder("utf8");
+  let terminalOutputFlushed = false;
+  const flushTerminalOutput = () => {
+    if (terminalOutputFlushed) return;
+    terminalOutputFlushed = true;
+    const stdoutTail = stdoutDecoder.end();
+    const stderrTail = stderrDecoder.end();
+    if (stdoutTail) sendTerminalOutput(projectName, assistantMessageId, stdoutTail, "stdout");
+    if (stderrTail) sendTerminalOutput(projectName, assistantMessageId, stderrTail, "stderr");
+  };
   let pending = "";
   const output = (chunk: Buffer) => {
     captureRawOutput(rawOutputCapture, "stdout", chunk);
+    const terminalText = stdoutDecoder.write(chunk);
+    if (terminalText) sendTerminalOutput(projectName, assistantMessageId, terminalText, "stdout");
     lastOutputAt = Date.now();
     pending += chunk.toString();
     const lines = pending.split(/\r?\n/);
@@ -1003,6 +1033,8 @@ async function runPromptInternal(
   };
   const outputError = (chunk: Buffer) => {
     captureRawOutput(rawOutputCapture, "stderr", chunk);
+    const terminalText = stderrDecoder.write(chunk);
+    if (terminalText) sendTerminalOutput(projectName, assistantMessageId, terminalText, "stderr");
     lastOutputAt = Date.now();
     const text = chunk.toString();
     stderrOutput += text;
@@ -1150,6 +1182,13 @@ async function runPromptInternal(
       child.once("close", resolve);
     });
   } catch (error) {
+    flushTerminalOutput();
+    sendTerminalOutput(
+      projectName,
+      assistantMessageId,
+      `OpenCode process error: ${error instanceof Error ? error.message : String(error)}\n`,
+      "stderr",
+    );
     assistantMessage.status = "error";
     assistantMessage.progress = undefined;
     assistantMessage.durationMs = Date.now() - startedAt;
@@ -1165,6 +1204,7 @@ async function runPromptInternal(
     children.delete(sessionId);
     clearInterval(heartbeat);
   }
+  flushTerminalOutput();
   if (pending.trim()) emitLine(pending);
   if (stderrPending.trim()) emitStderrLine(stderrPending);
   try {
@@ -1191,6 +1231,12 @@ async function runPromptInternal(
   session.updatedAt = Date.now();
   if (session.title === "New session") session.title = prompt.slice(0, 48) || "New session";
   const cancelled = cancelledPrompts.delete(sessionId);
+  sendTerminalOutput(
+    projectName,
+    assistantMessageId,
+    cancelled ? "OpenCode process stopped.\n" : `OpenCode process exited with code ${exitCode ?? "unknown"}.\n`,
+    "system",
+  );
   const emptyResponse = exitCode === 0 && !streamError && !cancelled && !hadAssistantText;
   const emptyResponseNotice = emptyResponse
     ? "OpenCode completed successfully but did not send any text to the chat. The selected model or provider may have returned an empty response; check it or try another model."

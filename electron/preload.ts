@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import type { ImportedFile, RawPromptOutput, SyncStatus } from "../src/types";
+import type { ImportedFile, RawPromptOutput, SyncStatus, TerminalOutput } from "../src/types";
 
 contextBridge.exposeInMainWorld("opencode", {
   getState: () => ipcRenderer.invoke("app:get-state"),
@@ -66,18 +66,8 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.on("opencode:output", listener);
     return () => ipcRenderer.removeListener("opencode:output", listener);
   },
-  onTerminalOutput: (callback: (data: {
-    projectName: string;
-    runId: string;
-    text: string;
-    stream: "stdout" | "stderr";
-  }) => void) => {
-    const listener = (_event: Electron.IpcRendererEvent, data: {
-      projectName: string;
-      runId: string;
-      text: string;
-      stream: "stdout" | "stderr";
-    }) => callback(data);
+  onTerminalOutput: (callback: (data: TerminalOutput) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, data: TerminalOutput) => callback(data);
     ipcRenderer.on("terminal:output", listener);
     return () => ipcRenderer.removeListener("terminal:output", listener);
   },
