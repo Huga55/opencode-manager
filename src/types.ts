@@ -1,7 +1,7 @@
 export type FileEntry = { name: string; path: string; directory: boolean };
 export type DroppedFile = { file: File; relativePath: string };
 export type ImportedFile = { sourcePath: string; relativePath: string };
-export type Session = { id: string; title: string; updatedAt: number; messages?: ChatMessage[] };
+export type Session = { id: string; title: string; updatedAt: number; seenAt?: number; createdAt?: number; messages?: ChatMessage[] };
 export type Project = {
   name: string;
   model: string;
@@ -206,6 +206,8 @@ export type OpenCodeBridge = {
   createSession: (project: string) => Promise<Session>;
   selectSession: (project: string, sessionId: string) => Promise<void>;
   deleteSession: (project: string, sessionId: string) => Promise<void>;
+  markSessionSeen: (project: string, sessionId: string) => Promise<number | null>;
+  renameSession: (project: string, sessionId: string, title: string) => Promise<void>;
   createFile: (project: string, name: string) => Promise<{ path: string; content: string }>;
   createDirectory: (project: string, name: string) => Promise<FileEntry>;
   listDirectory: (project: string, path: string) => Promise<FileEntry[]>;
@@ -238,6 +240,7 @@ export type OpenCodeBridge = {
   setSyncDevicePromptPermission: (deviceId: string, allowed: boolean) => Promise<SyncStatus>;
   testSyncNotification: (deviceId: string) => Promise<boolean>;
   onSyncStatus: (callback: (status: SyncStatus) => void) => () => void;
+  onSessionRead: (callback: (payload: { projectName: string; sessionId: string; seenAt: number }) => void) => () => void;
   checkForUpdates: () => Promise<{ version: string }>;
   installUpdate: () => Promise<void>;
   onUpdateStatus: (callback: (status: string) => void) => () => void;

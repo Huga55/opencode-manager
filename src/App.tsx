@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent } from "react";
+import type { FormEvent, PointerEvent as ReactPointerEvent } from "react";
 import {
   ArrowDown,
   ArrowLeft,
@@ -17,6 +17,7 @@ import {
   MessageSquarePlus,
   MessageSquareText,
   Paperclip,
+  Pencil,
   Plus,
   RefreshCw,
   Save,
@@ -142,6 +143,7 @@ export default function App() {
   const [terminalEntries, setTerminalEntries] = useState<Record<string, TerminalOutput[]>>({});
   const [terminalRuns, setTerminalRuns] = useState<Record<string, string>>({});
   const [nameDialog, setNameDialog] = useState<"project" | "file" | "folder" | null>(null);
+  const [renameDialog, setRenameDialog] = useState<{ sessionId: string; name: string } | null>(null);
   const [nameDraft, setNameDraft] = useState("");
   const [fileParentDirectory, setFileParentDirectory] = useState("");
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialog | null>(null);
@@ -154,6 +156,7 @@ export default function App() {
   const [dropTargetDirectory, setDropTargetDirectory] = useState<string | null>(null);
   const [pendingPromptPermission, setPendingPromptPermission] = useState<SyncStatus["devices"][number] | null>(null);
   const [unreadSessions, setUnreadSessions] = useState<Set<string>>(loadUnreadSessions);
+  const readStateInitialized = useRef(false);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateReady, setUpdateReady] = useState(false);
   const [syncDialog, setSyncDialog] = useState(false);
@@ -166,6 +169,8 @@ export default function App() {
   const stickToChatBottom = useRef(true);
   const chatScrollAnimation = useRef<number | null>(null);
   const textarea = useRef<HTMLTextAreaElement>(null);
+  const [composerHeight, setComposerHeight] = useState(56);
+  const composerResize = useRef<{ startY: number; startHeight: number } | null>(null);
   const terminalInput = useRef<HTMLInputElement>(null);
   const terminalScroll = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -202,6 +207,7 @@ export default function App() {
   const diagnosticSuffix = (value?: string) => value ? `\n${localizeProbeDiagnostic(value, language)}` : "";
   const markSessionRead = useCallback((projectName: string, sessionId: string) => {
     const key = sessionReadKey(projectName, sessionId);
+    void window.opencode.markSessionSeen(projectName, sessionId).catch(() => undefined);
     setUnreadSessions((current) => {
       if (!current.has(key)) return current;
       const next = new Set(current);
@@ -220,6 +226,34 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!state || readStateInitialized.current) return;
+    readStateInitialized.current = true;
+    setUnreadSessions((current) => {
+      const next = new Set<string>();
+      for (const project of state.projects) {
+        for (const session of project.sessions) {
+          const key = sessionReadKey(project.name, session.id);
+          if (session.seenAt === undefined ? current.has(key) : session.seenAt < session.updatedAt) next.add(key);
+        }
+      }
+      return next;
+    });
+  }, [state]);
+
+  useEffect(() => {
+    const off = window.opencode.onSessionRead((payload) => {
+      setUnreadSessions((current) => {
+        const key = sessionReadKey(payload.projectName, payload.sessionId);
+        if (!current.has(key)) return current;
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      });
+    });
+    return off;
+  }, []);
+
+  useEffect(() => {
     const off = window.opencode.onV2Event((event: any) => {
       if (!event || !event.sessionId || !event.projectName) return;
       const key = `${event.projectName}::${event.sessionId}`;
@@ -229,12 +263,20 @@ export default function App() {
         if (next === prev) return current;
         return { ...current, [key]: next };
       });
-      // A user message that arrives while the chat is not the focused view is unread (mobile sync).
+      const visible = selectedProject === event.projectName
+        && session?.id === event.sessionId
+        && view === "chat"
+        && document.hasFocus();
+      // A user message or a finished assistant run that arrives while the chat is not visible
+      // is unread. Read state is shared with the phone through the host.
       if (event.type === "message-upsert" && event.message?.role === "user") {
-        const visible = selectedProject === event.projectName
-          && session?.id === event.sessionId
-          && view === "chat"
-          && document.hasFocus();
+        if (visible) markSessionRead(event.projectName, event.sessionId);
+        else markSessionUnread(event.projectName, event.sessionId);
+      } else if (
+        (event.type === "session" && ["completed", "failed", "cancelled"].includes(event.state?.status ?? "")) ||
+        event.type === "question" ||
+        event.type === "permission"
+      ) {
         if (visible) markSessionRead(event.projectName, event.sessionId);
         else markSessionUnread(event.projectName, event.sessionId);
       }
@@ -402,6 +444,23 @@ export default function App() {
     const frame = requestAnimationFrame(jumpChatToBottom);
     return () => cancelAnimationFrame(frame);
   }, [jumpChatToBottom, view, selectedProject, session?.id]);
+
+  const startComposerResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    composerResize.current = { startY: event.clientY, startHeight: composerHeight };
+  };
+  const moveComposerResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const start = composerResize.current;
+    if (!start) return;
+    const delta = event.clientY - start.startY;
+    // The composer is bottom-anchored, so dragging up grows the field and keeps the grip under
+    // the pointer; dragging down shrinks it.
+    setComposerHeight(Math.min(360, Math.max(56, start.startHeight - delta)));
+  };
+  const endComposerResize = () => {
+    composerResize.current = null;
+  };
 
   const scrollChatToBottom = useCallback(() => {
     const element = chatScroll.current;
@@ -636,6 +695,24 @@ export default function App() {
         projects: current.projects.map((item) =>
           item.name === project.name ? { ...item, activeSessionId: id } : item),
       } : current);
+    });
+  };
+
+  const submitRenameSession = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!project || !renameDialog) return;
+    const title = renameDialog.name.trim();
+    if (!title) return;
+    await runAction(async () => {
+      await window.opencode.renameSession(project.name, renameDialog.sessionId, title);
+      setState((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) => item.name !== project.name ? item : {
+          ...item,
+          sessions: item.sessions.map((session) => session.id === renameDialog.sessionId ? { ...session, title } : session),
+        }),
+      } : current);
+      setRenameDialog(null);
     });
   };
 
@@ -1081,6 +1158,43 @@ export default function App() {
       </section>
     </div>
   );
+  const renameDialogContent = renameDialog && project && (
+    <div
+      className="name-dialog-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) setRenameDialog(null);
+      }}
+    >
+      <form
+        className="name-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="rename-dialog-title"
+        onSubmit={(event) => void submitRenameSession(event)}
+      >
+        <div className="name-dialog-icon"><Pencil size={19} /></div>
+        <h2 id="rename-dialog-title">{t("renameSession")}</h2>
+        <p>{t("renameSessionDescription")}</p>
+        <label htmlFor="rename-session-input">{t("sessionName")}</label>
+        <input
+          id="rename-session-input"
+          value={renameDialog.name}
+          maxLength={120}
+          autoFocus
+          onChange={(event) => setRenameDialog({ ...renameDialog, name: event.target.value })}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") setRenameDialog(null);
+          }}
+        />
+        <div className="name-dialog-actions">
+          <button type="button" className="secondary-button" onClick={() => setRenameDialog(null)}>{t("cancel")}</button>
+          <button type="submit" className="primary-button" disabled={!renameDialog.name.trim()}>
+            <Save size={13} /> {t("save")}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
   const pairingSeconds = syncInfo?.pairingExpiresAt
     ? Math.max(0, Math.ceil((syncInfo.pairingExpiresAt - syncClock) / 1000))
     : 0;
@@ -1386,6 +1500,7 @@ export default function App() {
           <div className="local-note"><GitBranch size={14} /> {t("localWorkspace")} <span>·</span> {formatProjectCount(state.projects.length, language)}</div>
         </main>
         {nameDialogContent}
+        {renameDialogContent}
         {syncDialogContent}
         {authDialogContent}
         {error && <div className="toast error-toast">{error}<button onClick={() => setError("")}><X size={14} /></button></div>}
@@ -1500,6 +1615,14 @@ export default function App() {
                 <MessageSquarePlus size={15} /><span>{item.title}</span>
                 {unreadSessions.has(sessionReadKey(project.name, item.id)) &&
                   <span className="unread-indicator" title={t("unreadMessages")} />}
+              </button>
+              <button
+                className="session-rename-button"
+                title={t("renameSession")}
+                aria-label={`${t("renameSession")}: ${item.title}`}
+                onClick={() => setRenameDialog({ sessionId: item.id, name: item.title })}
+              >
+                <Pencil size={12} />
               </button>
               <button
                 className="session-delete-button"
@@ -1802,7 +1925,18 @@ export default function App() {
               }}
               placeholder={t("messageOpenCode")}
               rows={3}
+              style={{ height: composerHeight }}
               disabled={!state.gitBashInstalled || !environment?.opencode || (sandbox && !environment.sandbox)}
+            />
+            <div
+              className="composer-resize"
+              role="separator"
+              aria-label={t("resizeComposer")}
+              title={t("resizeComposer")}
+              onPointerDown={startComposerResize}
+              onPointerMove={moveComposerResize}
+              onPointerUp={endComposerResize}
+              onPointerCancel={endComposerResize}
             />
             <div className="composer-footer">
               <div className="composer-hints">
@@ -1855,6 +1989,7 @@ export default function App() {
       )}
       {dropActive && <div className="drop-catcher"><ArrowDown size={20} /> {t("dropFilesProject")}</div>}
       {nameDialogContent}
+      {renameDialogContent}
       {syncDialogContent}
       {authDialogContent}
       {deleteDialogContent}

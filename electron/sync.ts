@@ -81,6 +81,8 @@ export type SyncSnapshot = {
       title: string;
       updatedAt: number;
       createdAt?: number;
+      /** Shared read marker; the phone uses it to keep unread state in sync with desktop. */
+      seenAt?: number;
       /** Current Chat v2 run status (running/completed/failed/cancelled/...). */
       status?: string;
       model?: { providerID: string; id: string; variant?: string };
@@ -131,6 +133,7 @@ export type SyncCommand =
   | { type: "rename-session"; projectName: string; sessionId: string; title: string }
   | { type: "set-model"; projectName: string; model: string }
   | { type: "list-models"; projectName: string }
+  | { type: "mark-seen"; projectName: string; sessionId: string }
   | { type: "interrupt"; projectName: string; sessionId: string }
   | { type: "reply-question"; projectName: string; sessionId: string; questionId: string; answer: unknown }
   | { type: "reply-permission"; projectName: string; sessionId: string; requestId: string; decision: "once" | "always" | "reject" };
@@ -576,7 +579,7 @@ export class DesktopSyncServer {
       this.sendCommandResult(socket, requestId, false, "Invalid project.");
       return;
     }
-    const readOnlyTypes = new Set(["list-models"]);
+    const readOnlyTypes = new Set(["list-models", "mark-seen"]);
     if (!readOnlyTypes.has(String(command.type)) && (device.canSendPrompts !== true || this.permissionUpdates.has(deviceId))) {
       this.sendCommandResult(socket, requestId, false, "This device is not allowed to change sessions on the desktop.");
       return;
@@ -596,7 +599,7 @@ export class DesktopSyncServer {
       request = { type: "prompt", requestId, projectName, sessionId, prompt, deviceName: device.name };
     } else if (command.type === "create-session") {
       request = { type: "create-session", projectName };
-    } else if (command.type === "delete-session" || command.type === "interrupt") {
+    } else if (command.type === "delete-session" || command.type === "interrupt" || command.type === "mark-seen") {
       const sessionId = typeof command.sessionId === "string" ? command.sessionId.trim() : "";
       if (!sessionId || sessionId.length > 200) {
         this.sendCommandResult(socket, requestId, false, "Invalid session.");

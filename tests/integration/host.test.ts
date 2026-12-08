@@ -62,6 +62,42 @@ test("host persists state atomically and loads it back", async () => {
   }
 });
 
+test("shared read markers and manual session titles persist in host state", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "opencode-host-"));
+  const host = new OpenCodeHost({ userDataPath: dir });
+  try {
+    await host.saveState({
+      workspacePath: "/tmp/workspace",
+      projects: [{
+        name: "demo",
+        model: "opencode/big-pickle",
+        activeSessionId: "s1",
+        sessions: [{ id: "s1", title: "New session", updatedAt: 1000, messages: [] }],
+      }],
+      workspaceProjects: {},
+      sandbox: false,
+      sandboxPath: "",
+      syncEnabled: false,
+    });
+
+    const readEvent = new Promise<{ projectName: string; sessionId: string; seenAt: number }>((resolve) => {
+      host.once("session-read", resolve);
+    });
+    const seenAt = await host.markSessionSeen("demo", "s1");
+    assert.ok(seenAt && seenAt > 0);
+    assert.deepEqual(await readEvent, { projectName: "demo", sessionId: "s1", seenAt });
+    assert.equal((await host.loadState()).projects[0].sessions[0].seenAt, seenAt);
+
+    await host.renameSession("demo", "s1", "My session");
+    const renamed = (await host.loadState()).projects[0].sessions[0];
+    assert.equal(renamed.title, "My session");
+    assert.equal(renamed.titleLocked, true);
+  } finally {
+    await host.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("initialize and shutdown are idempotent (single host, no double registration)", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "opencode-host-"));
   const host = new OpenCodeHost({ userDataPath: dir });

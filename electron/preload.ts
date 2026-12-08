@@ -14,6 +14,10 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("session:select", project, sessionId),
   deleteSession: (project: string, sessionId: string) =>
     ipcRenderer.invoke("session:delete", project, sessionId),
+  markSessionSeen: (project: string, sessionId: string) =>
+    ipcRenderer.invoke("session:mark-seen", project, sessionId),
+  renameSession: (project: string, sessionId: string, title: string) =>
+    ipcRenderer.invoke("session:rename", project, sessionId, title),
   createFile: (project: string, name: string) =>
     ipcRenderer.invoke("file:create", project, name),
   createDirectory: (project: string, name: string) =>
@@ -78,6 +82,11 @@ contextBridge.exposeInMainWorld("opencode", {
     const listener = (_event: Electron.IpcRendererEvent, status: SyncStatus) => callback(status);
     ipcRenderer.on("sync:status", listener);
     return () => ipcRenderer.removeListener("sync:status", listener);
+  },
+  onSessionRead: (callback: (payload: { projectName: string; sessionId: string; seenAt: number }) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: { projectName: string; sessionId: string; seenAt: number }) => callback(payload);
+    ipcRenderer.on("session:read", listener);
+    return () => ipcRenderer.removeListener("session:read", listener);
   },
   checkForUpdates: () => ipcRenderer.invoke("app:check-updates"),
   installUpdate: () => ipcRenderer.invoke("app:install-update"),

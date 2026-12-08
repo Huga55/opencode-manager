@@ -253,6 +253,9 @@ app.whenReady().then(async () => {
   host.on("sync-status", (status: SyncStatus) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("sync:status", status);
   });
+  host.on("session-read", (payload: { projectName: string; sessionId: string; seenAt: number }) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("session:read", payload);
+  });
   const { syncError } = await host.initialize();
   createWindow();
   createTray();
@@ -447,6 +450,12 @@ ipcMain.handle("session:select", async (_event, projectName: string, sessionId: 
 
 ipcMain.handle("session:delete", async (_event, projectName: string, sessionId: string) =>
   getHost().deleteSession(projectName, sessionId));
+
+ipcMain.handle("session:mark-seen", (_event, projectName: string, sessionId: string) =>
+  getHost().markSessionSeen(projectName, sessionId));
+
+ipcMain.handle("session:rename", async (_event, projectName: string, sessionId: string, title: string) =>
+  getHost().renameSession(projectName, sessionId, title));
 
 ipcMain.handle("file:create", async (_event, projectName: string, name: string) => {
   const state = await loadState();

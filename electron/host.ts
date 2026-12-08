@@ -37,6 +37,8 @@ export type StoredSession = {
   titleLocked?: boolean;
   createdAt?: number;
   updatedAt: number;
+  /** Shared read marker: both desktop and phone use the same value. */
+  seenAt?: number;
   messages: StoredMessage[];
 };
 
@@ -111,9 +113,8 @@ export class OpenCodeHost extends EventEmitter {
   private v2ForwardQueue: Promise<void> = Promise.resolve();
   private v2PartRouter = new V2PartRouter();
   private v2SyncAnnounced = new Set<string>();
-  private v2SyncTitles = new Map<string, string>();
-  /** User-chosen session names that OpenCode auto-titles must never overwrite. */
-  private lockedTitles = new Map<string, string>();
+  /** App-owned session titles. OpenCode titles are never mirrored into the UI. */
+  private sessionTitles = new Map<string, string>();
 
   constructor(opts: OpenCodeHostOptions) {
     super();
@@ -170,10 +171,12 @@ export class OpenCodeHost extends EventEmitter {
       title,
       createdAt: now,
       updatedAt: now,
+      seenAt: now,
       messages: [],
     };
     project.sessions.unshift(session);
     project.activeSessionId = session.id;
+    this.sessionTitles.set(`${projectName}::${session.id}`, session.title);
     await this.saveState(state);
     if (waitForSync) await this.publishSyncSnapshot();
     else void this.publishSyncSnapshot();
@@ -189,7 +192,7 @@ export class OpenCodeHost extends EventEmitter {
     if (!normalized) throw new Error("Enter a session name.");
     session.title = normalized;
     session.titleLocked = true;
-    this.lockedTitles.set(`${projectName}::${sessionId}`, normalized);
+    this.sessionTitles.set(`${projectName}::${sessionId}`, normalized);
     await this.saveState(state);
     if (waitForSync) await this.publishSyncSnapshot();
     else void this.publishSyncSnapshot();
@@ -202,13 +205,35 @@ export class OpenCodeHost extends EventEmitter {
     if (!project || sessionIndex < 0) throw new Error("Session not found.");
     await this.deleteV2Session(projectName, sessionId, state.sandbox);
     project.sessions.splice(sessionIndex, 1);
-    this.lockedTitles.delete(`${projectName}::${sessionId}`);
+    this.sessionTitles.delete(`${projectName}::${sessionId}`);
     if (project.activeSessionId === sessionId) {
       project.activeSessionId = project.sessions[0]?.id ?? "";
     }
     await this.saveState(state);
     if (waitForSync) await this.publishSyncSnapshot();
     else void this.publishSyncSnapshot();
+  }
+
+  async markSessionSeen(projectName: string, sessionId: string): Promise<number | null> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    const session = project?.sessions.find((item) => item.id === sessionId);
+    if (!project || !session) return null;
+    const seenAt = Date.now();
+    session.seenAt = seenAt;
+    await this.saveState(state);
+    this.syncServer?.publish({ projectName, sessionId, seenAt });
+    this.emit("session-read", { projectName, sessionId, seenAt });
+    return seenAt;
+  }
+
+  private async recordSessionActivity(projectName: string, sessionId: string): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    const session = project?.sessions.find((item) => item.id === sessionId);
+    if (!project || !session) return;
+    session.updatedAt = Date.now();
+    await this.saveState(state);
   }
 
   async setProjectModel(projectName: string, model: string, waitForSync = false): Promise<void> {
@@ -242,6 +267,9 @@ export class OpenCodeHost extends EventEmitter {
       if (!match) continue;
       const target = { projectName: project.name, sessionId: match.id };
       this.v2LocalIds.set(ocSessionId, target);
+      if (!this.sessionTitles.has(`${project.name}::${match.id}`)) {
+        this.sessionTitles.set(`${project.name}::${match.id}`, match.title);
+      }
       return target;
     }
     return null;
@@ -279,7 +307,7 @@ export class OpenCodeHost extends EventEmitter {
     return { ...event, projectName: target.projectName, sessionId: localId } as V2Event;
   }
 
-  private withLockedTitle(event: V2Event, title: string): V2Event {
+  private withSessionTitle(event: V2Event, title: string): V2Event {
     if (event.type === "snapshot" && event.snapshot.session) {
       return { ...event, snapshot: { ...event.snapshot, session: { ...event.snapshot.session, title } } };
     }
@@ -302,9 +330,16 @@ export class OpenCodeHost extends EventEmitter {
             const target = await this.resolveLocalSession(event.projectName, event.sessionId);
             let mapped = target ? this.mapV2EventToLocalIds(event, target) : event;
             if (target) {
-              const lockedTitle = this.lockedTitles.get(`${target.projectName}::${target.sessionId}`);
-              if (lockedTitle) mapped = this.withLockedTitle(mapped, lockedTitle);
+              const appTitle = this.sessionTitles.get(`${target.projectName}::${target.sessionId}`);
+              if (appTitle) mapped = this.withSessionTitle(mapped, appTitle);
+              const terminal = mapped.type === "session" &&
+                (mapped.state.status === "completed" || mapped.state.status === "failed" || mapped.state.status === "cancelled");
+              if (terminal || mapped.type === "question" || mapped.type === "permission") {
+                await this.recordSessionActivity(target.projectName, target.sessionId);
+              }
               this.publishV2EventToSync(mapped);
+            } else {
+              this.publishUnmappedNotificationEvent(event);
             }
             this.emit("v2-event", mapped);
           })
@@ -374,6 +409,7 @@ export class OpenCodeHost extends EventEmitter {
           title: session.title,
           updatedAt: session.updatedAt,
           ...(session.createdAt ? { createdAt: session.createdAt } : {}),
+          ...(session.seenAt ? { seenAt: session.seenAt } : {}),
           ...(sync.status ? { status: sync.status } : {}),
           ...(sync.model ? { model: sync.model } : {}),
           ...(sync.lastTurn ? { lastTurn: sync.lastTurn } : {}),
@@ -396,16 +432,14 @@ export class OpenCodeHost extends EventEmitter {
     const server = this.syncServer;
     if (!server) return;
     const sessionKey = `${event.projectName}::${event.sessionId}`;
-    const title = this.v2SyncTitles.get(sessionKey);
+    const title = this.sessionTitles.get(sessionKey) ?? (event.type === "session" ? event.state.title : event.type === "snapshot" ? event.snapshot.session?.title : undefined);
     const base = { projectName: event.projectName, sessionId: event.sessionId, ...(title ? { sessionTitle: title } : {}) };
     switch (event.type) {
       case "snapshot":
-        if (event.snapshot.session?.title) this.v2SyncTitles.set(sessionKey, event.snapshot.session.title);
         return;
       case "session": {
-        if (event.state.title) this.v2SyncTitles.set(sessionKey, event.state.title);
         const status = v2RunStatusToSync(event.state.status);
-        server.publish({ ...base, status, sessionStatus: status, ...(event.state.title ? { sessionTitle: event.state.title } : {}) });
+        server.publish({ ...base, status, sessionStatus: status });
         if (status !== "running") void server.publishSnapshot();
         return;
       }
@@ -450,6 +484,40 @@ export class OpenCodeHost extends EventEmitter {
     }
   }
 
+  /**
+   * If an event cannot be mapped to a local app session (stale id, restart race), still deliver
+   * the user-facing phone notification and refresh the snapshot. Otherwise the desktop would
+   * notify while the phone stays silent for the same run.
+   */
+  private publishUnmappedNotificationEvent(event: V2Event): void {
+    const server = this.syncServer;
+    if (!server) return;
+    if (event.type === "session") {
+      const terminal = event.state.status === "completed" || event.state.status === "failed" || event.state.status === "cancelled";
+      if (!terminal) return;
+      const status = v2RunStatusToSync(event.state.status);
+      this.logLine(`[sync] unmapped terminal event project=${event.projectName} ocSession=${event.sessionId} status=${status}`);
+      server.publish({
+        projectName: event.projectName,
+        sessionId: event.sessionId,
+        sessionTitle: event.state.title ?? "Session",
+        status,
+        sessionStatus: status,
+      });
+      void server.publishSnapshot();
+      return;
+    }
+    if (event.type === "question" || event.type === "permission") {
+      this.logLine(`[sync] unmapped ${event.type} event project=${event.projectName} ocSession=${event.sessionId}`);
+      server.publish({
+        projectName: event.projectName,
+        sessionId: event.sessionId,
+        ...(event.type === "question" ? { question: event.request } : { permission: event.request }),
+      });
+      void server.publishSnapshot();
+    }
+  }
+
   async initialize(): Promise<{ syncError?: string }> {
     if (this.initialized) return {};
     this.initialized = true;
@@ -463,7 +531,7 @@ export class OpenCodeHost extends EventEmitter {
     const state = await this.loadState();
     for (const project of state.projects) {
       for (const session of project.sessions) {
-        if (session.titleLocked) this.lockedTitles.set(`${project.name}::${session.id}`, session.title);
+        this.sessionTitles.set(`${project.name}::${session.id}`, session.title);
       }
     }
     if (!state.syncEnabled) return {};
@@ -498,6 +566,9 @@ export class OpenCodeHost extends EventEmitter {
       return { model: command.model };
     }
     if (command.type === "list-models") return { models: await this.listV2Models(command.projectName, state.sandbox) };
+    if (command.type === "mark-seen") {
+      return { seenAt: await this.markSessionSeen(command.projectName, command.sessionId) };
+    }
     if (command.type === "interrupt") {
       await this.interruptV2(command.projectName, command.sessionId, state.sandbox);
       return undefined;
@@ -586,7 +657,10 @@ export class OpenCodeHost extends EventEmitter {
     const ensured = await this.getChatV2().ensureSession(projectName, cwd, sandbox ? sandboxExecutable(state) : null, sessionV2Id(session, sandbox), session.title !== "New session" ? session.title : undefined, state.projects.find((p) => p.name === projectName)?.model);
     setSessionV2Id(session, sandbox, ensured.id);
     this.rememberV2SessionId(projectName, ensured.id, session.id);
-    if (ensured.title && !session.titleLocked && session.title === "New session") session.title = ensured.title;
+    if (ensured.title && !session.titleLocked && session.title === "New session") {
+      session.title = ensured.title;
+      this.sessionTitles.set(`${projectName}::${session.id}`, ensured.title);
+    }
     await this.saveState(state);
     this.publishSyncSnapshot();
     return { opencodeSessionId: ensured.id, title: session.title };
@@ -699,7 +773,10 @@ export class OpenCodeHost extends EventEmitter {
       setSessionV2Id(session, sandbox, ensured.id);
       this.rememberV2SessionId(projectName, ensured.id, session.id);
       ocId = ensured.id;
-      if (!session.titleLocked && session.title === "New session") session.title = prompt.slice(0, 48) || "New session";
+      if (!session.titleLocked && session.title === "New session") {
+        session.title = prompt.slice(0, 48) || "New session";
+        this.sessionTitles.set(`${projectName}::${session.id}`, session.title);
+      }
       session.updatedAt = Date.now();
       await this.saveState(state);
       this.publishSyncSnapshot();
@@ -709,6 +786,15 @@ export class OpenCodeHost extends EventEmitter {
     try {
       if (!ocId) await ensure();
       else this.rememberV2SessionId(projectName, ocId, session.id);
+      // A session may already have an OpenCode id because its chat was opened before the first
+      // prompt. It still needs its one automatic title at that first prompt.
+      if (!session.titleLocked && session.title === "New session") {
+        session.title = prompt.slice(0, 48) || "New session";
+        this.sessionTitles.set(`${projectName}::${session.id}`, session.title);
+        session.updatedAt = Date.now();
+        await this.saveState(state);
+        this.publishSyncSnapshot();
+      }
       let messageId = mgr.beginPrompt(projectName, ocId!, prompt);
       let result;
       try {
