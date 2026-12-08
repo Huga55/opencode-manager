@@ -33,16 +33,39 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             version="${GITHUB_REF_NAME#v}"
           else
+            current_version="$(node -p "require('./package.json').version")"
             latest_tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2>/dev/null || true)"
-            if [[ "$latest_tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            if [[ "$latest_tag" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
               major="${BASH_REMATCH[1]}"
               minor="${BASH_REMATCH[2]}"
               patch="${BASH_REMATCH[3]}"
             else
-              current_version="$(node -p "require('./package.json').version")"
-              IFS=. read -r major minor patch <<< "$current_version"
+              major=0
+              minor=0
+              patch=0
             fi
-            version="${major}.${minor}.$((10#$patch + 1))"
+            if [[ "$current_version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              cmajor="${BASH_REMATCH[1]}"
+              cminor="${BASH_REMATCH[2]}"
+              cpatch="${BASH_REMATCH[3]}"
+              newer=0
+              if (( 10#$cmajor > 10#$major )); then
+                newer=1
+              elif (( 10#$cmajor == 10#$major && 10#$cminor > 10#$minor )); then
+                newer=1
+              elif (( 10#$cmajor == 10#$major && 10#$cminor == 10#$minor && 10#$cpatch > 10#$patch )); then
+                newer=1
+              fi
+              # A committed major/minor bump (e.g. 1.0.0 after 0.1.17) wins over the automatic
+              # patch increment, so breaking releases can raise the major version.
+              if (( newer )); then
+                version="$current_version"
+              else
+                version="${major}.${minor}.$((10#$patch + 1))"
+              fi
+            else
+              version="${major}.${minor}.$((10#$patch + 1))"
+            fi
           fi
           npm version "$version" --no-git-tag-version
           echo "version=$version" >> "$GITHUB_OUTPUT"
