@@ -86,6 +86,22 @@ test("a slow REST snapshot cannot resurrect `running` over a live `completed`", 
   assert.equal(merged.state.status, "completed");
 });
 
+test("a cache snapshot without a turn summary does not erase live Agent time", () => {
+  const lastTurn = { startedAt: 100, endedAt: 2500, durationMs: 2400, outcome: "completed" as const };
+  const live = apply([
+    { type: "message-upsert", projectName: PROJECT, sessionId: SESSION, message: userMessage("msg_u5", "hi", 100) },
+    { type: "session", projectName: PROJECT, sessionId: SESSION, state: { ...emptySessionState(SESSION), status: "completed", lastTurn } },
+  ]);
+  const cacheSnapshot: ChatV2Snapshot = {
+    projectName: PROJECT,
+    sessionId: SESSION,
+    state: { ...emptySessionState(SESSION), status: "idle" },
+    messages: [userMessage("msg_u5", "hi", 100)],
+  };
+  const merged = mergeV2Snapshot(live, cacheSnapshot);
+  assert.deepEqual(merged.state.lastTurn, lastTurn);
+});
+
 test("merging keeps streamed parts and the optimistic row the snapshot does not know yet", () => {
   const live = apply([
     { type: "message-upsert", projectName: PROJECT, sessionId: SESSION, message: userMessage("msg_u3", "my prompt", 300) },

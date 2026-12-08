@@ -148,6 +148,14 @@ export function mergeV2Snapshot(current: ChatV2Snapshot | undefined, snapshot: C
     if (!messages.some((item) => item.id === message.id)) messages.push(message);
   }
 
+  // Cache snapshots do not contain the turn summary. A snapshot arriving after live completion
+  // must not erase the "Agent time" line that the live event already established.
+  const active = liveHasActivity(current);
+  const currentRunActive = current.state.status === "running" || current.state.status === "starting" || current.state.status === "waiting";
+  const lastTurn = snapshot.state.lastTurn ?? (currentRunActive ? undefined : current.state.lastTurn);
+  const baseState = active
+    ? { ...snapshot.state, status: current.state.status, error: current.state.error, pendingPermissions: current.state.pendingPermissions, pendingQuestions: current.state.pendingQuestions, model: current.state.model ?? snapshot.state.model }
+    : snapshot.state;
   return {
     ...snapshot,
     messages: sortMessages(messages),
@@ -155,9 +163,7 @@ export function mergeV2Snapshot(current: ChatV2Snapshot | undefined, snapshot: C
     // applied. Once live state has real content (or a non-idle status), it owns the run status;
     // the snapshot only fills in session metadata. This is what stops a slow history fetch from
     // resurrecting "running" after the turn already completed.
-    state: liveHasActivity(current)
-      ? { ...snapshot.state, status: current.state.status, error: current.state.error, pendingPermissions: current.state.pendingPermissions, pendingQuestions: current.state.pendingQuestions, model: current.state.model ?? snapshot.state.model }
-      : snapshot.state,
+    state: { ...baseState, lastTurn },
     session: snapshot.session ? { ...snapshot.session, ...definedFields({ title: current.session?.title ?? snapshot.session.title, updatedAt: Math.max(current.session?.updatedAt ?? 0, snapshot.session.updatedAt ?? 0) || undefined }) } : current.session,
   };
 }

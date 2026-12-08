@@ -109,6 +109,7 @@ export class OpenCodeHost extends EventEmitter {
   private readonly pendingPrompts = new Set<string>();
   private readonly warmingSessions = new Set<string>();
   private syncPublishTimer?: ReturnType<typeof setTimeout>;
+  private syncPublishChain: Promise<void> = Promise.resolve();
   private shuttingDown = false;
   private initialized = false;
   private v2LocalIds = new Map<string, V2Target>();
@@ -362,16 +363,18 @@ export class OpenCodeHost extends EventEmitter {
     model?: { providerID: string; id: string; variant?: string };
     pendingQuestions?: SyncQuestion[];
     pendingPermissions?: SyncPermission[];
+    historyReady?: boolean;
   }> {
     const sandbox = state.sandbox;
     const ocId = sessionV2Id(session, sandbox);
-    if (!ocId) return { messages: [] };
+    if (!ocId) return { messages: [], historyReady: true };
     const mgr = this.getChatV2();
     if (mgr.hasHistory(projectName, ocId)) {
       const cached = mgr.cachedSession(projectName, ocId);
-      if (!cached) return { messages: [] };
+      if (!cached) return { messages: [], historyReady: true };
       return {
         messages: mapV2MessagesToSync(cached.messages),
+        historyReady: true,
         status: cached.state.status,
         ...(cached.state.lastTurn ? { lastTurn: cached.state.lastTurn } : {}),
         ...(cached.state.model ? { model: cached.state.model } : {}),
@@ -383,7 +386,7 @@ export class OpenCodeHost extends EventEmitter {
     // Return the metadata immediately and warm the history in the background; the phone gets a
     // follow-up snapshot as soon as the warm load finishes.
     this.warmV2Session(projectName, session, state);
-    return { messages: [] };
+    return { messages: [], historyReady: false };
   }
 
   private warmV2Session(projectName: string, session: StoredSession, state: AppState): void {
@@ -435,6 +438,7 @@ export class OpenCodeHost extends EventEmitter {
           ...(sync.lastTurn ? { lastTurn: sync.lastTurn } : {}),
           ...(sync.pendingQuestions?.length ? { pendingQuestions: sync.pendingQuestions } : {}),
           ...(sync.pendingPermissions?.length ? { pendingPermissions: sync.pendingPermissions } : {}),
+          ...(sync.historyReady === false ? { historyReady: false } : {}),
           messages: sync.messages,
         });
       }
@@ -655,13 +659,17 @@ export class OpenCodeHost extends EventEmitter {
     return this.requireSyncServer().sendTestNotification(deviceId);
   }
 
-  /** Publish the current session snapshot to paired devices. */
+  /** Publish the current session snapshot to paired devices, serialized so snapshots cannot reorder. */
   async publishSyncSnapshot(): Promise<void> {
-    try {
-      await this.syncServer?.publishSnapshot();
-    } catch (error) {
-      this.logLine(`[sync] snapshot publish failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
+    const operation = this.syncPublishChain.then(async () => {
+      try {
+        await this.syncServer?.publishSnapshot();
+      } catch (error) {
+        this.logLine(`[sync] snapshot publish failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    });
+    this.syncPublishChain = operation.catch(() => undefined);
+    await operation;
   }
 
   private requireSyncServer(): DesktopSyncServer {

@@ -83,6 +83,8 @@ export type SyncSnapshot = {
       createdAt?: number;
       /** Shared read marker; the phone uses it to keep unread state in sync with desktop. */
       seenAt?: number;
+      /** False while remote history is still warming; the phone must keep its current messages. */
+      historyReady?: boolean;
       /** Current Chat v2 run status (running/completed/failed/cancelled/...). */
       status?: string;
       model?: { providerID: string; id: string; variant?: string };
