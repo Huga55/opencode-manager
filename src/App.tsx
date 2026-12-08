@@ -1545,6 +1545,10 @@ export default function App() {
                 defaultLabel={t("defaultModel")}
                 searchPlaceholder={t("searchModels")}
                 emptyLabel={t("noModelsFound")}
+                favoritesLabel={t("favoriteModels")}
+                recentLabel={t("recentModels")}
+                addFavoriteLabel={t("addFavoriteModel")}
+                removeFavoriteLabel={t("removeFavoriteModel")}
                 openRequest={modelPickerOpen}
                 onChange={(next) => void setModel(next)}
               />

@@ -175,6 +175,12 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .model-picker-clear { display: grid; place-items: center; padding: 2px; border: 0; border-radius: 4px; color: #7f8792; background: transparent; cursor: pointer; }
 .model-picker-clear:hover { color: var(--text); background: #24272d; }
 .model-picker-list { max-height: 310px; overflow-y: auto; margin-top: 6px; scrollbar-color: #363a42 transparent; scrollbar-width: thin; }
+.model-picker-group { padding: 8px 9px 4px; color: #7f8792; font-family: var(--mono); font-size: 8px; letter-spacing: .7px; text-transform: uppercase; }
+.model-picker-row { display: flex; align-items: center; gap: 2px; }
+.model-picker-row .model-picker-option { flex: 1; min-width: 0; }
+.model-picker-star { display: grid; place-items: center; flex: 0 0 auto; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 5px; color: #6f7681; background: transparent; cursor: pointer; }
+.model-picker-star:hover { color: #c7d4ae; background: #24272d; }
+.model-picker-star.active { color: var(--accent); }
 .model-picker-option { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 9px; border: 0; border-radius: 6px; color: #c8ccd3; background: transparent; font-size: 11px; text-align: left; cursor: pointer; }
 .model-picker-option:hover, .model-picker-option.active { color: #e8e9eb; background: #1f2419; }
 .model-picker-option.selected { color: var(--accent); }

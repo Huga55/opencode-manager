@@ -33,14 +33,60 @@ export type SyncStatus = {
   devices: SyncDeviceSnapshot[];
 };
 
+export type SyncActivity = {
+  id: string;
+  title: string;
+  detail?: string;
+  status: "running" | "completed" | "error";
+  /** Original Chat v2 part kind/tool name, so the phone can group activity like the desktop. */
+  kind?: "tool" | "reasoning" | "patch" | "status";
+  toolName?: string;
+  createdAt?: number;
+  updatedAt?: number;
+};
+
+export type SyncBlock =
+  | { type: "text"; id: string; text: string; createdAt?: number }
+  | { type: "error"; id: string; text: string; createdAt?: number }
+  | ({ type: "activity"; createdAt?: number; updatedAt?: number } & SyncActivity);
+
+export type SyncLastTurn = {
+  startedAt: number;
+  endedAt: number;
+  durationMs: number;
+  outcome: "completed" | "failed" | "cancelled";
+};
+
+export type SyncQuestion = {
+  id: string;
+  title?: string;
+  fields?: unknown;
+  metadata?: Record<string, unknown>;
+};
+
+export type SyncPermission = {
+  id: string;
+  action: string;
+  resources?: string[];
+  message?: string;
+};
+
 export type SyncSnapshot = {
   projects: Array<{
     name: string;
+    model?: string;
     activeSessionId: string;
     sessions: Array<{
       id: string;
       title: string;
       updatedAt: number;
+      createdAt?: number;
+      /** Current Chat v2 run status (running/completed/failed/cancelled/...). */
+      status?: string;
+      model?: { providerID: string; id: string; variant?: string };
+      lastTurn?: SyncLastTurn;
+      pendingQuestions?: SyncQuestion[];
+      pendingPermissions?: SyncPermission[];
       messages: Array<{
         id?: string;
         role: "user" | "assistant";
@@ -50,12 +96,9 @@ export type SyncSnapshot = {
         progress?: "launching" | "waiting" | "working";
         startedAt?: number;
         durationMs?: number;
-        activities?: Array<{
-          id: string;
-          title: string;
-          detail?: string;
-          status: "running" | "completed" | "error";
-        }>;
+        activities?: SyncActivity[];
+        /** Ordered parts: text stays visible, technical parts collapse into activity groups. */
+        blocks?: SyncBlock[];
       }>;
     }>;
   }>;
@@ -80,6 +123,17 @@ export type SyncPromptRequest = {
   prompt: string;
   deviceName: string;
 };
+
+export type SyncCommand =
+  | ({ type: "prompt" } & SyncPromptRequest)
+  | { type: "create-session"; projectName: string }
+  | { type: "delete-session"; projectName: string; sessionId: string }
+  | { type: "rename-session"; projectName: string; sessionId: string; title: string }
+  | { type: "set-model"; projectName: string; model: string }
+  | { type: "list-models"; projectName: string }
+  | { type: "interrupt"; projectName: string; sessionId: string }
+  | { type: "reply-question"; projectName: string; sessionId: string; questionId: string; answer: unknown }
+  | { type: "reply-permission"; projectName: string; sessionId: string; requestId: string; decision: "once" | "always" | "reject" };
 
 const MAX_PROMPT_BYTES = 24 * 1024;
 const REQUEST_ID_PATTERN = /^[0-9a-f-]{36}$/i;
@@ -130,7 +184,7 @@ export class DesktopSyncServer {
   private readonly certificatePath: string;
   private readonly getSnapshot: () => Promise<SyncSnapshot>;
   private readonly onStatus: (status: SyncStatus) => void;
-  private readonly onPrompt: (deviceId: string, prompt: SyncPromptRequest) => Promise<void>;
+  private readonly onCommand: (deviceId: string, command: SyncCommand) => Promise<unknown>;
   private readonly devices = new Map<string, StoredDevice>();
   private readonly connected = new Map<string, WebSocket>();
   private readonly permissionUpdates = new Set<string>();
@@ -148,13 +202,13 @@ export class DesktopSyncServer {
     userDataPath: string,
     getSnapshot: () => Promise<SyncSnapshot>,
     onStatus: (status: SyncStatus) => void,
-    onPrompt: (deviceId: string, prompt: SyncPromptRequest) => Promise<void>,
+    onCommand: (deviceId: string, command: SyncCommand) => Promise<unknown>,
   ) {
     this.devicesPath = path.join(userDataPath, "sync-devices.json");
     this.certificatePath = path.join(userDataPath, "sync-tls.json");
     this.getSnapshot = getSnapshot;
     this.onStatus = onStatus;
-    this.onPrompt = onPrompt;
+    this.onCommand = onCommand;
   }
 
   async load(): Promise<void> {
@@ -501,40 +555,97 @@ export class DesktopSyncServer {
       return;
     }
 
-    if (command.type !== "prompt") {
+    const projectName = typeof command.projectName === "string" ? command.projectName.trim() : "";
+    if (!projectName || projectName.length > 200) {
+      this.sendCommandResult(socket, requestId, false, "Invalid project.");
+      return;
+    }
+    const readOnlyTypes = new Set(["list-models"]);
+    if (!readOnlyTypes.has(String(command.type)) && (device.canSendPrompts !== true || this.permissionUpdates.has(deviceId))) {
+      this.sendCommandResult(socket, requestId, false, "This device is not allowed to change sessions on the desktop.");
+      return;
+    }
+
+    let request: SyncCommand;
+    if (command.type === "prompt") {
+      const sessionId = typeof command.sessionId === "string" ? command.sessionId.trim() : "";
+      const prompt = typeof command.prompt === "string" ? command.prompt : "";
+      if (
+        !sessionId || sessionId.length > 200 ||
+        !prompt.trim() || Buffer.byteLength(prompt, "utf8") > MAX_PROMPT_BYTES
+      ) {
+        this.sendCommandResult(socket, requestId, false, "Invalid prompt request.");
+        return;
+      }
+      request = { type: "prompt", requestId, projectName, sessionId, prompt, deviceName: device.name };
+    } else if (command.type === "create-session") {
+      request = { type: "create-session", projectName };
+    } else if (command.type === "delete-session" || command.type === "interrupt") {
+      const sessionId = typeof command.sessionId === "string" ? command.sessionId.trim() : "";
+      if (!sessionId || sessionId.length > 200) {
+        this.sendCommandResult(socket, requestId, false, "Invalid session.");
+        return;
+      }
+      request = { type: command.type, projectName, sessionId };
+    } else if (command.type === "rename-session") {
+      const sessionId = typeof command.sessionId === "string" ? command.sessionId.trim() : "";
+      const title = typeof command.title === "string" ? command.title.trim() : "";
+      if (!sessionId || sessionId.length > 200 || !title || title.length > 120) {
+        this.sendCommandResult(socket, requestId, false, "Invalid session name.");
+        return;
+      }
+      request = { type: "rename-session", projectName, sessionId, title };
+    } else if (command.type === "reply-question") {
+      const sessionId = typeof command.sessionId === "string" ? command.sessionId.trim() : "";
+      const questionId = typeof command.questionId === "string" ? command.questionId.trim() : "";
+      if (!sessionId || sessionId.length > 200 || !questionId || questionId.length > 200) {
+        this.sendCommandResult(socket, requestId, false, "Invalid question response.");
+        return;
+      }
+      request = { type: "reply-question", projectName, sessionId, questionId, answer: command.answer };
+    } else if (command.type === "reply-permission") {
+      const sessionId = typeof command.sessionId === "string" ? command.sessionId.trim() : "";
+      const requestIdValue = typeof command.requestId === "string" ? command.requestId.trim() : "";
+      const decision = command.decision;
+      if (
+        !sessionId || sessionId.length > 200 ||
+        !requestIdValue || requestIdValue.length > 200 ||
+        (decision !== "once" && decision !== "always" && decision !== "reject")
+      ) {
+        this.sendCommandResult(socket, requestId, false, "Invalid permission response.");
+        return;
+      }
+      request = { type: "reply-permission", projectName, sessionId, requestId: requestIdValue, decision };
+    } else if (command.type === "set-model") {
+      const model = typeof command.model === "string" ? command.model.trim() : "";
+      if (!model || model.length > 300) {
+        this.sendCommandResult(socket, requestId, false, "Invalid model.");
+        return;
+      }
+      request = { type: "set-model", projectName, model };
+    } else if (command.type === "list-models") {
+      request = { type: "list-models", projectName };
+    } else {
       this.sendCommandResult(socket, requestId, false, "Unsupported request.");
       return;
     }
-    if (device.canSendPrompts !== true || this.permissionUpdates.has(deviceId)) {
-      this.sendCommandResult(socket, requestId, false, "This device is not allowed to send prompts.");
-      return;
-    }
-    const projectName = typeof command.projectName === "string" ? command.projectName.trim() : "";
-    const sessionId = typeof command.sessionId === "string" ? command.sessionId.trim() : "";
-    const prompt = typeof command.prompt === "string" ? command.prompt : "";
-    if (
-      !projectName || projectName.length > 200 ||
-      !sessionId || sessionId.length > 200 ||
-      !prompt.trim() || Buffer.byteLength(prompt, "utf8") > MAX_PROMPT_BYTES
-    ) {
-      this.sendCommandResult(socket, requestId, false, "Invalid prompt request.");
-      return;
-    }
+
     try {
-      await this.onPrompt(deviceId, { requestId, projectName, sessionId, prompt, deviceName: device.name });
-      this.sendCommandResult(socket, requestId, true);
+      const data = await this.onCommand(deviceId, request);
+      this.sendCommandResult(socket, requestId, true, undefined, data);
     } catch (error) {
       this.sendCommandResult(socket, requestId, false, error instanceof Error ? error.message : String(error));
     }
   }
 
-  private sendCommandResult(socket: WebSocket, requestId: string, ok: boolean, error?: string): void {
+  private sendCommandResult(socket: WebSocket, requestId: string, ok: boolean, error?: string, data?: unknown): void {
     if (socket.readyState !== WebSocket.OPEN) return;
     socket.send(JSON.stringify({
       type: "command-result",
       requestId,
       ok,
       ...(error ? { error } : {}),
+      ...(data !== undefined ? { data } : {}),
     }));
   }
 

@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { ChatV2Manager, type V2Event } from "./chatv2";
 import { type ChatV2Snapshot } from "../src/types";
-import { DesktopSyncServer, type SyncPromptRequest, type SyncSnapshot, type SyncStatus } from "./sync";
+import { DesktopSyncServer, type SyncCommand, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus } from "./sync";
 import { mapV2MessagesToSync, v2RunStatusToSync, V2PartRouter } from "./sync-v2";
 
 /**
@@ -33,6 +33,9 @@ export type StoredSession = {
   opencodeV2Id?: string;
   sandboxOpencodeV2Id?: string;
   title: string;
+  /** Set when the user renamed the session, so OpenCode auto-titles can never overwrite it. */
+  titleLocked?: boolean;
+  createdAt?: number;
   updatedAt: number;
   messages: StoredMessage[];
 };
@@ -80,6 +83,10 @@ export function setSessionV2Id(session: StoredSession, sandbox: boolean, id: str
   else session.opencodeV2Id = id;
 }
 
+function isRunningStatus(status: string | undefined): boolean {
+  return status === "starting" || status === "running" || status === "waiting" || status === "needs-input";
+}
+
 type V2Target = { projectName: string; sessionId: string };
 
 export type OpenCodeHostOptions = {
@@ -97,6 +104,7 @@ export class OpenCodeHost extends EventEmitter {
 
   private chatV2?: ChatV2Manager;
   private syncServer?: DesktopSyncServer;
+  private readonly pendingPrompts = new Set<string>();
   private shuttingDown = false;
   private initialized = false;
   private v2LocalIds = new Map<string, V2Target>();
@@ -104,6 +112,8 @@ export class OpenCodeHost extends EventEmitter {
   private v2PartRouter = new V2PartRouter();
   private v2SyncAnnounced = new Set<string>();
   private v2SyncTitles = new Map<string, string>();
+  /** User-chosen session names that OpenCode auto-titles must never overwrite. */
+  private lockedTitles = new Map<string, string>();
 
   constructor(opts: OpenCodeHostOptions) {
     super();
@@ -144,6 +154,73 @@ export class OpenCodeHost extends EventEmitter {
     const temporaryPath = `${this.statePath}.${randomUUID()}.tmp`;
     await writeFile(temporaryPath, JSON.stringify(state, null, 2), "utf8");
     await rename(temporaryPath, this.statePath);
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Sessions and project settings (shared by IPC and mobile sync)
+  // ---------------------------------------------------------------------------------------
+
+  async createSession(projectName: string, title = "New session", waitForSync = false): Promise<StoredSession> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project) throw new Error("Project not found.");
+    const now = Date.now();
+    const session: StoredSession = {
+      id: `local_${randomUUID()}`,
+      title,
+      createdAt: now,
+      updatedAt: now,
+      messages: [],
+    };
+    project.sessions.unshift(session);
+    project.activeSessionId = session.id;
+    await this.saveState(state);
+    if (waitForSync) await this.publishSyncSnapshot();
+    else void this.publishSyncSnapshot();
+    return session;
+  }
+
+  async renameSession(projectName: string, sessionId: string, title: string, waitForSync = false): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    const session = project?.sessions.find((item) => item.id === sessionId);
+    if (!project || !session) throw new Error("Session not found.");
+    const normalized = title.trim().replace(/\s+/g, " ").slice(0, 120);
+    if (!normalized) throw new Error("Enter a session name.");
+    session.title = normalized;
+    session.titleLocked = true;
+    this.lockedTitles.set(`${projectName}::${sessionId}`, normalized);
+    await this.saveState(state);
+    if (waitForSync) await this.publishSyncSnapshot();
+    else void this.publishSyncSnapshot();
+  }
+
+  async deleteSession(projectName: string, sessionId: string, waitForSync = false): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    const sessionIndex = project?.sessions.findIndex((session) => session.id === sessionId) ?? -1;
+    if (!project || sessionIndex < 0) throw new Error("Session not found.");
+    await this.deleteV2Session(projectName, sessionId, state.sandbox);
+    project.sessions.splice(sessionIndex, 1);
+    this.lockedTitles.delete(`${projectName}::${sessionId}`);
+    if (project.activeSessionId === sessionId) {
+      project.activeSessionId = project.sessions[0]?.id ?? "";
+    }
+    await this.saveState(state);
+    if (waitForSync) await this.publishSyncSnapshot();
+    else void this.publishSyncSnapshot();
+  }
+
+  async setProjectModel(projectName: string, model: string, waitForSync = false): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project) throw new Error("Project not found.");
+    const normalized = model.trim();
+    if (!normalized) throw new Error("Choose a model.");
+    project.model = normalized;
+    await this.saveState(state);
+    if (waitForSync) await this.publishSyncSnapshot();
+    else void this.publishSyncSnapshot();
   }
 
   // ---------------------------------------------------------------------------------------
@@ -202,6 +279,16 @@ export class OpenCodeHost extends EventEmitter {
     return { ...event, projectName: target.projectName, sessionId: localId } as V2Event;
   }
 
+  private withLockedTitle(event: V2Event, title: string): V2Event {
+    if (event.type === "snapshot" && event.snapshot.session) {
+      return { ...event, snapshot: { ...event.snapshot, session: { ...event.snapshot.session, title } } };
+    }
+    if (event.type === "session" && event.state.title !== undefined) {
+      return { ...event, state: { ...event.state, title } };
+    }
+    return event;
+  }
+
   private getChatV2(): ChatV2Manager {
     if (!this.chatV2) {
       this.chatV2 = new ChatV2Manager({
@@ -213,8 +300,12 @@ export class OpenCodeHost extends EventEmitter {
         this.v2ForwardQueue = this.v2ForwardQueue
           .then(async () => {
             const target = await this.resolveLocalSession(event.projectName, event.sessionId);
-            const mapped = target ? this.mapV2EventToLocalIds(event, target) : event;
-            if (target) this.publishV2EventToSync(mapped);
+            let mapped = target ? this.mapV2EventToLocalIds(event, target) : event;
+            if (target) {
+              const lockedTitle = this.lockedTitles.get(`${target.projectName}::${target.sessionId}`);
+              if (lockedTitle) mapped = this.withLockedTitle(mapped, lockedTitle);
+              this.publishV2EventToSync(mapped);
+            }
             this.emit("v2-event", mapped);
           })
           .catch((error: unknown) => this.logLine(`[chatv2] failed to forward ${event.type}: ${error instanceof Error ? error.message : String(error)}`));
@@ -227,24 +318,47 @@ export class OpenCodeHost extends EventEmitter {
   // Mobile sync
   // ---------------------------------------------------------------------------------------
 
-  private async v2SyncMessages(projectName: string, session: StoredSession, state: AppState): Promise<ReturnType<typeof mapV2MessagesToSync>> {
+  private async v2SyncSession(projectName: string, session: StoredSession, state: AppState): Promise<{
+    messages: ReturnType<typeof mapV2MessagesToSync>;
+    status?: string;
+    lastTurn?: SyncLastTurn;
+    model?: { providerID: string; id: string; variant?: string };
+    pendingQuestions?: SyncQuestion[];
+    pendingPermissions?: SyncPermission[];
+  }> {
     const sandbox = state.sandbox;
     const ocId = sessionV2Id(session, sandbox);
-    if (!ocId) return [];
+    if (!ocId) return { messages: [] };
     const mgr = this.getChatV2();
     if (mgr.hasHistory(projectName, ocId)) {
       const cached = mgr.cachedSession(projectName, ocId);
-      return cached ? mapV2MessagesToSync(cached.messages) : [];
+      if (!cached) return { messages: [] };
+      return {
+        messages: mapV2MessagesToSync(cached.messages),
+        status: cached.state.status,
+        ...(cached.state.lastTurn ? { lastTurn: cached.state.lastTurn } : {}),
+        ...(cached.state.model ? { model: cached.state.model } : {}),
+        ...(cached.state.pendingQuestions.length ? { pendingQuestions: cached.state.pendingQuestions as SyncQuestion[] } : {}),
+        ...(cached.state.pendingPermissions.length ? { pendingPermissions: cached.state.pendingPermissions as SyncPermission[] } : {}),
+      };
     }
     const cwd = projectPath(state.workspacePath, projectName);
     const startedAt = Date.now();
     try {
       const snapshot = await mgr.getSnapshot(projectName, cwd, sandbox ? sandboxExecutable(state) : null, ocId);
       this.logLine(`[sync] v2 history loaded project=${projectName} session=${session.id} messages=${snapshot.messages.length} ms=${Date.now() - startedAt}`);
-      return mapV2MessagesToSync(snapshot.messages);
+      const model = snapshot.session?.model ?? snapshot.state.model;
+      return {
+        messages: mapV2MessagesToSync(snapshot.messages),
+        status: snapshot.state.status,
+        ...(snapshot.state.lastTurn ? { lastTurn: snapshot.state.lastTurn } : {}),
+        ...(model ? { model } : {}),
+        ...(snapshot.state.pendingQuestions.length ? { pendingQuestions: snapshot.state.pendingQuestions as SyncQuestion[] } : {}),
+        ...(snapshot.state.pendingPermissions.length ? { pendingPermissions: snapshot.state.pendingPermissions as SyncPermission[] } : {}),
+      };
     } catch (error) {
       this.logLine(`[sync] v2 history failed project=${projectName} session=${session.id}: ${error instanceof Error ? error.message : String(error)}`);
-      return [];
+      return { messages: [] };
     }
   }
 
@@ -254,10 +368,26 @@ export class OpenCodeHost extends EventEmitter {
     for (const project of state.projects) {
       const sessions: SyncSnapshot["projects"][number]["sessions"] = [];
       for (const session of project.sessions) {
-        const base = { id: session.id, title: session.title, updatedAt: session.updatedAt };
-        sessions.push({ ...base, messages: await this.v2SyncMessages(project.name, session, state) });
+        const sync = await this.v2SyncSession(project.name, session, state);
+        sessions.push({
+          id: session.id,
+          title: session.title,
+          updatedAt: session.updatedAt,
+          ...(session.createdAt ? { createdAt: session.createdAt } : {}),
+          ...(sync.status ? { status: sync.status } : {}),
+          ...(sync.model ? { model: sync.model } : {}),
+          ...(sync.lastTurn ? { lastTurn: sync.lastTurn } : {}),
+          ...(sync.pendingQuestions?.length ? { pendingQuestions: sync.pendingQuestions } : {}),
+          ...(sync.pendingPermissions?.length ? { pendingPermissions: sync.pendingPermissions } : {}),
+          messages: sync.messages,
+        });
       }
-      projects.push({ name: project.name, activeSessionId: project.activeSessionId, sessions });
+      projects.push({
+        name: project.name,
+        ...(project.model ? { model: project.model } : {}),
+        activeSessionId: project.activeSessionId,
+        sessions,
+      });
     }
     return { projects };
   }
@@ -275,7 +405,7 @@ export class OpenCodeHost extends EventEmitter {
       case "session": {
         if (event.state.title) this.v2SyncTitles.set(sessionKey, event.state.title);
         const status = v2RunStatusToSync(event.state.status);
-        server.publish({ ...base, status, ...(event.state.title ? { sessionTitle: event.state.title } : {}) });
+        server.publish({ ...base, status, sessionStatus: status, ...(event.state.title ? { sessionTitle: event.state.title } : {}) });
         if (status !== "running") void server.publishSnapshot();
         return;
       }
@@ -299,8 +429,20 @@ export class OpenCodeHost extends EventEmitter {
         if (routed) server.publish({ ...base, status: "running", ...routed });
         return;
       }
+      case "question":
+        server.publish({ ...base, question: event.request });
+        return;
+      case "question-resolved":
+        server.publish({ ...base, questionId: event.requestId });
+        return;
+      case "permission":
+        server.publish({ ...base, permission: event.request });
+        return;
+      case "permission-resolved":
+        server.publish({ ...base, permissionId: event.requestId });
+        return;
       case "error":
-        server.publish({ ...base, status: "error" });
+        server.publish({ ...base, status: "error", sessionStatus: "error" });
         void server.publishSnapshot();
         return;
       default:
@@ -315,10 +457,15 @@ export class OpenCodeHost extends EventEmitter {
       this.userDataPath,
       () => this.buildSyncSnapshot(),
       (status: SyncStatus) => this.emit("sync-status", status),
-      (deviceId, request) => this.handleSyncPrompt(deviceId, request),
+      (deviceId, command) => this.handleSyncCommand(deviceId, command),
     );
     await this.syncServer.load();
     const state = await this.loadState();
+    for (const project of state.projects) {
+      for (const session of project.sessions) {
+        if (session.titleLocked) this.lockedTitles.set(`${project.name}::${session.id}`, session.title);
+      }
+    }
     if (!state.syncEnabled) return {};
     try {
       await this.syncServer.start(false);
@@ -328,11 +475,42 @@ export class OpenCodeHost extends EventEmitter {
     }
   }
 
-  private async handleSyncPrompt(_deviceId: string, request: SyncPromptRequest): Promise<void> {
+  private async handleSyncCommand(_deviceId: string, command: SyncCommand): Promise<unknown> {
     const state = await this.loadState();
-    const project = state.projects.find((item) => item.name === request.projectName);
-    if (!project?.sessions.some((session) => session.id === request.sessionId)) throw new Error("Select a valid project session.");
-    await this.promptV2(request.projectName, request.sessionId, request.prompt, state.sandbox);
+    const project = state.projects.find((item) => item.name === command.projectName);
+    if (!project) throw new Error("Project not found.");
+    if (command.type === "prompt") {
+      if (!project.sessions.some((session) => session.id === command.sessionId)) throw new Error("Select a valid project session.");
+      await this.promptV2(command.projectName, command.sessionId, command.prompt, state.sandbox, true);
+      return undefined;
+    }
+    if (command.type === "create-session") return this.createSession(command.projectName, "New session", true);
+    if (command.type === "delete-session") {
+      await this.deleteSession(command.projectName, command.sessionId, true);
+      return undefined;
+    }
+    if (command.type === "rename-session") {
+      await this.renameSession(command.projectName, command.sessionId, command.title, true);
+      return undefined;
+    }
+    if (command.type === "set-model") {
+      await this.setProjectModel(command.projectName, command.model, true);
+      return { model: command.model };
+    }
+    if (command.type === "list-models") return { models: await this.listV2Models(command.projectName, state.sandbox) };
+    if (command.type === "interrupt") {
+      await this.interruptV2(command.projectName, command.sessionId, state.sandbox);
+      return undefined;
+    }
+    if (command.type === "reply-question") {
+      await this.replyQuestionV2(command.projectName, command.sessionId, command.questionId, command.answer, state.sandbox);
+      return undefined;
+    }
+    if (command.type === "reply-permission") {
+      await this.replyPermissionV2(command.projectName, command.sessionId, command.requestId, command.decision, state.sandbox);
+      return undefined;
+    }
+    throw new Error("Unsupported request.");
   }
 
   getSyncStatus(): SyncStatus {
@@ -381,8 +559,12 @@ export class OpenCodeHost extends EventEmitter {
   }
 
   /** Publish the current session snapshot to paired devices. */
-  publishSyncSnapshot(): void {
-    void this.syncServer?.publishSnapshot();
+  async publishSyncSnapshot(): Promise<void> {
+    try {
+      await this.syncServer?.publishSnapshot();
+    } catch (error) {
+      this.logLine(`[sync] snapshot publish failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   private requireSyncServer(): DesktopSyncServer {
@@ -400,7 +582,7 @@ export class OpenCodeHost extends EventEmitter {
     const ensured = await this.getChatV2().ensureSession(projectName, cwd, sandbox ? sandboxExecutable(state) : null, sessionV2Id(session, sandbox), session.title !== "New session" ? session.title : undefined, state.projects.find((p) => p.name === projectName)?.model);
     setSessionV2Id(session, sandbox, ensured.id);
     this.rememberV2SessionId(projectName, ensured.id, session.id);
-    if (ensured.title && session.title === "New session") session.title = ensured.title;
+    if (ensured.title && !session.titleLocked && session.title === "New session") session.title = ensured.title;
     await this.saveState(state);
     this.publishSyncSnapshot();
     return { opencodeSessionId: ensured.id, title: session.title };
@@ -466,7 +648,40 @@ export class OpenCodeHost extends EventEmitter {
     await this.getChatV2().restartServer(projectName, cwd, sandbox ? sandboxExecutable(state) : null);
   }
 
-  async promptV2(projectName: string, sessionId: string, prompt: string, sandbox: boolean): Promise<{ opencodeSessionId: string; userMessageId: string }> {
+  async promptV2(projectName: string, sessionId: string, prompt: string, sandbox: boolean, enforceIdle = false): Promise<{ opencodeSessionId: string; userMessageId: string }> {
+    const lockKey = `${sandbox ? "sandbox" : "local"}::${projectName}::${sessionId}`;
+    if (this.pendingPrompts.has(lockKey)) {
+      throw new Error("The agent is still working in this session. Wait for it to finish or stop it first.");
+    }
+    this.pendingPrompts.add(lockKey);
+    try {
+      if (enforceIdle) await this.assertSessionIdle(projectName, sessionId, sandbox);
+      return await this.promptV2Unlocked(projectName, sessionId, prompt, sandbox);
+    } finally {
+      this.pendingPrompts.delete(lockKey);
+    }
+  }
+
+  private async assertSessionIdle(projectName: string, sessionId: string, sandbox: boolean): Promise<void> {
+    const state = await this.loadState();
+    const { session, cwd } = requireProjectSession(state, projectName, sessionId);
+    const ocId = sessionV2Id(session, sandbox);
+    if (!ocId) return;
+    const mgr = this.getChatV2();
+    const cached = mgr.cachedSession(projectName, ocId);
+    if (cached && isRunningStatus(cached.state.status)) {
+      throw new Error("The agent is still working in this session. Wait for it to finish or stop it first.");
+    }
+    try {
+      const running = await mgr.isSessionRunning(projectName, cwd, sandbox ? sandboxExecutable(state) : null, ocId);
+      if (running) throw new Error("The agent is still working in this session. Wait for it to finish or stop it first.");
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith("The agent is still working")) throw error;
+      this.logLine(`[chatv2] active-session check failed project=${projectName} session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async promptV2Unlocked(projectName: string, sessionId: string, prompt: string, sandbox: boolean): Promise<{ opencodeSessionId: string; userMessageId: string }> {
     const state = await this.loadState();
     const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
     const mgr = this.getChatV2();
@@ -480,7 +695,7 @@ export class OpenCodeHost extends EventEmitter {
       setSessionV2Id(session, sandbox, ensured.id);
       this.rememberV2SessionId(projectName, ensured.id, session.id);
       ocId = ensured.id;
-      if (session.title === "New session") session.title = prompt.slice(0, 48) || "New session";
+      if (!session.titleLocked && session.title === "New session") session.title = prompt.slice(0, 48) || "New session";
       session.updatedAt = Date.now();
       await this.saveState(state);
       this.publishSyncSnapshot();

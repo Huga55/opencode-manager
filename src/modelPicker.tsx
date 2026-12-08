@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { Check, ChevronDown, Search, X } from "lucide-react";
+import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { Check, ChevronDown, Search, Star, X } from "lucide-react";
 
 export type ModelPickerProps = {
   value: string;
@@ -8,12 +8,38 @@ export type ModelPickerProps = {
   defaultLabel: string;
   searchPlaceholder: string;
   emptyLabel: string;
+  favoritesLabel?: string;
+  recentLabel?: string;
+  addFavoriteLabel?: string;
+  removeFavoriteLabel?: string;
   /** Increment to open the menu from outside (e.g. the `/models` chat command). */
   openRequest?: number;
   onChange: (value: string) => void;
 };
 
-type Option = { value: string; label: string };
+type Option = { value: string; label: string; group?: "favorites" | "recent" };
+type ModelGroup = "favorites" | "recent";
+
+const FAVORITES_KEY = "opencode-manager.model-favorites";
+const RECENTS_KEY = "opencode-manager.model-recents";
+const MAX_RECENTS = 8;
+
+function readStoredModels(key: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(window.localStorage.getItem(key) ?? "[]");
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredModels(key: string, models: string[]): void {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(models));
+  } catch {
+    // Storage can be unavailable; the picker still works without persistence.
+  }
+}
 
 function splitModel(label: string): { provider: string; model: string } {
   const separator = label.indexOf("/");
@@ -25,10 +51,25 @@ function splitModel(label: string): { provider: string; model: string } {
  * Searchable model selector. The catalog can hold hundreds of models, so the menu has a runtime
  * filter and keyboard navigation instead of a native `<select>` the user has to scroll through.
  */
-export function ModelPicker({ value, models, label, defaultLabel, searchPlaceholder, emptyLabel, openRequest = 0, onChange }: ModelPickerProps) {
+export function ModelPicker({
+  value,
+  models,
+  label,
+  defaultLabel,
+  searchPlaceholder,
+  emptyLabel,
+  favoritesLabel = "Favorites",
+  recentLabel = "Recent",
+  addFavoriteLabel = "Add to favorites",
+  removeFavoriteLabel = "Remove from favorites",
+  openRequest = 0,
+  onChange,
+}: ModelPickerProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
+  const [favorites, setFavorites] = useState<string[]>(() => readStoredModels(FAVORITES_KEY));
+  const [recents, setRecents] = useState<string[]>(() => readStoredModels(RECENTS_KEY));
   const rootRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -40,9 +81,39 @@ export function ModelPicker({ value, models, label, defaultLabel, searchPlacehol
     if (value && !models.includes(value)) all.push({ value, label: value });
     for (const model of models) all.push({ value: model, label: model });
     const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    if (!tokens.length) return all;
-    return all.filter((option) => tokens.every((token) => option.label.toLowerCase().includes(token)));
-  }, [defaultLabel, models, query, value]);
+    const filtered = tokens.length
+      ? all.filter((option) => tokens.every((token) => option.label.toLowerCase().includes(token)))
+      : all;
+    const byValue = new Map(filtered.filter((option) => option.value).map((option) => [option.value, option]));
+    const favoriteOptions = favorites.flatMap((model) => {
+      const option = byValue.get(model);
+      return option ? [{ ...option, group: "favorites" as const }] : [];
+    });
+    const favoriteSet = new Set(favorites);
+    const recentOptions = recents
+      .filter((model) => !favoriteSet.has(model))
+      .flatMap((model) => {
+        const option = byValue.get(model);
+        return option ? [{ ...option, group: "recent" as const }] : [];
+      });
+    const grouped = new Set([...favoriteOptions, ...recentOptions].map((option) => option.value));
+    const rest = filtered.filter((option) => !option.value || !grouped.has(option.value));
+    return [...favoriteOptions, ...recentOptions, ...rest];
+  }, [defaultLabel, favorites, models, query, recents, value]);
+
+  const toggleFavorite = (model: string) => {
+    if (!model) return;
+    const next = favorites.includes(model) ? favorites.filter((item) => item !== model) : [...favorites, model];
+    setFavorites(next);
+    writeStoredModels(FAVORITES_KEY, next);
+  };
+
+  const rememberRecent = (model: string) => {
+    if (!model) return;
+    const next = [model, ...recents.filter((item) => item !== model)].slice(0, MAX_RECENTS);
+    setRecents(next);
+    writeStoredModels(RECENTS_KEY, next);
+  };
 
   const display = value || defaultLabel;
 
@@ -78,6 +149,7 @@ export function ModelPicker({ value, models, label, defaultLabel, searchPlacehol
   }, [active, open]);
 
   const choose = (next: string) => {
+    rememberRecent(next);
     onChange(next);
     setOpen(false);
     buttonRef.current?.focus();
@@ -153,27 +225,49 @@ export function ModelPicker({ value, models, label, defaultLabel, searchPlacehol
             {options.length ? options.map((option, index) => {
               const { provider, model } = splitModel(option.label);
               const selected = option.value === value;
+              const favorite = Boolean(option.value) && favorites.includes(option.value);
+              const showGroup = option.group && option.group !== options[index - 1]?.group;
               return (
-                <button
-                  key={option.value || "__default"}
-                  type="button"
-                  role="option"
-                  aria-selected={selected}
-                  data-model-index={index}
-                  className={`model-picker-option ${index === active ? "active" : ""} ${selected ? "selected" : ""}`}
-                  onMouseEnter={() => setActive(index)}
-                  onClick={() => choose(option.value)}
-                >
-                  {option.value ? (
-                    <>
-                      {provider && <span className="model-picker-provider">{provider}</span>}
-                      <span className="model-picker-model">{model}</span>
-                    </>
-                  ) : (
-                    <span className="model-picker-model">{option.label}</span>
+                <Fragment key={option.value || "__default"}>
+                  {showGroup && (
+                    <div className="model-picker-group">
+                      {option.group === "favorites" ? favoritesLabel : recentLabel}
+                    </div>
                   )}
-                  {selected && <Check size={13} />}
-                </button>
+                  <div className="model-picker-row">
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      data-model-index={index}
+                      className={`model-picker-option ${index === active ? "active" : ""} ${selected ? "selected" : ""}`}
+                      onMouseEnter={() => setActive(index)}
+                      onClick={() => choose(option.value)}
+                    >
+                      {option.value ? (
+                        <>
+                          {provider && <span className="model-picker-provider">{provider}</span>}
+                          <span className="model-picker-model">{model}</span>
+                        </>
+                      ) : (
+                        <span className="model-picker-model">{option.label}</span>
+                      )}
+                      {selected && <Check size={13} />}
+                    </button>
+                    {option.value && (
+                      <button
+                        type="button"
+                        className={`model-picker-star ${favorite ? "active" : ""}`}
+                        title={favorite ? removeFavoriteLabel : addFavoriteLabel}
+                        aria-label={favorite ? removeFavoriteLabel : addFavoriteLabel}
+                        aria-pressed={favorite}
+                        onClick={() => toggleFavorite(option.value)}
+                      >
+                        <Star size={12} fill={favorite ? "currentColor" : "none"} />
+                      </button>
+                    )}
+                  </div>
+                </Fragment>
               );
             }) : (
               <div className="model-picker-empty">{emptyLabel}</div>

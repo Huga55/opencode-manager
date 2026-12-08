@@ -1552,6 +1552,15 @@ export class ChatV2Manager extends EventEmitter {
     return [...models].sort();
   }
 
+  /** Authoritative check whether OpenCode still has work running for this session. */
+  async isSessionRunning(projectName: string, cwd: string, sandboxExe: string | null, sessionId: string): Promise<boolean> {
+    const server = await this.ensureServer(projectName, cwd, sandboxExe);
+    await server.ready;
+    const active = await this.fetchActiveSessions(server);
+    if (!active) return false;
+    return active.has(sessionId);
+  }
+
   async replyPermission(projectName: string, cwd: string, sandboxExe: string | null, sessionId: string, requestId: string, reply: "once" | "always" | "reject"): Promise<void> {
     const mode = sandboxExe ? "sandbox" : "local";
     const server = await this.ensureServer(projectName, cwd, sandboxExe);

@@ -40,6 +40,19 @@ test("assistant text and technical parts map to content + activities with stable
   assert.equal(mapped?.activities?.[2].detail, "missing file");
 });
 
+test("ordered blocks preserve text/tool order and mark activity for grouping", () => {
+  const mapped = v2MessageToSync(message("msg_order", "assistant", [
+    part("o:t1", "text", { text: "Before" }),
+    part("o:c", "tool", { toolName: "bash", toolState: "running", createdAt: 1200, updatedAt: 1300 }),
+    part("o:t2", "text", { text: "After" }),
+  ], { status: "streaming" }));
+  assert.deepEqual(mapped?.blocks?.map((block) => block.type), ["text", "activity", "text"]);
+  const activity = mapped?.blocks?.[1];
+  assert.equal(activity?.type === "activity" ? activity.kind : undefined, "tool");
+  assert.equal(activity?.type === "activity" ? activity.toolName : undefined, "bash");
+  assert.equal(activity?.type === "activity" ? activity.createdAt : undefined, 1200);
+});
+
 test("streaming messages are reported as running and empty rows are dropped", () => {
   const streaming = v2MessageToSync(message("msg_s", "assistant", [part("s:t", "text", { text: "partial" })], { status: "streaming" }));
   assert.equal(streaming?.status, "running");
@@ -74,10 +87,10 @@ test("live text routes to its own message id across an assistant message boundar
   const second = { ...part("m2:t", "text", { text: "Second answer" }), messageId: "msg_2" };
   const tool = { ...part("m2:c", "tool", { toolName: "bash", toolState: "running" }), messageId: "msg_2" };
 
-  assert.deepEqual(router.route(first), { messageId: "msg_1", text: "Hello" });
-  assert.deepEqual(router.route(firstMore), { messageId: "msg_1", text: " world" });
+  assert.deepEqual(router.route(first), { messageId: "msg_1", partId: "m1:t", text: "Hello" });
+  assert.deepEqual(router.route(firstMore), { messageId: "msg_1", partId: "m1:t", text: " world" });
   // A new assistant message must NOT be appended to the previous one.
-  assert.deepEqual(router.route(second), { messageId: "msg_2", text: "Second answer" });
+  assert.deepEqual(router.route(second), { messageId: "msg_2", partId: "m2:t", text: "Second answer" });
   const routedTool = router.route(tool);
   assert.equal(routedTool?.messageId, "msg_2");
   assert.equal(routedTool?.activity?.title, "bash");
@@ -91,7 +104,7 @@ test("a completed text part restored from a snapshot is not resent as a delta", 
   assert.equal(router.route(restored), undefined);
   // A streaming part still streams normally.
   const streaming = { ...part("m4:t", "text", { text: "new", status: "streaming" }), messageId: "msg_4" };
-  assert.deepEqual(router.route(streaming), { messageId: "msg_4", text: "new" });
+  assert.deepEqual(router.route(streaming), { messageId: "msg_4", partId: "m4:t", text: "new" });
 });
 
 test("run status maps to the four states the mobile UI understands", () => {

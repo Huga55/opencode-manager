@@ -1,5 +1,5 @@
 import type { ChatV2Message, ChatV2Part } from "../src/types";
-import type { SyncSnapshot } from "./sync";
+import type { SyncActivity, SyncBlock, SyncSnapshot } from "./sync";
 
 /**
  * Adapter from the normalized Chat v2 store to the existing mobile sync protocol.
@@ -12,7 +12,6 @@ import type { SyncSnapshot } from "./sync";
  */
 
 export type SyncMessage = SyncSnapshot["projects"][number]["sessions"][number]["messages"][number];
-export type SyncActivity = NonNullable<SyncMessage["activities"]>[number];
 
 const TECHNICAL_KINDS = new Set<ChatV2Part["kind"]>(["tool", "reasoning", "patch", "status"]);
 
@@ -36,11 +35,38 @@ export function v2PartToSyncActivity(part: ChatV2Part): SyncActivity | undefined
     : part.toolState === "running" || part.toolState === "pending" || part.status === "running" || part.status === "pending"
       ? "running"
       : "completed";
-  return { id: part.id, title, ...(detail ? { detail } : {}), status };
+  return {
+    id: part.id,
+    title,
+    ...(detail ? { detail } : {}),
+    status,
+    kind: part.kind as SyncActivity["kind"],
+    ...(part.toolName ? { toolName: part.toolName } : {}),
+    ...(part.createdAt !== undefined ? { createdAt: part.createdAt } : {}),
+    ...(part.updatedAt !== undefined ? { updatedAt: part.updatedAt } : {}),
+  };
+}
+
+/** Ordered block used by the phone to collapse activity exactly like the desktop feed. */
+export function v2PartToSyncBlock(part: ChatV2Part): SyncBlock | undefined {
+  const activity = v2PartToSyncActivity(part);
+  if (activity) return { type: "activity", ...activity };
+  if (part.kind === "text") {
+    return part.text ? { type: "text", id: part.id, text: part.text, ...(part.createdAt ? { createdAt: part.createdAt } : {}) } : undefined;
+  }
+  if (part.kind === "error") {
+    const text = part.error ?? part.text;
+    return text ? { type: "error", id: part.id, text, ...(part.createdAt ? { createdAt: part.createdAt } : {}) } : undefined;
+  }
+  if (part.kind === "file" && part.text) {
+    return { type: "text", id: part.id, text: `[file] ${part.text}`, ...(part.createdAt ? { createdAt: part.createdAt } : {}) };
+  }
+  return undefined;
 }
 
 export function v2MessageToSync(message: ChatV2Message): SyncMessage | undefined {
   const texts = message.parts.filter((part) => part.kind === "text").map((part) => part.text ?? "").filter(Boolean);
+  const blocks = message.parts.map(v2PartToSyncBlock).filter((block): block is SyncBlock => Boolean(block));
   if (message.role === "user") {
     const files = message.parts.filter((part) => part.kind === "file").map((part) => part.text).filter(Boolean);
     const content = [...texts, ...files.map((file) => `[file] ${file}`)].join("\n");
@@ -49,6 +75,7 @@ export function v2MessageToSync(message: ChatV2Message): SyncMessage | undefined
       role: "user",
       content,
       status: "completed",
+      ...(blocks.length ? { blocks } : {}),
       ...(message.createdAt ? { startedAt: message.createdAt } : {}),
     };
   }
@@ -76,6 +103,7 @@ export function v2MessageToSync(message: ChatV2Message): SyncMessage | undefined
     ...(message.createdAt ? { startedAt: message.createdAt } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(activities.length ? { activities } : {}),
+    ...(blocks.length ? { blocks } : {}),
   };
 }
 
@@ -100,6 +128,9 @@ export function v2RunStatusToSync(status: string): "running" | "completed" | "er
 export type V2SyncPartEvent = {
   /** OpenCode message id: the phone must bind text/activity to THIS message, not the last one. */
   messageId: string;
+  /** OpenCode part id: lets the phone update the matching block inside the message. */
+  partId: string;
+  createdAt?: number;
   text?: string;
   activity?: SyncActivity;
 };
@@ -125,9 +156,14 @@ export class V2PartRouter {
         return undefined;
       }
       this.sent.set(part.id, text.length);
-      return { messageId: part.messageId, text: text.slice(sent) };
+      return {
+        messageId: part.messageId,
+        partId: part.id,
+        ...(part.createdAt !== undefined ? { createdAt: part.createdAt } : {}),
+        text: text.slice(sent),
+      };
     }
     const activity = v2PartToSyncActivity(part);
-    return activity ? { messageId: part.messageId, activity } : undefined;
+    return activity ? { messageId: part.messageId, partId: part.id, activity } : undefined;
   }
 }

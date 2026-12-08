@@ -1,7 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, shell, Tray } from "electron";
 import { autoUpdater } from "electron-updater";
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -18,7 +17,6 @@ import {
   setSessionV2Id,
   withDefaultModel,
   type AppState,
-  type StoredSession,
   type StoredProject,
 } from "./host";
 
@@ -53,7 +51,7 @@ function getHost(): OpenCodeHost {
 }
 const loadState = (): Promise<AppState> => getHost().loadState();
 const saveState = (state: AppState): Promise<void> => getHost().saveState(state);
-const publishSyncSnapshot = (): void => getHost().publishSyncSnapshot();
+const publishSyncSnapshot = (): Promise<void> => getHost().publishSyncSnapshot();
 
 function sendTerminalOutput(
   projectName: string,
@@ -435,22 +433,7 @@ ipcMain.handle("file:list-directory", async (_event, projectName: string, relati
   return getEntries(locationRealPath, relativeDirectory);
 });
 
-ipcMain.handle("session:create", async (_event, projectName: string) => {
-  const state = await loadState();
-  const project = state.projects.find((item) => item.name === projectName);
-  if (!project) throw new Error("Project not found.");
-  const session: StoredSession = {
-    id: `local_${randomUUID()}`,
-    title: "New session",
-    updatedAt: Date.now(),
-    messages: [],
-  };
-  project.sessions.unshift(session);
-  project.activeSessionId = session.id;
-  await saveState(state);
-  publishSyncSnapshot();
-  return session;
-});
+ipcMain.handle("session:create", async (_event, projectName: string) => getHost().createSession(projectName));
 
 ipcMain.handle("session:select", async (_event, projectName: string, sessionId: string) => {
   const state = await loadState();
@@ -461,19 +444,8 @@ ipcMain.handle("session:select", async (_event, projectName: string, sessionId: 
   publishSyncSnapshot();
 });
 
-ipcMain.handle("session:delete", async (_event, projectName: string, sessionId: string) => {
-  const state = await loadState();
-  const project = state.projects.find((item) => item.name === projectName);
-  const sessionIndex = project?.sessions.findIndex((session) => session.id === sessionId) ?? -1;
-  if (!project || sessionIndex < 0) throw new Error("Session not found.");
-  await getHost().deleteV2Session(projectName, sessionId, state.sandbox);
-  project.sessions.splice(sessionIndex, 1);
-  if (project.activeSessionId === sessionId) {
-    project.activeSessionId = project.sessions[0]?.id ?? "";
-  }
-  await saveState(state);
-  publishSyncSnapshot();
-});
+ipcMain.handle("session:delete", async (_event, projectName: string, sessionId: string) =>
+  getHost().deleteSession(projectName, sessionId));
 
 ipcMain.handle("file:create", async (_event, projectName: string, name: string) => {
   const state = await loadState();
@@ -630,13 +602,8 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle("project:set-model", async (_event, projectName: string, model: string) => {
-  const state = await loadState();
-  const project = state.projects.find((item) => item.name === projectName);
-  if (!project) throw new Error("Project not found.");
-  project.model = model;
-  await saveState(state);
-});
+ipcMain.handle("project:set-model", async (_event, projectName: string, model: string) =>
+  getHost().setProjectModel(projectName, model));
 
 ipcMain.handle("opencode:models", async (_event, projectName: string) => {
   const state = await loadState();

@@ -1,49 +1,15 @@
-На втором скриншоте указаны следующие данные:
+На мобилке,если проскроллить вверх, а в этов ремя идет процесс агента, то меня скроллит вниз, как будто рефрешиться экран. Нужно чтобы при открытии скролл был внизу, но а потом я могу им управлять, как хочу, и мини кнопка нужна, чтобы быстро проскроллить вниз.
+Так и не приходят в мобилку вопросы, на которые ждет ответы агент. Чтобы уметь вводить их там.
+Проверь еще нотификации, не вижу, чтобы по окончанию работы или вопроса ко мне от агента я получал пуш на мобилке.
 
-**Основная информация:**
+Добавь переименование сессий, чтобы после переименования юзером - они автоматом не меняли название.
 
-- **MODE:** SBX
-- **MODELS:** 471
-- **HOST OPENCODE:** 1.19.6
-- **SANDBOX OPENCODE:** opencode v2.4.5
-- **SERVER CREDENTIALS:** none
-- **HOST CREDENTIALS:** none
-- **GIT BASH ENV:** none
-- **SANDBOX CREDENTIALS:** none
-- **SANDBOX ENV:** `ANTHROPIC_API_KEY, GITHUB_TOKEN, GOOGLE_...` (остальная часть обрезана).
+Маркдаун можно в мобилку встроить для ответа, но чтобы он не ломал ничего.
 
-**Ошибка в красном блоке:**
+Избранные/недавние модели можно в обе версии добавить.
 
-```
-host: opencode export <sessionID|> export session data as JSON
-Positionals: sessionID session id to export [string]
-Options: -h, --help show help [boolean] -v, --version show version number [boolean] --print-logs print logs [boolean] --print-logs
-```
+Ну да, нужно, чтобы была серверная защита от повторных отправок.
 
-**Количество моделей по провайдерам:**
+Также подскажи, могу я на компе работать с однйо сессией, а на телефоне вообще с другой или даже с другим проектом? и все это одновременно?
 
-- openrouter — 337
-- openai — 73
-- google — 18
-- anthropic — 17
-- opencode — 12
-- groq — 7
-- xai — 7
-
-**Команды авторизации:**
-
-1. `opencode auth login`
-2. `sbx exec -it opencode-manager-modera-standalone-7e3936c7 opencode auth login`
-3. `printf '%s' "$OPENCODE_API_KEY" | sbx secret set-custom --host opencode.ai --env OPENCODE_API_KEY --value-stdin`
-4. `printf '%s' "$OPENCODE_API_KEY" | sbx secret set-custom --sandbox opencode-manager-modera-standalone-7e3936c7 --host ...` (команда обрезана справа).
-
-**Пояснение:**
-
-`OPENCODE_API_KEY enables OpenCode Zen models. Subscription models from the account (OpenCode Go) come through the stored login, which the app imports into SBX automatically.`
-
-**Кнопки внизу:**
-
-- Refresh
-- Restart server
-
-Версия 1? а нельзя на вторую перенести, если это конечно как-то поможет авторизации. Или предложи, что делать тогда мне.
+Остальное пока не надо.
