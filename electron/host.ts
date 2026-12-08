@@ -30,8 +30,6 @@ export type StoredMessage = {
 
 export type StoredSession = {
   id: string;
-  opencodeId?: string;
-  sandboxOpencodeId?: string;
   opencodeV2Id?: string;
   sandboxOpencodeV2Id?: string;
   title: string;
@@ -88,8 +86,6 @@ export type OpenCodeHostOptions = {
   userDataPath: string;
   gitBashPath?: string;
   log?: (message: string) => void;
-  /** Legacy prompt executor (kept in the Electron shell until Legacy Chat is removed). */
-  onLegacyPrompt?: (request: SyncPromptRequest) => Promise<void>;
 };
 
 export class OpenCodeHost extends EventEmitter {
@@ -98,11 +94,9 @@ export class OpenCodeHost extends EventEmitter {
   private readonly cacheDir: string;
   private readonly gitBashPath?: string;
   private readonly log?: (message: string) => void;
-  private readonly onLegacyPrompt?: (request: SyncPromptRequest) => Promise<void>;
 
   private chatV2?: ChatV2Manager;
   private syncServer?: DesktopSyncServer;
-  private activeChatVersion: "legacy" | "v2" = "legacy";
   private shuttingDown = false;
   private initialized = false;
   private v2LocalIds = new Map<string, V2Target>();
@@ -118,7 +112,6 @@ export class OpenCodeHost extends EventEmitter {
     this.cacheDir = path.join(opts.userDataPath, "chatv2-cache");
     this.gitBashPath = opts.gitBashPath;
     this.log = opts.log;
-    this.onLegacyPrompt = opts.onLegacyPrompt;
   }
 
   private logLine(message: string) {
@@ -257,23 +250,11 @@ export class OpenCodeHost extends EventEmitter {
 
   private async buildSyncSnapshot(): Promise<SyncSnapshot> {
     const state = await this.loadState();
-    const useV2 = this.activeChatVersion === "v2";
     const projects: SyncSnapshot["projects"] = [];
     for (const project of state.projects) {
       const sessions: SyncSnapshot["projects"][number]["sessions"] = [];
       for (const session of project.sessions) {
         const base = { id: session.id, title: session.title, updatedAt: session.updatedAt };
-        if (!useV2) {
-          sessions.push({
-            ...base,
-            messages: session.messages.slice(-100).map((message) => ({
-              ...message,
-              content: message.content.length > 40_000 ? message.content.slice(-40_000) : message.content,
-              activities: message.activities?.slice(-100),
-            })),
-          });
-          continue;
-        }
         sessions.push({ ...base, messages: await this.v2SyncMessages(project.name, session, state) });
       }
       projects.push({ name: project.name, activeSessionId: project.activeSessionId, sessions });
@@ -283,7 +264,7 @@ export class OpenCodeHost extends EventEmitter {
 
   private publishV2EventToSync(event: V2Event): void {
     const server = this.syncServer;
-    if (!server || this.activeChatVersion !== "v2") return;
+    if (!server) return;
     const sessionKey = `${event.projectName}::${event.sessionId}`;
     const title = this.v2SyncTitles.get(sessionKey);
     const base = { projectName: event.projectName, sessionId: event.sessionId, ...(title ? { sessionTitle: title } : {}) };
@@ -351,12 +332,7 @@ export class OpenCodeHost extends EventEmitter {
     const state = await this.loadState();
     const project = state.projects.find((item) => item.name === request.projectName);
     if (!project?.sessions.some((session) => session.id === request.sessionId)) throw new Error("Select a valid project session.");
-    if (this.activeChatVersion === "v2") {
-      await this.promptV2(request.projectName, request.sessionId, request.prompt, state.sandbox);
-      return;
-    }
-    if (!this.onLegacyPrompt) throw new Error("Legacy Chat is not available.");
-    await this.onLegacyPrompt(request);
+    await this.promptV2(request.projectName, request.sessionId, request.prompt, state.sandbox);
   }
 
   getSyncStatus(): SyncStatus {
@@ -404,19 +380,9 @@ export class OpenCodeHost extends EventEmitter {
     return this.requireSyncServer().setDevicePromptPermission(deviceId, allowed);
   }
 
+  /** Publish the current session snapshot to paired devices. */
   publishSyncSnapshot(): void {
     void this.syncServer?.publishSnapshot();
-  }
-
-  /** Publish one legacy-shaped event to paired devices (used until Legacy Chat is removed). */
-  publishSyncEvent(event: Record<string, unknown>): void {
-    this.syncServer?.publish(event);
-  }
-
-  setChatVersion(version: "legacy" | "v2"): void {
-    if (this.activeChatVersion === version) return;
-    this.activeChatVersion = version;
-    if (this.syncServer) void this.syncServer.publishSnapshot();
   }
 
   private requireSyncServer(): DesktopSyncServer {
@@ -480,6 +446,24 @@ export class OpenCodeHost extends EventEmitter {
     if (!state.workspacePath) throw new Error("Choose a projects folder first.");
     const cwd = projectPath(state.workspacePath, projectName);
     return this.getChatV2().listModels(projectName, cwd, sandbox ? sandboxExecutable(state) : null);
+  }
+
+  async getV2AuthInfo(projectName: string, sandbox: boolean): Promise<import("../src/types").OpenCodeAuthInfo> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project) throw new Error("Project not found.");
+    if (!state.workspacePath) throw new Error("Choose a projects folder first.");
+    const cwd = projectPath(state.workspacePath, projectName);
+    return this.getChatV2().getAuthInfo(projectName, cwd, sandbox ? sandboxExecutable(state) : null);
+  }
+
+  async restartV2Server(projectName: string, sandbox: boolean): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project) throw new Error("Project not found.");
+    if (!state.workspacePath) throw new Error("Choose a projects folder first.");
+    const cwd = projectPath(state.workspacePath, projectName);
+    await this.getChatV2().restartServer(projectName, cwd, sandbox ? sandboxExecutable(state) : null);
   }
 
   async promptV2(projectName: string, sessionId: string, prompt: string, sandbox: boolean): Promise<{ opencodeSessionId: string; userMessageId: string }> {
@@ -562,19 +546,9 @@ export class OpenCodeHost extends EventEmitter {
     const mgr = this.getChatV2();
     const sbx = sandbox ? sandboxExecutable(state) : null;
     const v2Id = sessionV2Id(session, sandbox);
-    const legacyOcId = sandbox ? session.sandboxOpencodeId : session.opencodeId;
     if (v2Id) {
       await mgr.deleteSession(projectName, cwd, sbx, v2Id);
       setSessionV2Id(session, sandbox, "");
-    }
-    if (legacyOcId && legacyOcId !== v2Id) {
-      try {
-        await mgr.deleteSession(projectName, cwd, sbx, legacyOcId);
-      } catch (error) {
-        this.logLine(`[chatv2] legacy OpenCode session delete failed session=${legacyOcId}: ${error instanceof Error ? error.message : String(error)}`);
-      }
-      if (sandbox) session.sandboxOpencodeId = undefined;
-      else session.opencodeId = undefined;
     }
     const otherMode: "local" | "sandbox" = sandbox ? "local" : "sandbox";
     const otherId = sandbox ? session.opencodeV2Id : session.sandboxOpencodeV2Id;

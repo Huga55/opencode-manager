@@ -28,12 +28,6 @@ export type ChatMessage = {
   durationMs?: number;
   activities?: ChatActivity[];
 };
-export type RawPromptOutput = {
-  stdout: string;
-  stderr: string;
-  stdoutTruncated: boolean;
-  stderrTruncated: boolean;
-};
 export type EnvironmentCheck = {
   opencode: boolean;
   sandbox: boolean;
@@ -161,6 +155,34 @@ export type ChatV2Snapshot = {
   state: ChatV2SessionState;
 };
 
+/** Diagnostic snapshot for the `/connect` command: what the ACTIVE server can see. */
+export type OpenCodeAuthInfo = {
+  mode: "local" | "sandbox";
+  sandboxName?: string;
+  serverUrl: string;
+  models: { total: number; providers: Array<{ id: string; count: number }> };
+  /** Integrations the server itself reports (env-based keys are not included by OpenCode). */
+  serverCredentials: string[];
+  /** Integrations stored on the host (`opencode auth export`). */
+  hostCredentials: string[];
+  /** Provider env vars visible in the user's Git Bash (names only). */
+  hostEnv: string[];
+  /** OpenCode CLI version on the host. */
+  hostVersion?: string;
+  /** Provider ids from the host's OpenCode 1.x `auth.json` (values are never returned). */
+  hostV1Credentials?: string[];
+  /** Type of the host's OpenCode 1.x `opencode` entry (api/oauth/wellknown). */
+  hostV1OpencodeType?: string;
+  /** Integrations stored inside the SBX sandbox. */
+  sandboxCredentials?: string[];
+  /** Provider env var names visible inside the sandbox (values are never returned). */
+  sandboxEnv?: string[];
+  /** OpenCode CLI version inside the sandbox. */
+  sandboxVersion?: string;
+  hostCredentialsError?: string;
+  sandboxCredentialsError?: string;
+};
+
 export type ChatV2Event =
   | { type: "snapshot"; projectName: string; sessionId: string; source?: "cache" | "server"; snapshot: ChatV2Snapshot }
   | { type: "session"; projectName: string; sessionId: string; state: ChatV2SessionState }
@@ -179,8 +201,6 @@ export type OpenCodeBridge = {
   chooseSandboxExecutable: () => Promise<string | null>;
   setWorkspace: (path: string) => Promise<string>;
   setSandbox: (sandbox: boolean) => Promise<void>;
-  /** Reports the active chat mode to the main process (mobile prompts follow it). */
-  setChatVersion: (version: "legacy" | "v2") => Promise<void>;
   createProject: (name: string) => Promise<Project>;
   openProject: (name: string) => Promise<Project>;
   createSession: (project: string) => Promise<Session>;
@@ -197,9 +217,6 @@ export type OpenCodeBridge = {
   getModels: (project: string) => Promise<string[]>;
   checkEnvironment: () => Promise<EnvironmentCheck>;
   setModel: (project: string, model: string) => Promise<void>;
-  sendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean) => Promise<void>;
-  getRawOutput: (project: string, sessionId: string, messageId: string) => Promise<RawPromptOutput>;
-  cancelPrompt: (sessionId: string) => Promise<void>;
   v2EnsureSession: (project: string, sessionId: string, sandbox: boolean) => Promise<{ opencodeSessionId: string; title: string }>;
   v2GetSnapshot: (project: string, sessionId: string, sandbox: boolean) => Promise<ChatV2Snapshot>;
   v2ListModels: (project: string, sandbox: boolean) => Promise<string[]>;
@@ -207,21 +224,9 @@ export type OpenCodeBridge = {
   v2Interrupt: (project: string, sessionId: string, sandbox: boolean) => Promise<void>;
   v2ReplyPermission: (project: string, sessionId: string, requestId: string, reply: "once" | "always" | "reject", sandbox: boolean) => Promise<void>;
   v2ReplyQuestion: (project: string, sessionId: string, questionId: string, answer: unknown, sandbox: boolean) => Promise<void>;
+  v2AuthInfo: (project: string, sandbox: boolean) => Promise<OpenCodeAuthInfo>;
+  v2Restart: (project: string, sandbox: boolean) => Promise<void>;
   onV2Event: (callback: (event: ChatV2Event) => void) => () => void;
-  onOutput: (callback: (event: {
-    projectName: string;
-    sessionId: string;
-    sessionTitle: string;
-    messageId?: string;
-    sourceDevice?: string;
-    startedMessages?: ChatMessage[];
-    text?: string;
-    activity?: ChatActivity;
-    progress?: ChatProgress;
-    status?: ChatMessage["status"];
-    rawOutputAvailable?: boolean;
-    durationMs?: number;
-  }) => void) => () => void;
   runTerminalCommand: (project: string, runId: string, command: string) => Promise<number | null>;
   cancelTerminalCommand: (runId: string) => Promise<void>;
   onTerminalOutput: (callback: (event: TerminalOutput) => void) => () => void;

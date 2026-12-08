@@ -41,6 +41,13 @@ export class ShellEnvResolver {
     return this.pending;
   }
 
+  /** Forget the captured environment so the next launch re-reads the shell profiles. */
+  reset(): void {
+    this.captured = undefined;
+    this.pending = undefined;
+    this.logged = false;
+  }
+
   /**
    * Arguments + env for launching a command through Git Bash.
    * With a captured environment the profiles are not sourced again (the env already contains

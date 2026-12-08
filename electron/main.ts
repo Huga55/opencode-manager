@@ -5,7 +5,6 @@ import { randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import type { SyncStatus } from "./sync";
 import type { V2Event } from "./chatv2";
 import { ShellEnvResolver } from "./shell-env";
@@ -19,49 +18,14 @@ import {
   setSessionV2Id,
   withDefaultModel,
   type AppState,
-  type StoredMessage,
   type StoredSession,
   type StoredProject,
 } from "./host";
 
 declare const __UPDATE_REPOSITORY__: string;
 
-type ChatActivity = { id: string; title: string; detail?: string; status: "running" | "completed" | "error" };
-type ChatProgress = "launching" | "waiting" | "working";
-type RawOutputCapture = {
-  stdout: Buffer[];
-  stderr: Buffer[];
-  stdoutBytes: number;
-  stderrBytes: number;
-  stdoutTruncated: boolean;
-  stderrTruncated: boolean;
-};
-type RawPromptOutput = {
-  stdout: string;
-  stderr: string;
-  stdoutTruncated: boolean;
-  stderrTruncated: boolean;
-};
-type PromptOutput = {
-  projectName: string;
-  sessionId: string;
-  sessionTitle: string;
-  messageId?: string;
-  sourceDevice?: string;
-  startedMessages?: StoredMessage[];
-  text?: string;
-  activity?: ChatActivity;
-  progress?: ChatProgress;
-  status?: StoredMessage["status"];
-  rawOutputAvailable?: boolean;
-  durationMs?: number;
-};
-type PromptOutputUpdate = Omit<PromptOutput, "projectName" | "sessionId" | "sessionTitle" | "messageId" | "sourceDevice">;
 type FileEntry = { name: string; path: string; directory: boolean };
-type JsonObject = Record<string, unknown>;
 
-const rawOutputDirectory = path.join(app.getPath("userData"), "raw-output");
-const maxRawOutputBytesPerStream = 5 * 1024 * 1024;
 const gitBashCandidates = [
   process.env.PROGRAMFILES && path.join(process.env.PROGRAMFILES, "Git", "bin", "bash.exe"),
   process.env["PROGRAMFILES(X86)"] && path.join(process.env["PROGRAMFILES(X86)"], "Git", "bin", "bash.exe"),
@@ -75,8 +39,6 @@ const gitBashPath = gitBashCandidates.find(existsSync);
 // reused for every spawned command so the app routes exactly like their terminal does.
 const shellEnv = new ShellEnvResolver({ bashPath: gitBashPath, log: (message) => console.log(`[shell] ${message}`) });
 const children = new Map<string, ChildProcess>();
-const cancelledPrompts = new Set<string>();
-const activePromptSessions = new Set<string>();
 let mainWindow: BrowserWindow | undefined;
 let tray: Tray | undefined;
 let quitting = false;
@@ -92,50 +54,6 @@ function getHost(): OpenCodeHost {
 const loadState = (): Promise<AppState> => getHost().loadState();
 const saveState = (state: AppState): Promise<void> => getHost().saveState(state);
 const publishSyncSnapshot = (): void => getHost().publishSyncSnapshot();
-
-
-
-
-
-
-function rawOutputFilePath(messageId: string): string {
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(messageId)) {
-    throw new Error("Invalid raw output message ID.");
-  }
-  return path.join(rawOutputDirectory, `${messageId}.json`);
-}
-
-function captureRawOutput(capture: RawOutputCapture, stream: "stdout" | "stderr", chunk: Buffer): void {
-  const bytesKey = stream === "stdout" ? "stdoutBytes" : "stderrBytes";
-  const truncatedKey = stream === "stdout" ? "stdoutTruncated" : "stderrTruncated";
-  const remaining = Math.max(0, maxRawOutputBytesPerStream - capture[bytesKey]);
-  const captured = chunk.subarray(0, remaining);
-  if (captured.length) {
-    capture[stream].push(Buffer.from(captured));
-    capture[bytesKey] += captured.length;
-  }
-  if (captured.length < chunk.length) capture[truncatedKey] = true;
-}
-
-async function writeRawOutput(messageId: string, capture: RawOutputCapture): Promise<void> {
-  await mkdir(rawOutputDirectory, { recursive: true });
-  const output: Record<string, string | boolean> = {
-    stdout: Buffer.concat(capture.stdout).toString("base64"),
-    stderr: Buffer.concat(capture.stderr).toString("base64"),
-    stdoutTruncated: capture.stdoutTruncated,
-    stderrTruncated: capture.stderrTruncated,
-  };
-  await writeFile(rawOutputFilePath(messageId), JSON.stringify(output), "utf8");
-}
-
-async function removeRawOutput(messageId: string): Promise<void> {
-  try {
-    await unlink(rawOutputFilePath(messageId));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-}
-
 
 function sendTerminalOutput(
   projectName: string,
@@ -153,14 +71,6 @@ function isInteractiveShellWarning(line: string): boolean {
 
 function stripInteractiveShellWarnings(output: string): string {
   return output.split(/\r?\n/).filter((line) => !isInteractiveShellWarning(line)).join("\n").trim();
-}
-
-function stripTerminalControlSequences(value: string): string {
-  return value
-    .replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, "")
-    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/\u001b\\/g, "")
-    .replace(/\u0007/g, "");
 }
 
 async function runBash(command: string, cwd: string, onData?: (text: string) => void, timeoutMs?: number, interactive = false): Promise<string> {
@@ -211,14 +121,6 @@ function quoteShell(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-function toGitBashPath(value: string): string {
-  const resolved = path.resolve(value);
-  if (/^[A-Za-z]:\\/.test(resolved)) {
-    return `/${resolved[0].toLowerCase()}${resolved.slice(2).replace(/\\/g, "/")}`;
-  }
-  return resolved.replace(/\\/g, "/");
-}
-
 
 function sandboxCommand(state: AppState): string {
   // The executable may be an absolute Windows path (`C:\…\sbx.exe`). Git Bash treats backslashes
@@ -226,29 +128,9 @@ function sandboxCommand(state: AppState): string {
   return `${quoteShell(sandboxExecutable(state))} run`;
 }
 
-function asObject(value: unknown): JsonObject | null {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as JsonObject
-    : null;
-}
-
-function stringValue(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
-}
-
 function diagnosticText(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);
   return text.length > 1200 ? `${text.slice(0, 1197)}…` : text;
-}
-
-function summarizeInput(value: unknown): string | undefined {
-  const input = asObject(value);
-  if (!input) return undefined;
-  const summary = Object.entries(input)
-    .filter(([key]) => /^(path|file_?path|directory|command|pattern|query|url|name|limit|offset)$/i.test(key))
-    .map(([key, item]) => `${key}: ${typeof item === "string" ? item : JSON.stringify(item)}`)
-    .join(" · ");
-  return summary.length > 240 ? `${summary.slice(0, 237)}…` : summary || undefined;
 }
 
 
@@ -355,23 +237,20 @@ app.whenReady().then(async () => {
     userDataPath: app.getPath("userData"),
     gitBashPath,
     log: (message) => console.log(message),
-    onLegacyPrompt: async (request) => {
-      const state = await getHost().loadState();
-      if (children.has(request.sessionId)) throw new Error("Stop the running session before sending another prompt.");
-      const window = mainWindow;
-      if (!window || window.isDestroyed()) throw new Error("The desktop app is not ready.");
-      await runPrompt(
-        request.projectName,
-        request.sessionId,
-        request.prompt,
-        state.sandbox,
-        (output) => window.webContents.send("opencode:output", output),
-        request.deviceName,
-      );
-    },
   });
   host.on("v2-event", (event: V2Event) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("opencode:v2:event", event);
+    // Desktop notification when a run finishes while the window is hidden or unfocused.
+    if (event.type === "session" && (event.state.status === "completed" || event.state.status === "failed" || event.state.status === "cancelled")) {
+      if (!mainWindow?.isFocused() && Notification.isSupported()) {
+        const body = event.state.status === "completed"
+          ? "Response received"
+          : event.state.status === "failed"
+            ? "The session ended with an error"
+            : "The session was stopped";
+        new Notification({ title: `${event.projectName} · ${event.state.title ?? "OpenCode"}`, body }).show();
+      }
+    }
   });
   host.on("sync-status", (status: SyncStatus) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("sync:status", status);
@@ -489,11 +368,6 @@ ipcMain.handle("workspace:set", async (_event, directory: string) => {
   return resolved;
 });
 
-ipcMain.handle("app:set-chat-version", async (_event, version: string) => {
-  // The phone switches to the new history source immediately (no window dependency).
-  getHost().setChatVersion(version === "v2" ? "v2" : "legacy");
-});
-
 ipcMain.handle("app:set-sandbox", async (_event, sandbox: boolean) => {
   const state = await loadState();
   state.sandbox = sandbox;
@@ -592,44 +466,13 @@ ipcMain.handle("session:delete", async (_event, projectName: string, sessionId: 
   const project = state.projects.find((item) => item.name === projectName);
   const sessionIndex = project?.sessions.findIndex((session) => session.id === sessionId) ?? -1;
   if (!project || sessionIndex < 0) throw new Error("Session not found.");
-  if (children.has(sessionId)) throw new Error("Stop the running session before deleting it.");
-  const session = project.sessions[sessionIndex];
   await getHost().deleteV2Session(projectName, sessionId, state.sandbox);
-  for (const message of session.messages) {
-    if (message.id && message.rawOutputAvailable) await removeRawOutput(message.id);
-  }
   project.sessions.splice(sessionIndex, 1);
   if (project.activeSessionId === sessionId) {
     project.activeSessionId = project.sessions[0]?.id ?? "";
   }
   await saveState(state);
   publishSyncSnapshot();
-});
-
-ipcMain.handle("opencode:get-raw-output", async (_event, projectName: string, sessionId: string, messageId: string) => {
-  const state = await loadState();
-  const message = state.projects.find((item) => item.name === projectName)
-    ?.sessions.find((item) => item.id === sessionId)
-    ?.messages.find((item) => item.id === messageId && item.role === "assistant");
-  if (!message?.rawOutputAvailable) throw new Error("Raw output is not available for this message.");
-
-  const parsed: unknown = JSON.parse(await readFile(rawOutputFilePath(messageId), "utf8"));
-  const stored = asObject(parsed);
-  if (
-    !stored ||
-    typeof stored.stdout !== "string" ||
-    typeof stored.stderr !== "string" ||
-    typeof stored.stdoutTruncated !== "boolean" ||
-    typeof stored.stderrTruncated !== "boolean"
-  ) {
-    throw new Error("Saved raw output is invalid.");
-  }
-  return {
-    stdout: Buffer.from(stored.stdout, "base64").toString("utf8"),
-    stderr: Buffer.from(stored.stderr, "base64").toString("utf8"),
-    stdoutTruncated: stored.stdoutTruncated,
-    stderrTruncated: stored.stderrTruncated,
-  } satisfies RawPromptOutput;
 });
 
 ipcMain.handle("file:create", async (_event, projectName: string, name: string) => {
@@ -820,436 +663,6 @@ ipcMain.handle("opencode:check", async () => {
   };
 });
 
-async function runPrompt(
-  projectName: string,
-  sessionId: string,
-  prompt: string,
-  sandbox: boolean,
-  sendOutput: (output: PromptOutput) => void,
-  sourceDevice?: string,
-): Promise<void> {
-  if (activePromptSessions.has(sessionId) || children.has(sessionId)) {
-    throw new Error("Stop the running session before sending another prompt.");
-  }
-  activePromptSessions.add(sessionId);
-  try {
-    await runPromptInternal(projectName, sessionId, prompt, sandbox, sendOutput, sourceDevice);
-  } finally {
-    activePromptSessions.delete(sessionId);
-  }
-}
-
-async function runPromptInternal(
-  projectName: string,
-  sessionId: string,
-  prompt: string,
-  sandbox: boolean,
-  sendOutput: (output: PromptOutput) => void,
-  sourceDevice?: string,
-): Promise<void> {
-  const state = await loadState();
-  const project = state.projects.find((item) => item.name === projectName);
-  const session = project?.sessions.find((item) => item.id === sessionId);
-  if (!project || !session) throw new Error("Select a valid project session.");
-  if (children.has(sessionId)) throw new Error("Stop the running session before sending another prompt.");
-  const opencodeId = sandbox ? session.sandboxOpencodeId : session.opencodeId;
-  const args = ["run"];
-  if (opencodeId) args.push("--session", quoteShell(opencodeId));
-  if (project.model) args.push("--model", quoteShell(project.model));
-  args.push("--format", "json");
-  args.push(quoteShell(prompt));
-  const command = sandbox
-    ? `${sandboxCommand(state)} opencode -- ${args.join(" ")}`
-    : `opencode ${args.join(" ")}`;
-  if (!gitBashPath) throw new Error("Git Bash is not installed. Install Git for Windows to continue.");
-  cancelledPrompts.delete(sessionId);
-  const startedAt = Date.now();
-  const userMessage: StoredMessage = {
-    role: "user",
-    content: prompt,
-    ...(sourceDevice ? { sourceDevice } : {}),
-  };
-  const assistantMessageId = randomUUID();
-  const assistantMessage: StoredMessage = {
-    id: assistantMessageId,
-    role: "assistant",
-    content: "",
-    status: "running",
-    progress: "launching",
-    startedAt,
-    activities: [],
-  };
-  session.messages.push(userMessage, assistantMessage);
-  session.updatedAt = startedAt;
-  if (session.title === "New session") session.title = prompt.slice(0, 48) || "New session";
-  await saveState(state);
-  publishSyncSnapshot();
-  const workingDirectory = projectPath(state.workspacePath, projectName);
-  const launchActivity: ChatActivity = {
-    id: "launcher",
-    title: "Git Bash",
-    detail: `${sandbox ? "sbx run opencode" : "opencode"} · ${workingDirectory}`,
-    status: "running",
-  };
-  const emitOutput = (output: PromptOutputUpdate) => {
-    const event: PromptOutput = {
-      projectName,
-      sessionId,
-      sessionTitle: session.title,
-      messageId: assistantMessage.id,
-      ...(sourceDevice ? { sourceDevice } : {}),
-      ...output,
-    };
-    sendOutput(event);
-    getHost().publishSyncEvent(event);
-    if (
-      output.status &&
-      Notification.isSupported() &&
-      !mainWindow?.isFocused()
-    ) {
-      const body = output.status === "completed"
-        ? "Response received"
-        : output.status === "error"
-          ? "The session ended with an error"
-          : output.status === "cancelled"
-            ? "The session was stopped"
-            : null;
-      if (body) {
-        new Notification({ title: `${projectName} · ${session.title}`, body }).show();
-      }
-    }
-  };
-  assistantMessage.activities = [launchActivity];
-  sendTerminalOutput(
-    projectName,
-    assistantMessageId,
-    `\n--- OpenCode process: ${session.title} | session ${sessionId} | model ${project.model} ---\ncwd: ${workingDirectory}\n`,
-    "system",
-  );
-  emitOutput({ startedMessages: [userMessage, assistantMessage], activity: launchActivity, progress: "launching" });
-  const launch = await shellEnv.launch(command, sandbox);
-  const child = spawn(gitBashPath, launch.args, {
-    cwd: workingDirectory,
-    env: launch.env,
-    windowsHide: true,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  children.set(sessionId, child);
-  let lastOutputAt = startedAt;
-  let eventSequence = 0;
-  let rootSessionID = opencodeId;
-  let streamError: string | undefined;
-  const setProgress = (progress: ChatProgress) => {
-    if (assistantMessage.progress === progress) return;
-    assistantMessage.progress = progress;
-    emitOutput({ progress });
-  };
-  child.once("spawn", () => {
-    lastOutputAt = Date.now();
-    const activity: ChatActivity = { ...launchActivity, status: "completed" };
-    assistantMessage.activities = [activity];
-    emitOutput({ activity, progress: "waiting" });
-    setProgress("waiting");
-  });
-  const heartbeat = setInterval(() => {
-    if (Date.now() - lastOutputAt >= 8_000) setProgress("waiting");
-  }, 4_000);
-  const rawOutputCapture: RawOutputCapture = {
-    stdout: [],
-    stderr: [],
-    stdoutBytes: 0,
-    stderrBytes: 0,
-    stdoutTruncated: false,
-    stderrTruncated: false,
-  };
-  const stdoutDecoder = new StringDecoder("utf8");
-  const stderrDecoder = new StringDecoder("utf8");
-  let terminalOutputFlushed = false;
-  const flushTerminalOutput = () => {
-    if (terminalOutputFlushed) return;
-    terminalOutputFlushed = true;
-    const stdoutTail = stdoutDecoder.end();
-    const stderrTail = stderrDecoder.end();
-    if (stdoutTail) sendTerminalOutput(projectName, assistantMessageId, stdoutTail, "stdout");
-    if (stderrTail) sendTerminalOutput(projectName, assistantMessageId, stderrTail, "stderr");
-  };
-  let pending = "";
-  const output = (chunk: Buffer) => {
-    captureRawOutput(rawOutputCapture, "stdout", chunk);
-    const terminalText = stdoutDecoder.write(chunk);
-    if (terminalText) sendTerminalOutput(projectName, assistantMessageId, terminalText, "stdout");
-    lastOutputAt = Date.now();
-    pending += chunk.toString();
-    const lines = pending.split(/\r?\n/);
-    pending = lines.pop() ?? "";
-    for (const line of lines) emitLine(line);
-  };
-  let stderrPending = "";
-  let stderrCount = 0;
-  let stdoutLogCount = 0;
-  let stderrOutput = "";
-  let stderrTruncated = false;
-  const emitStderrLine = (line: string) => {
-    const detail = line.trim();
-    if (!detail || isInteractiveShellWarning(detail)) return;
-    emitActivity({
-      id: `stderr-${stderrCount++}`,
-      title: "OpenCode CLI",
-      detail: detail.length > 240 ? `${detail.slice(0, 237)}…` : detail,
-      status: "running",
-    });
-  };
-  const outputError = (chunk: Buffer) => {
-    captureRawOutput(rawOutputCapture, "stderr", chunk);
-    const terminalText = stderrDecoder.write(chunk);
-    if (terminalText) sendTerminalOutput(projectName, assistantMessageId, terminalText, "stderr");
-    lastOutputAt = Date.now();
-    const text = chunk.toString();
-    stderrOutput += text;
-    if (stderrOutput.length > 16_000) {
-      stderrOutput = stderrOutput.slice(-16_000);
-      stderrTruncated = true;
-    }
-    stderrPending += text;
-    const lines = stderrPending.split(/\r?\n/);
-    stderrPending = lines.pop() ?? "";
-    for (const line of lines) emitStderrLine(line);
-  };
-  const emitActivity = (activity: ChatActivity) => {
-    const activities = assistantMessage.activities ?? [];
-    const existing = activities.findIndex((item) => item.id === activity.id);
-    if (existing < 0) activities.push(activity);
-    else activities[existing] = activity;
-    assistantMessage.activities = activities;
-    setProgress("working");
-    emitOutput({ activity, progress: "working" });
-  };
-  const emitPlainText = (text: string) => {
-    const outputText = `${text}\n`;
-    assistantMessage.content += outputText;
-    setProgress("working");
-    emitOutput({ text: outputText, progress: "working" });
-  };
-  const emitLine = (line: string) => {
-    const cleanLine = stripTerminalControlSequences(line).trimEnd();
-    if (!cleanLine.trim()) return;
-    const logMatch = /timestamp=\d{4}-\d{2}-\d{2}T\S+\s+level=(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL)\b/i.exec(cleanLine);
-    if (logMatch?.index !== undefined) {
-      const precedingText = cleanLine.slice(0, logMatch.index).trimEnd();
-      if (precedingText.trim()) emitPlainText(precedingText);
-      const logLine = cleanLine.slice(logMatch.index);
-      const level = /\blevel=(ERROR|FATAL)\b/i.test(logLine);
-      emitActivity({
-        id: `stdout-log-${stdoutLogCount++}`,
-        title: "OpenCode CLI",
-        detail: logLine.length > 240 ? `${logLine.slice(0, 237)}…` : logLine,
-        status: level ? "error" : "completed",
-      });
-      return;
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(cleanLine) as unknown;
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-      emitPlainText(cleanLine);
-      return;
-    }
-    const eventData = asObject(parsed);
-    if (!eventData) {
-      emitPlainText(cleanLine);
-      return;
-    }
-
-    const sessionID = stringValue(eventData.sessionID);
-    if (sessionID) {
-      if (!rootSessionID) rootSessionID = sessionID;
-      if (sessionID === rootSessionID) {
-        if (sandbox) session.sandboxOpencodeId = sessionID;
-        else session.opencodeId = sessionID;
-      }
-    }
-    const isRootSessionEvent = !sessionID || !rootSessionID || sessionID === rootSessionID;
-    const type = stringValue(eventData.type) ?? "";
-    const part = asObject(eventData.part) ?? {};
-    const partID = stringValue(part.id);
-
-    if (type === "text" && typeof part.text === "string") {
-      assistantMessage.content += part.text;
-      setProgress("working");
-      emitOutput({ text: part.text, progress: "working" });
-      return;
-    }
-
-    if (type === "step_start") {
-      emitActivity({ id: partID ?? `step-${Date.now()}`, title: "Thinking", status: "running" });
-      return;
-    }
-
-    if (type === "step_finish") {
-      const tokens = asObject(part.tokens);
-      const time = asObject(part.time);
-      const elapsedSeconds = time && typeof time.start === "number" && typeof time.end === "number"
-        ? Math.max(0, Math.round((time.end - time.start) / 1000))
-        : undefined;
-      const metrics = [
-        elapsedSeconds === undefined ? undefined : `${elapsedSeconds}s`,
-        tokens && typeof tokens.total === "number" ? `${tokens.total} tokens` : undefined,
-        typeof part.cost === "number" ? `$${part.cost.toFixed(4)}` : undefined,
-      ].filter((item): item is string => Boolean(item));
-      emitActivity({
-        id: partID ?? `step-${Date.now()}`,
-        title: "Step complete",
-        detail: [stringValue(part.reason) ?? "Response step finished", ...metrics].join(" · "),
-        status: "completed",
-      });
-      return;
-    }
-
-    if (type === "tool_use" || part.type === "tool") {
-      const state = asObject(part.state) ?? {};
-      const tool = stringValue(part.tool) ?? "Tool";
-      const status = stringValue(state.status);
-      emitActivity({
-        id: stringValue(part.callID) ?? partID ?? `tool-${Date.now()}`,
-        title: stringValue(state.title) ?? tool,
-        detail: summarizeInput(state.input),
-        status: status === "completed" ? "completed" : status === "error" ? "error" : "running",
-      });
-      return;
-    }
-
-    if (type === "error") {
-      const error = asObject(eventData.error);
-      const errorMessage = stringValue(error?.message) ?? stringValue(eventData.message) ?? stringValue(eventData.error);
-      if (isRootSessionEvent) streamError = errorMessage;
-      emitActivity({
-        id: `error-${Date.now()}`,
-        title: "OpenCode error",
-        detail: errorMessage ?? "OpenCode reported an error.",
-        status: "error",
-      });
-      return;
-    }
-    if (type) {
-      const detail = stringValue(eventData.message) ?? stringValue(part.title) ?? stringValue(part.type);
-      emitActivity({
-        id: stringValue(eventData.id) ?? `${type}-${eventSequence++}`,
-        title: `OpenCode event: ${type}`,
-        detail,
-        status: "running",
-      });
-    }
-  };
-  child.stdout.on("data", output);
-  child.stderr.on("data", outputError);
-  let exitCode: number | null;
-  try {
-    exitCode = await new Promise<number | null>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("close", resolve);
-    });
-  } catch (error) {
-    flushTerminalOutput();
-    sendTerminalOutput(
-      projectName,
-      assistantMessageId,
-      `OpenCode process error: ${error instanceof Error ? error.message : String(error)}\n`,
-      "stderr",
-    );
-    assistantMessage.status = "error";
-    assistantMessage.progress = undefined;
-    assistantMessage.durationMs = Date.now() - startedAt;
-    session.updatedAt = Date.now();
-    await saveState(state);
-    emitOutput({
-      status: "error",
-      durationMs: assistantMessage.durationMs,
-    });
-    publishSyncSnapshot();
-    throw error;
-  } finally {
-    children.delete(sessionId);
-    clearInterval(heartbeat);
-  }
-  flushTerminalOutput();
-  if (pending.trim()) emitLine(pending);
-  if (stderrPending.trim()) emitStderrLine(stderrPending);
-  try {
-    await writeRawOutput(assistantMessageId, rawOutputCapture);
-    assistantMessage.rawOutputAvailable = true;
-  } catch (reason) {
-    emitActivity({
-      id: "raw-output-save-error",
-      title: "Raw output capture failed",
-      detail: reason instanceof Error ? reason.message : String(reason),
-      status: "error",
-    });
-  }
-  const stdoutDetails = assistantMessage.content.trim();
-  const hadAssistantText = Boolean(stdoutDetails);
-  const stderrDetails = stripInteractiveShellWarnings(stderrOutput);
-  const failureOutput = [streamError, stderrDetails].filter(Boolean).join("\n");
-  const usageLimit = /Free usage limit reached\.[^\r\n]*/i
-    .exec(stripTerminalControlSequences(failureOutput))?.[0].trim();
-  const visibleFailure = usageLimit && !assistantMessage.content.includes(usageLimit)
-    ? `${assistantMessage.content.trim() ? "\n\n" : ""}[OpenCode error] ${usageLimit}`
-    : undefined;
-  if (visibleFailure) assistantMessage.content += visibleFailure;
-  session.updatedAt = Date.now();
-  if (session.title === "New session") session.title = prompt.slice(0, 48) || "New session";
-  const cancelled = cancelledPrompts.delete(sessionId);
-  sendTerminalOutput(
-    projectName,
-    assistantMessageId,
-    cancelled ? "OpenCode process stopped.\n" : `OpenCode process exited with code ${exitCode ?? "unknown"}.\n`,
-    "system",
-  );
-  const emptyResponse = exitCode === 0 && !streamError && !cancelled && !hadAssistantText;
-  const emptyResponseNotice = emptyResponse
-    ? "OpenCode completed successfully but did not send any text to the chat. The selected model or provider may have returned an empty response; check it or try another model."
-    : undefined;
-  if (emptyResponseNotice) assistantMessage.content = emptyResponseNotice;
-  assistantMessage.status = cancelled ? "cancelled" : exitCode === 0 && !streamError && !emptyResponse ? "completed" : "error";
-  assistantMessage.progress = undefined;
-  assistantMessage.durationMs = Date.now() - startedAt;
-  await saveState(state);
-  emitOutput({
-    ...(visibleFailure ? { text: visibleFailure } : {}),
-    ...(emptyResponseNotice ? { text: emptyResponseNotice } : {}),
-    status: assistantMessage.status,
-    rawOutputAvailable: assistantMessage.rawOutputAvailable,
-    durationMs: assistantMessage.durationMs,
-  });
-  publishSyncSnapshot();
-  if ((exitCode !== 0 || streamError || emptyResponse) && !cancelled) {
-    const diagnostics = [
-      streamError,
-      stdoutDetails
-        ? `OpenCode output:\n${stdoutDetails.length > 8_000 ? `[Earlier output omitted]\n${stdoutDetails.slice(-8_000)}` : stdoutDetails}`
-        : "",
-      stderrDetails ? `${stderrTruncated ? "[Earlier stderr omitted]\n" : ""}${stderrDetails}` : "",
-    ].filter(Boolean);
-    const failure = emptyResponse
-      ? "OpenCode completed without returning any text."
-      : exitCode !== 0
-      ? `OpenCode exited with code ${exitCode ?? "unknown"}.`
-      : "OpenCode reported an error.";
-    throw new Error([failure, ...diagnostics].join("\n"));
-  }
-}
-
-ipcMain.handle("opencode:prompt", async (event, projectName: string, sessionId: string, prompt: string, sandbox: boolean) =>
-  runPrompt(projectName, sessionId, prompt, sandbox, (output) => event.sender.send("opencode:output", output)));
-
-ipcMain.handle("opencode:cancel", (_event, sessionId: string) => {
-  const child = children.get(sessionId);
-  if (child) {
-    cancelledPrompts.add(sessionId);
-    child.kill();
-  }
-});
-
 ipcMain.handle("terminal:run", async (event, projectName: string, runId: string, command: string) => {
   const state = await loadState();
   if (!state.projects.some((project) => project.name === projectName)) {
@@ -1318,6 +731,10 @@ ipcMain.handle("opencode:v2:get-snapshot", async (_event, projectName: string, s
 
 ipcMain.handle("opencode:v2:models", async (_event, projectName: string, sandbox: boolean) =>
   getHost().listV2Models(projectName, sandbox));
+ipcMain.handle("opencode:v2:auth-info", async (_event, projectName: string, sandbox: boolean) =>
+  getHost().getV2AuthInfo(projectName, sandbox));
+ipcMain.handle("opencode:v2:restart", async (_event, projectName: string, sandbox: boolean) =>
+  getHost().restartV2Server(projectName, sandbox));
 
 ipcMain.handle("opencode:v2:prompt", async (_event, projectName: string, sessionId: string, prompt: string, sandbox: boolean) =>
   getHost().promptV2(projectName, sessionId, prompt, sandbox));

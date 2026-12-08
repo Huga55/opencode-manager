@@ -90,6 +90,158 @@ test("an sbx executable given as a Windows path survives Git Bash quoting", { sk
   }
 });
 
+test("sandbox auth: host credentials are exported into an unauthenticated sandbox", { skip, timeout: 120_000 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "chatv2-sbx-auth-"));
+  const home = path.join(root, "home");
+  const bin = path.join(root, "bin");
+  const workspace = path.join(root, "workspace");
+  const sbxLog = path.join(root, "sbx-log.txt");
+  const imported = path.join(root, "imported.json");
+  await mkdir(home, { recursive: true });
+  await mkdir(bin, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+
+  const credentials = JSON.stringify([{
+    id: "cred_test",
+    integrationID: "opencode",
+    label: "Personal",
+    active: true,
+    value: { type: "key", key: "secret-value" },
+  }]);
+
+  const fakeOpencode = path.join(bin, "opencode");
+  await writeFile(fakeOpencode, `#!/usr/bin/env bash\nif [[ "$*" == *"auth export"* ]]; then\n  cat <<'JSON'\n${credentials}\nJSON\n  exit 0\nfi\nexit 0\n`, "utf8");
+  await chmod(fakeOpencode, 0o755);
+
+  const fakeSbx = path.join(root, "sbx-fake");
+  await writeFile(fakeSbx, `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(sbxLog)}
+case "$*" in
+  *"auth import"*) cat >> ${JSON.stringify(imported)} ;;
+  *"auth export"*) echo "[]" ;;
+  create*) exit 0 ;;
+  run*--detach*) exit 0 ;;
+  run*) exit 1 ;;
+esac
+exit 0
+`, "utf8");
+  await chmod(fakeSbx, 0o755);
+
+  await writeFile(path.join(home, ".bashrc"), `export PATH=${JSON.stringify(`${bin}:`)}"$PATH"\n`, "utf8");
+
+  const manager = new ChatV2Manager({ gitBashPath: BASH });
+  try {
+    await withHome(home, async () => {
+      await assert.rejects(() => manager.ensureSession("p", workspace, fakeSbx, undefined, "auth test"));
+    });
+    const log = await readFile(sbxLog, "utf8");
+    assert.match(log, /^create --name /m, "the sandbox is created without launching the agent");
+    assert.match(log, /exec .* auth export/, "the sandbox credential store is inspected first");
+    assert.match(log, /exec -i .* auth import/, "host credentials are imported into the sandbox");
+    assert.deepEqual(JSON.parse(await readFile(imported, "utf8")), JSON.parse(credentials), "the exact host export reaches the sandbox");
+  } finally {
+    manager.shutdown();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test("model list waits for the server catalog instead of falling back too early", { skip, timeout: 60_000 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "chatv2-model-settle-"));
+  const home = path.join(root, "home");
+  const bin = path.join(root, "bin");
+  const workspace = path.join(root, "workspace");
+  await mkdir(home, { recursive: true });
+  await mkdir(bin, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+
+  const serverJs = path.join(root, "fake-model-server.cjs");
+  await writeFile(serverJs, `const http = require("node:http");
+let modelCalls = 0;
+const server = http.createServer((req, res) => {
+  res.setHeader("content-type", "application/json");
+  if (req.url === "/api/event") {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end();
+    return;
+  }
+  if (req.url === "/api/model") {
+    modelCalls += 1;
+    // The real server answers with an empty catalog until providers settle.
+    res.end(JSON.stringify({ data: modelCalls < 3 ? [] : [{ id: "premium", providerID: "demo" }] }));
+    return;
+  }
+  res.end(JSON.stringify({ data: [] }));
+});
+server.listen(0, "127.0.0.1", () => {
+  console.log("server listening on http://127.0.0.1:" + server.address().port);
+  console.log("server password test-password");
+});
+`, "utf8");
+
+  const fakeOpencode = path.join(bin, "opencode");
+  await writeFile(fakeOpencode, `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(serverJs)}\n`, "utf8");
+  await chmod(fakeOpencode, 0o755);
+  await writeFile(path.join(home, ".bashrc"), `export PATH=${JSON.stringify(`${bin}:`)}"$PATH"\n`, "utf8");
+
+  const manager = new ChatV2Manager({ gitBashPath: BASH });
+  try {
+    await withHome(home, async () => {
+      const models = await manager.listModels("p", workspace, null);
+      assert.deepEqual(models, ["demo/premium"], "the settled catalog is returned, not the first empty response");
+    });
+  } finally {
+    manager.shutdown();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test("sandbox auth: an OpenCode 1.x API key is passed to the SBX server via -e", { skip, timeout: 60_000 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "chatv2-sbx-v1-key-"));
+  const home = path.join(root, "home");
+  const bin = path.join(root, "bin");
+  const workspace = path.join(root, "workspace");
+  const sbxLog = path.join(root, "sbx-log.txt");
+  await mkdir(path.join(home, ".local", "share", "opencode"), { recursive: true });
+  await mkdir(bin, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+  await writeFile(path.join(home, ".local", "share", "opencode", "auth.json"), JSON.stringify({ opencode: { type: "api", key: "v1-host-key" } }), "utf8");
+  await writeFile(path.join(home, ".bashrc"), `export PATH=${JSON.stringify(`${bin}:`)}"$PATH"\n`, "utf8");
+
+  // A 1.x CLI has no `auth export`; the app must fall back to auth.json.
+  const fakeOpencode = path.join(bin, "opencode");
+  await writeFile(fakeOpencode, `#!/usr/bin/env bash\nexit 1\n`, "utf8");
+  await chmod(fakeOpencode, 0o755);
+
+  const fakeSbx = path.join(root, "sbx-fake");
+  await writeFile(fakeSbx, `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(sbxLog)}
+case "$*" in
+  *"auth export"*) echo "[]" ;;
+  create*) exit 0 ;;
+  run*"opencode --"*) printf 'server-env-OPENCODE_API_KEY=%s\\n' "\${OPENCODE_API_KEY:-none}" >> ${JSON.stringify(sbxLog)}; exit 1 ;;
+  run*) exit 1 ;;
+esac
+exit 0
+`, "utf8");
+  await chmod(fakeSbx, 0o755);
+
+  const manager = new ChatV2Manager({ gitBashPath: BASH });
+  try {
+    await withHome(home, async () => {
+      await assert.rejects(() => manager.ensureSession("p", workspace, fakeSbx, undefined, "v1 auth"));
+    });
+    const log = await readFile(sbxLog, "utf8");
+    assert.match(log, /-e OPENCODE_API_KEY/, "the server launch forwards the key by name");
+    assert.match(log, /server-env-OPENCODE_API_KEY=v1-host-key/, "the sandbox process receives the 1.x key");
+  } finally {
+    manager.shutdown();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
 test("the OpenCode server is spawned with the terminal environment and PATH", { skip, timeout: 120_000 }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), "chatv2-routing-"));
   const home = path.join(root, "home");

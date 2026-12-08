@@ -1,82 +1,49 @@
-Продолжай работу по этапу 3. Реализуй оба подэтапа: 3.1 (System Tray) и 3.2 (выделение Host).
+На втором скриншоте указаны следующие данные:
 
-Решение согласовано.
+**Основная информация:**
 
-**3.1. System Tray**
+- **MODE:** SBX
+- **MODELS:** 471
+- **HOST OPENCODE:** 1.19.6
+- **SANDBOX OPENCODE:** opencode v2.4.5
+- **SERVER CREDENTIALS:** none
+- **HOST CREDENTIALS:** none
+- **GIT BASH ENV:** none
+- **SANDBOX CREDENTIALS:** none
+- **SANDBOX ENV:** `ANTHROPIC_API_KEY, GITHUB_TOKEN, GOOGLE_...` (остальная часть обрезана).
 
-Реализуй:
+**Ошибка в красном блоке:**
 
-- закрытие главного окна скрывает его, но не завершает приложение;
-- `window-all-closed` больше не вызывает `app.quit()`;
-- Tray с пунктами «Открыть» и «Выход»;
-- повторное открытие окна через Tray и `activate`;
-- при явном выходе через Tray корректно останавливаются sync-сервер, ChatV2Manager и остальные запущенные процессы;
-- защита от повторного выполнения shutdown;
-- корректная обработка завершения приложения.
+```
+host: opencode export <sessionID|> export session data as JSON
+Positionals: sessionID session id to export [string]
+Options: -h, --help show help [boolean] -v, --version show version number [boolean] --print-logs print logs [boolean] --print-logs
+```
 
-Проверь, что скрытие окна не прерывает стриминг, OpenCode и мобильную синхронизацию.
+**Количество моделей по провайдерам:**
 
-**3.2. Выделение OpenCode Host**
+- openrouter — 337
+- openai — 73
+- google — 18
+- anthropic — 17
+- opencode — 12
+- groq — 7
+- xai — 7
 
-Вынеси серверную логику из `main.ts` в независимый `electron/host.ts`.
+**Команды авторизации:**
 
-Host должен отвечать за:
+1. `opencode auth login`
+2. `sbx exec -it opencode-manager-modera-standalone-7e3936c7 opencode auth login`
+3. `printf '%s' "$OPENCODE_API_KEY" | sbx secret set-custom --host opencode.ai --env OPENCODE_API_KEY --value-stdin`
+4. `printf '%s' "$OPENCODE_API_KEY" | sbx secret set-custom --sandbox opencode-manager-modera-standalone-7e3936c7 --host ...` (команда обрезана справа).
 
-- загрузку и сохранение состояния;
-- создание и управление DesktopSyncServer;
-- создание и управление ChatV2Manager;
-- работу с кэшем;
-- обработку prompt, permissions и sessions;
-- управление жизненным циклом серверных процессов;
-- публикацию событий для клиентской оболочки.
+**Пояснение:**
 
-Electron `main.ts` должен оставаться оболочкой:
+`OPENCODE_API_KEY enables OpenCode Zen models. Subscription models from the account (OpenCode Go) come through the stored login, which the app imports into SBX automatically.`
 
-- BrowserWindow;
-- Tray;
-- IPC;
-- диалоги и уведомления;
-- autoUpdater;
-- Electron lifecycle.
+**Кнопки внизу:**
 
-**Критически важное архитектурное требование — будущий Ubuntu headless.**
+- Refresh
+- Restart server
 
-Host не должен напрямую или косвенно импортировать Electron API. Не допускай зависимостей от BrowserWindow, app, Tray, Notification и других Electron-модулей.
-
-Предусмотри возможность создания отдельного Node.js entrypoint, который в будущем сможет запускать тот же Host без Electron и графического интерфейса.
-
-Полноценный Ubuntu headless сейчас не реализовывай. Не добавляй пока автозапуск, systemd-сервис и другие платформенные механизмы.
-
-**Ограничения реализации**
-
-- Не менять протокол мобильной синхронизации без необходимости.
-- Не менять поведение OpenCode, модели и авторизацию.
-- Не возвращать Legacy Chat и не добавлять маршрутизацию между версиями.
-- Не выполнять масштабный рефакторинг компонентов, не относящихся к этапу 3.
-- Не менять зависимости и их версии без необходимости и отдельного согласования.
-- Сохранить обратную совместимость текущих функций.
-
-**Проверки**
-
-Добавь тесты на:
-
-- единственный запуск Host;
-- корректный shutdown;
-- повторный shutdown;
-- отсутствие двойной регистрации обработчиков;
-- независимость Host от Electron API;
-- сохранение работы sync и ChatV2Manager при скрытии окна.
-
-Проведи typecheck и доступные unit/integration-тесты.
-
-Отдельно перечисли сценарии, которые требуют проверки в Windows GUI:
-
-1. Закрытие окна и восстановление через трей.
-2. Продолжение стриминга после скрытия окна.
-3. Подключение телефона при скрытом окне.
-4. Корректное завершение через Tray → Выход.
-5. Отсутствие зависших процессов после выхода.
-
-Не заявляй о проверке GUI, если она фактически не выполнялась.
-
-В конце предоставь отчёт: архитектура до/после, изменённые файлы, тесты, известные ограничения и инструкции для ручной проверки.
+Версия 1? а нельзя на вторую перенести, если это конечно как-то поможет авторизации. Или предложи, что делать тогда мне.

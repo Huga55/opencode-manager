@@ -4,15 +4,14 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
-  Check,
   ChevronDown,
   ChevronRight,
-  Copy,
   FilePlus2,
   Folder,
   FolderOpen,
   FolderPlus,
   GitBranch,
+  KeyRound,
   LoaderCircle,
   MessageSquarePlus,
   MessageSquareText,
@@ -28,12 +27,13 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AppState, ChatMessage, ChatV2Snapshot, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, Project, RawPromptOutput, TerminalOutput } from "./types";
+import type { AppState, ChatV2Snapshot, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, OpenCodeAuthInfo, Project, TerminalOutput } from "./types";
 import type { SyncStatus } from "./types";
 import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
 import { applyV2Event, mergeV2Snapshot, v2Key as chatV2Key } from "./chatV2Store";
 import { buildV2Sections, formatDurationMs } from "./chatV2Feed";
 import { V2ActivityBlock, V2FeedMessage } from "./chatV2View";
+import { ModelPicker } from "./modelPicker";
 import QRCode from "qrcode";
 
 type OpenFile = { path: string; content: string; editable: boolean; dirty: boolean };
@@ -59,14 +59,6 @@ function loadUnreadSessions(): Set<string> {
 
 function directoryCacheKey(projectName: string, directoryPath: string) {
   return JSON.stringify([projectName, directoryPath]);
-}
-
-function formatDuration(durationMs: number, language: Language) {
-  const totalSeconds = Math.floor(durationMs / 1000);
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  if (language === "ru") return minutes ? `${minutes} мин ${seconds} сек` : `${seconds} сек`;
-  return minutes ? `${minutes}m ${seconds}s` : `${seconds}s`;
 }
 
 function formatProjectCount(count: number, language: Language) {
@@ -128,25 +120,23 @@ export default function App() {
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [sandbox, setSandbox] = useState(false);
   const [models, setModels] = useState<string[]>([]);
+  const [modelsRefresh, setModelsRefresh] = useState(0);
   const [environment, setEnvironment] = useState<EnvironmentCheck | null>(null);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const [draft, setDraft] = useState("");
-  const [running, setRunning] = useState(false);
-  const [runningSessionId, setRunningSessionId] = useState<string | null>(null);
-  const [clock, setClock] = useState(Date.now());
-  const [expandedActivities, setExpandedActivities] = useState<Record<string, boolean>>({});
-  const [expandedRawOutput, setExpandedRawOutput] = useState<Record<string, boolean>>({});
-  const [rawOutputCache, setRawOutputCache] = useState<Record<string, RawPromptOutput>>({});
-  const [loadingRawOutput, setLoadingRawOutput] = useState<Record<string, boolean>>({});
   const [view, setView] = useState<"chat" | "terminal">("chat");
-  const [chatVersion, setChatVersion] = useState<"legacy" | "v2">(() => (window.localStorage.getItem("opencode-manager-chat-version") === "v2" ? "v2" : "legacy"));
   const [v2Snapshots, setV2Snapshots] = useState<Record<string, import("./types").ChatV2Snapshot>>({});
   const [v2Busy, setV2Busy] = useState(false);
+  const [v2Loading, setV2Loading] = useState(false);
   const [v2Error, setV2Error] = useState("");
   const [v2QuestionDrafts, setV2QuestionDrafts] = useState<Record<string, string>>({});
   const [expandedV2Activities, setExpandedV2Activities] = useState<Set<string>>(new Set());
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+  const [modelPickerOpen, setModelPickerOpen] = useState(0);
+  const [authDialog, setAuthDialog] = useState(false);
+  const [authInfo, setAuthInfo] = useState<OpenCodeAuthInfo | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
   const [terminalCommand, setTerminalCommand] = useState("");
   const [terminalEntries, setTerminalEntries] = useState<Record<string, TerminalOutput[]>>({});
   const [terminalRuns, setTerminalRuns] = useState<Record<string, string>>({});
@@ -162,7 +152,6 @@ export default function App() {
   const [dropActive, setDropActive] = useState(false);
   const [dropTargetDirectory, setDropTargetDirectory] = useState<string | null>(null);
   const [pendingPromptPermission, setPendingPromptPermission] = useState<SyncStatus["devices"][number] | null>(null);
-  const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const [unreadSessions, setUnreadSessions] = useState<Set<string>>(loadUnreadSessions);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateReady, setUpdateReady] = useState(false);
@@ -184,6 +173,7 @@ export default function App() {
   const v2Snapshot = v2Key ? v2Snapshots[v2Key] : undefined;
   const v2SessionState = v2Snapshot?.state;
   const v2Sections = useMemo(() => buildV2Sections(v2Snapshot?.messages ?? [], language), [v2Snapshot?.messages, language]);
+  const v2HasErrorPart = useMemo(() => (v2Snapshot?.messages ?? []).some((message) => message.parts.some((part) => part.kind === "error")), [v2Snapshot?.messages]);
   const toggleV2Activity = useCallback((key: string) => {
     setExpandedV2Activities((current) => {
       const next = new Set(current);
@@ -193,56 +183,20 @@ export default function App() {
     });
   }, []);
   // A run is "active" while the prompt request itself is in flight or OpenCode reports progress.
-  const v2RunActive = chatVersion === "v2"
-    && (v2Busy || v2SessionState?.status === "running" || v2SessionState?.status === "starting" || v2SessionState?.status === "waiting");
+  const v2RunActive = v2Busy || v2SessionState?.status === "running" || v2SessionState?.status === "starting" || v2SessionState?.status === "waiting";
   const t = (key: TranslationKey, values?: Record<string, string | number>) => translate(language, key, values);
 
   useEffect(() => {
-    window.localStorage.setItem("opencode-manager-chat-version", chatVersion);
-    // The main process routes incoming mobile prompts to the same engine the desktop uses.
-    void window.opencode.setChatVersion(chatVersion);
-  }, [chatVersion]);
-
-  useEffect(() => {
-    const off = window.opencode.onV2Event((event: any) => {
-      if (!event || !event.sessionId || !event.projectName) return;
-      const key = `${event.projectName}::${event.sessionId}`;
-      setV2Snapshots((current) => {
-        const prev = current[key];
-        const next = applyV2Event(prev, event);
-        if (next === prev) return current;
-        return { ...current, [key]: next };
-      });
-      // Mirror session metadata (title/updatedAt) into the sidebar list.
-      const title: string | undefined = event.type === "snapshot" ? event.snapshot?.session?.title
-        : event.type === "session" ? event.state?.title
-          : undefined;
-      const updatedAt: number | undefined = event.type === "snapshot" ? event.snapshot?.session?.updatedAt
-        : event.type === "session" ? event.state?.updatedAt
-          : undefined;
-      if (title || updatedAt) {
-        setState((cur) => {
-          if (!cur) return cur;
-          return { ...cur, projects: cur.projects.map((p) => p.name !== event.projectName ? p : ({
-            ...p, sessions: p.sessions.map((s) => s.id !== event.sessionId ? s : ({ ...s, title: title || s.title, updatedAt: updatedAt || s.updatedAt }))
-          })) };
-        });
-      }
-    });
-    return off;
-  }, []);
-
-  useEffect(() => {
-    if (chatVersion !== "v2" || !project || !session) return;
+    if (!project || !session) return;
     let cancelled = false;
-    setV2Busy(true);
+    setV2Loading(true);
     setV2Error("");
     void window.opencode.v2GetSnapshot(project.name, session.id, sandbox)
       .then((snap) => { if (!cancelled) setV2Snapshots((cur) => ({ ...cur, [chatV2Key(project.name, session.id)]: mergeV2Snapshot(cur[chatV2Key(project.name, session.id)], snap) })); })
       .catch((reason: unknown) => { if (!cancelled) setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language)); })
-      .finally(() => { if (!cancelled) setV2Busy(false); });
+      .finally(() => { if (!cancelled) setV2Loading(false); });
     return () => { cancelled = true; };
-  }, [chatVersion, project?.name, session?.id, sandbox, language]);
+  }, [project?.name, session?.id, sandbox, language]);
   const diagnosticSuffix = (value?: string) => value ? `\n${localizeProbeDiagnostic(value, language)}` : "";
   const markSessionRead = useCallback((projectName: string, sessionId: string) => {
     const key = sessionReadKey(projectName, sessionId);
@@ -262,6 +216,45 @@ export default function App() {
       return next;
     });
   }, []);
+
+  useEffect(() => {
+    const off = window.opencode.onV2Event((event: any) => {
+      if (!event || !event.sessionId || !event.projectName) return;
+      const key = `${event.projectName}::${event.sessionId}`;
+      setV2Snapshots((current) => {
+        const prev = current[key];
+        const next = applyV2Event(prev, event);
+        if (next === prev) return current;
+        return { ...current, [key]: next };
+      });
+      // A user message that arrives while the chat is not the focused view is unread (mobile sync).
+      if (event.type === "message-upsert" && event.message?.role === "user") {
+        const visible = selectedProject === event.projectName
+          && session?.id === event.sessionId
+          && view === "chat"
+          && document.hasFocus();
+        if (visible) markSessionRead(event.projectName, event.sessionId);
+        else markSessionUnread(event.projectName, event.sessionId);
+      }
+      // Mirror session metadata (title/updatedAt) into the sidebar list.
+      const title: string | undefined = event.type === "snapshot" ? event.snapshot?.session?.title
+        : event.type === "session" ? event.state?.title
+          : undefined;
+      const updatedAt: number | undefined = event.type === "snapshot" ? event.snapshot?.session?.updatedAt
+        : event.type === "session" ? event.state?.updatedAt
+          : undefined;
+      if (title || updatedAt) {
+        setState((cur) => {
+          if (!cur) return cur;
+          return { ...cur, projects: cur.projects.map((p) => p.name !== event.projectName ? p : ({
+            ...p, sessions: p.sessions.map((s) => s.id !== event.sessionId ? s : ({ ...s, title: title || s.title, updatedAt: updatedAt || s.updatedAt }))
+          })) };
+        });
+      }
+    });
+    return off;
+  }, [markSessionRead, markSessionUnread, selectedProject, session?.id, view]);
+
   const languageControl = (
     <div className="language-switch" role="group" aria-label={t("language")}>
       <button type="button" className={language === "en" ? "selected" : ""} onClick={() => setLanguage("en")}>EN</button>
@@ -362,80 +355,6 @@ export default function App() {
     }).catch((reason: unknown) => setError(localizeError(reason instanceof Error ? reason.message : String(reason), language)));
   }, []);
 
-  useEffect(() => {
-    const unsubscribe = window.opencode.onOutput((event) => {
-      const { sessionId, text } = event;
-      if (event.status === "completed") setStatus(`${event.sessionTitle}: ${t("responseComplete")}`);
-      else if (event.status === "error") setStatus(`${event.sessionTitle}: ${t("runFailed")}`);
-      else if (event.status === "cancelled") setStatus(`${event.sessionTitle}: ${t("stopped")}`);
-      const currentChatVisible = selectedProject === event.projectName &&
-        session?.id === sessionId &&
-        view === "chat" &&
-        document.hasFocus();
-      if (event.sourceDevice && (event.startedMessages || event.status)) {
-        if (currentChatVisible) markSessionRead(event.projectName, sessionId);
-        else markSessionUnread(event.projectName, sessionId);
-      }
-      setState((current) => {
-        if (!current) return current;
-        return {
-          ...current,
-          projects: current.projects.map((item) => {
-            return {
-              ...item,
-              sessions: item.sessions.map((entry) => {
-                if (entry.id !== sessionId) return entry;
-                const messages = [...(entry.messages ?? [])];
-                const incomingAssistant = event.startedMessages?.find((message) => message.role === "assistant");
-                if (
-                  event.startedMessages?.length &&
-                  (!incomingAssistant?.id || !messages.some((message) => message.id === incomingAssistant.id))
-                ) {
-                  messages.push(...event.startedMessages);
-                }
-                const messageIndex = event.messageId
-                  ? messages.findIndex((message) => message.id === event.messageId)
-                  : messages.length - 1;
-                const last = messages[messageIndex];
-                if (!last || last.role !== "assistant") return { ...entry, messages };
-                let activities = last.activities;
-                if (event.activity) {
-                  activities = [...(activities ?? [])];
-                  const activityIndex = activities.findIndex((activity) => activity.id === event.activity?.id);
-                  if (activityIndex < 0) activities.push(event.activity);
-                  else activities[activityIndex] = event.activity;
-                }
-                messages[messageIndex] = {
-                  ...last,
-                  content: text === undefined ? last.content : last.content + text,
-                  progress: event.progress ?? last.progress,
-                  status: event.status ?? last.status,
-                  rawOutputAvailable: event.rawOutputAvailable ?? last.rawOutputAvailable,
-                  durationMs: event.durationMs ?? last.durationMs,
-                  activities,
-                };
-                const lastUpdatedAt = event.startedMessages?.find((message) => message.role === "assistant")?.startedAt;
-                return {
-                  ...entry,
-                  title: event.sessionTitle || entry.title,
-                  updatedAt: event.status ? Date.now() : lastUpdatedAt ?? entry.updatedAt,
-                  messages,
-                };
-              }),
-            };
-          }),
-        };
-      });
-    });
-    return unsubscribe;
-  }, [language, markSessionRead, markSessionUnread, selectedProject, session?.id, view]);
-
-  useEffect(() => {
-    if (!running) return;
-    const timer = window.setInterval(() => setClock(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [running]);
-
   const appendTerminalEntry = useCallback((projectName: string, entry: TerminalOutput) => {
     setTerminalEntries((current) => {
       const entries = [...(current[projectName] ?? []), entry];
@@ -462,14 +381,25 @@ export default function App() {
     return unsubscribe;
   }, [language]);
 
-  useEffect(() => {
-    stickToChatBottom.current = true;
-    setShowScrollToBottom(false);
+  const jumpChatToBottom = useCallback(() => {
+    const element = chatScroll.current;
+    if (!element) return;
     if (chatScrollAnimation.current !== null) {
       cancelAnimationFrame(chatScrollAnimation.current);
       chatScrollAnimation.current = null;
     }
-  }, [selectedProject, session?.id]);
+    stickToChatBottom.current = true;
+    setShowScrollToBottom(false);
+    element.scrollTop = element.scrollHeight;
+  }, []);
+
+  // Opening a session or switching back from the terminal always shows the latest message.
+  useEffect(() => {
+    if (view !== "chat") return;
+    // Wait for the chat container (re)mounted by this render, then jump to the bottom.
+    const frame = requestAnimationFrame(jumpChatToBottom);
+    return () => cancelAnimationFrame(frame);
+  }, [jumpChatToBottom, view, selectedProject, session?.id]);
 
   const scrollChatToBottom = useCallback(() => {
     const element = chatScroll.current;
@@ -497,12 +427,13 @@ export default function App() {
     chatScrollAnimation.current = requestAnimationFrame(animate);
   }, []);
 
+  // Follow live v2 output while the user stays at the bottom (and after a history load).
   useEffect(() => {
     const element = chatScroll.current;
-    if (element && stickToChatBottom.current && chatScrollAnimation.current === null) {
-      element.scrollTo({ top: element.scrollHeight, behavior: "auto" });
+    if (element && view === "chat" && stickToChatBottom.current && chatScrollAnimation.current === null) {
+      element.scrollTop = element.scrollHeight;
     }
-  }, [session?.messages]);
+  }, [view, v2Snapshot]);
 
   useEffect(() => {
     if (view === "terminal") terminalScroll.current?.scrollTo({ top: terminalScroll.current.scrollHeight });
@@ -516,13 +447,15 @@ export default function App() {
     let active = true;
     setError("");
     const loadModels = async (): Promise<string[]> => {
-      if (chatVersion === "v2") {
-        try {
-          // Prefer the ACTIVE server: its auth/config decides which models actually exist.
-          const serverModels = await window.opencode.v2ListModels(selectedProject, sandbox);
-          if (serverModels.length) return serverModels;
-        } catch { /* fall back to the CLI catalog below */ }
-      }
+      try {
+        // Prefer the ACTIVE server: its auth/config decides which models actually exist.
+        const serverModels = await window.opencode.v2ListModels(selectedProject, sandbox);
+        if (serverModels.length) return serverModels;
+      } catch { /* fall back to the CLI catalog below */ }
+      // The host CLI catalog describes the HOST install. In SBX it would advertise models the
+      // sandbox server does not have (e.g. subscription models before sign-in), which then fail
+      // mid-turn with "Model unavailable".
+      if (sandbox) return [];
       return window.opencode.getModels(selectedProject);
     };
     void loadModels().then((items) => {
@@ -534,7 +467,7 @@ export default function App() {
       }
     });
     return () => { active = false; };
-  }, [selectedProject, state?.workspacePath, language, chatVersion, sandbox]);
+  }, [selectedProject, state?.workspacePath, language, sandbox, modelsRefresh]);
 
   const runAction = async (action: () => Promise<unknown>) => {
     setError("");
@@ -556,6 +489,38 @@ export default function App() {
     }
   };
 
+  const loadAuthInfo = useCallback(async () => {
+    if (!project) return;
+    setAuthLoading(true);
+    try {
+      setAuthInfo(await window.opencode.v2AuthInfo(project.name, sandbox));
+    } catch (reason) {
+      setAuthInfo(null);
+      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+    } finally {
+      setAuthLoading(false);
+    }
+  }, [project?.name, sandbox, language]);
+
+  const openAuthDialog = () => {
+    setAuthDialog(true);
+    void loadAuthInfo();
+  };
+
+  const restartOpenCodeServer = async () => {
+    if (!project) return;
+    setAuthLoading(true);
+    try {
+      await window.opencode.v2Restart(project.name, sandbox);
+      setModelsRefresh((value) => value + 1);
+      setAuthInfo(await window.opencode.v2AuthInfo(project.name, sandbox));
+    } catch (reason) {
+      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
   const setDevicePromptPermission = (device: SyncStatus["devices"][number], allowed: boolean) => {
     if (allowed) {
       setPendingPromptPermission(device);
@@ -569,36 +534,6 @@ export default function App() {
     const device = pendingPromptPermission;
     setPendingPromptPermission(null);
     void runSyncAction(() => window.opencode.setSyncDevicePromptPermission(device.id, true));
-  };
-
-  const copyResponse = async (messageId: string, content: string) => {
-    try {
-      await window.navigator.clipboard.writeText(content);
-      setCopiedMessageId(messageId);
-      setStatus(t("answerCopied"));
-      window.setTimeout(() => {
-        setCopiedMessageId((current) => current === messageId ? null : current);
-      }, 1500);
-    } catch (reason) {
-      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
-    }
-  };
-
-  const toggleRawOutput = async (messageId: string) => {
-    const shouldExpand = !(expandedRawOutput[messageId] ?? false);
-    setExpandedRawOutput((current) => ({ ...current, [messageId]: shouldExpand }));
-    if (!shouldExpand || rawOutputCache[messageId] || loadingRawOutput[messageId] || !project || !session) return;
-
-    setLoadingRawOutput((current) => ({ ...current, [messageId]: true }));
-    try {
-      const output = await window.opencode.getRawOutput(project.name, session.id, messageId);
-      setRawOutputCache((current) => ({ ...current, [messageId]: output }));
-    } catch (reason) {
-      setExpandedRawOutput((current) => ({ ...current, [messageId]: false }));
-      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
-    } finally {
-      setLoadingRawOutput((current) => ({ ...current, [messageId]: false }));
-    }
   };
 
   const openSyncDialog = async () => {
@@ -701,7 +636,19 @@ export default function App() {
 
   const send = async () => {
     const prompt = draft;
-    if (!project || !session || !prompt.trim() || (chatVersion === "legacy" ? running : v2Busy)) return;
+    const command = prompt.trim().toLowerCase();
+    // TUI-style commands that make sense without a PTY (OpenCode itself is not sent these).
+    if (project && command === "/models") {
+      setDraft("");
+      setModelPickerOpen((value) => value + 1);
+      return;
+    }
+    if (project && command === "/connect") {
+      setDraft("");
+      openAuthDialog();
+      return;
+    }
+    if (!project || !session || !prompt.trim() || v2Busy || v2Loading) return;
     if (!environment?.opencode) {
       setError(t("installOpenCodeRestart"));
       return;
@@ -711,48 +658,27 @@ export default function App() {
       return;
     }
     setDraft("");
-    setClock(Date.now());
     setError("");
     setV2Error("");
-    if (chatVersion === "v2") {
-      setV2Busy(true);
-      try {
-        // Live events stream in over SSE; don't snapshot mid-run and overwrite streamed content.
-        await window.opencode.v2SendPrompt(project.name, session.id, prompt, sandbox);
-      } catch (reason) {
-        setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language));
-        // Keep the user's text: the optimistic row was removed, so nothing was sent.
-        setDraft((current) => current || prompt);
-      } finally {
-        setV2Busy(false);
-        textarea.current?.focus();
-      }
-      return;
-    }
-    setRunning(true);
-    setRunningSessionId(session.id);
+    jumpChatToBottom();
+    setV2Busy(true);
     try {
-      await window.opencode.sendPrompt(project.name, session.id, prompt, sandbox);
-      const fresh = await window.opencode.getState();
-      setState(fresh);
+      // Live events stream in over SSE; don't snapshot mid-run and overwrite streamed content.
+      await window.opencode.v2SendPrompt(project.name, session.id, prompt, sandbox);
     } catch (reason) {
-      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+      setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+      // Keep the user's text: the optimistic row was removed, so nothing was sent.
+      setDraft((current) => current || prompt);
     } finally {
-      setRunning(false);
-      setRunningSessionId(null);
+      setV2Busy(false);
       textarea.current?.focus();
     }
   };
 
   const stop = async () => {
-    if (chatVersion === "v2") {
-      if (project && session) {
-        try { await window.opencode.v2Interrupt(project.name, session.id, sandbox); }
-        catch (reason) { setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language)); }
-      }
-      return;
-    }
-    if (runningSessionId) await window.opencode.cancelPrompt(runningSessionId);
+    if (!project || !session) return;
+    try { await window.opencode.v2Interrupt(project.name, session.id, sandbox); }
+    catch (reason) { setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language)); }
   };
 
   const runTerminalCommand = async () => {
@@ -1049,7 +975,6 @@ export default function App() {
     }
   };
 
-  const messages = useMemo(() => session?.messages ?? [], [session]);
   const executionLabel = sandbox
     ? environment === null ? t("modeChecking") : environment.sandbox ? t("modeActive") : t("modeUnavailable")
     : t("modeLocal");
@@ -1144,6 +1069,88 @@ export default function App() {
   const pairingSeconds = syncInfo?.pairingExpiresAt
     ? Math.max(0, Math.ceil((syncInfo.pairingExpiresAt - syncClock) / 1000))
     : 0;
+  const authDialogContent = authDialog && (
+    <>
+      <div
+        className="name-dialog-backdrop sync-backdrop"
+        onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setAuthDialog(false);
+        }}
+      >
+        <section className="sync-dialog auth-dialog" role="dialog" aria-modal="true" aria-labelledby="auth-dialog-title">
+          <div className="sync-dialog-header">
+            <div className="sync-dialog-heading">
+              <div className="sync-dialog-icon"><KeyRound size={18} /></div>
+              <div>
+                <h2 id="auth-dialog-title">{t("connectTitle")}</h2>
+                <p>{t("connectDescription")}</p>
+              </div>
+            </div>
+            <button className="plain-button" onClick={() => setAuthDialog(false)} title={t("closeFile")}><X size={16} /></button>
+          </div>
+          {authLoading ? (
+            <div className="auth-loading"><LoaderCircle className="spin" size={15} /> {t("authChecking")}</div>
+          ) : authInfo ? (
+            <div className="auth-content">
+              <div className="auth-grid">
+                <div><span>{t("authMode")}</span><strong>{authInfo.mode === "sandbox" ? "SBX" : t("modeLocal")}</strong></div>
+                <div><span>{t("authModels")}</span><strong>{authInfo.models.total}</strong></div>
+                {authInfo.hostVersion && <div><span>{t("authHostVersion")}</span><strong>{authInfo.hostVersion}</strong></div>}
+                {authInfo.mode === "sandbox" && authInfo.sandboxVersion && <div><span>{t("authSandboxVersion")}</span><strong>{authInfo.sandboxVersion}</strong></div>}
+                <div><span>{t("authServerCredentials")}</span><strong>{authInfo.serverCredentials.join(", ") || t("authNone")}</strong></div>
+                <div><span>{t("authHostCredentials")}</span><strong>{authInfo.hostCredentials.join(", ") || t("authNone")}</strong></div>
+                {authInfo.hostV1Credentials?.length ? (
+                  <div>
+                    <span>{t("authHostV1Credentials")}</span>
+                    <strong>{authInfo.hostV1Credentials.join(", ")}{authInfo.hostV1OpencodeType ? ` (${authInfo.hostV1OpencodeType})` : ""}</strong>
+                  </div>
+                ) : null}
+                <div><span>{t("authHostEnv")}</span><strong>{authInfo.hostEnv.join(", ") || t("authNone")}</strong></div>
+                {authInfo.mode === "sandbox" && (
+                  <div><span>{t("authSandboxCredentials")}</span><strong>{(authInfo.sandboxCredentials ?? []).join(", ") || t("authNone")}</strong></div>
+                )}
+                {authInfo.mode === "sandbox" && (
+                  <div><span>{t("authSandboxEnv")}</span><strong>{(authInfo.sandboxEnv ?? []).join(", ") || t("authNone")}</strong></div>
+                )}
+              </div>
+              {(authInfo.hostCredentialsError || authInfo.sandboxCredentialsError) && (
+                <div className="auth-errors">
+                  {authInfo.hostCredentialsError && <p><b>host:</b> {authInfo.hostCredentialsError}</p>}
+                  {authInfo.sandboxCredentialsError && <p><b>sandbox:</b> {authInfo.sandboxCredentialsError}</p>}
+                </div>
+              )}
+              <div className="auth-providers">
+                {authInfo.models.providers.map((provider) => (
+                  <span key={provider.id} className="auth-provider-chip">{provider.id} <b>{provider.count}</b></span>
+                ))}
+              </div>
+              <div className="auth-commands">
+                <div className="sync-field-label">{t("authHowTo")}</div>
+                <code>opencode auth login</code>
+                {authInfo.mode === "sandbox" && authInfo.sandboxName && <code>sbx exec -it {authInfo.sandboxName} opencode auth login</code>}
+                <code>printf '%s' "$OPENCODE_API_KEY" | sbx secret set-custom --host opencode.ai --env OPENCODE_API_KEY --value-stdin</code>
+                {authInfo.mode === "sandbox" && authInfo.sandboxName && (
+                  <code>printf '%s' "$OPENCODE_API_KEY" | sbx secret set-custom --sandbox {authInfo.sandboxName} --host opencode.ai --env OPENCODE_API_KEY --value-stdin</code>
+                )}
+                <p>{t("authSecretNote")}</p>
+              </div>
+              <div className="auth-actions">
+                <button className="secondary-button" onClick={() => void loadAuthInfo()}>
+                  <RefreshCw size={13} /> {t("authRefresh")}
+                </button>
+                <button className="secondary-button" onClick={() => void restartOpenCodeServer()}>
+                  <RefreshCw size={13} /> {t("authRestartServer")}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="auth-loading">{t("authUnavailable")}</div>
+          )}
+        </section>
+      </div>
+    </>
+  );
+
   const syncDialogContent = syncDialog && (
     <>
       <div
@@ -1331,11 +1338,11 @@ export default function App() {
               <span>{t("openCodeExecution")}</span>
               <strong>{executionLabel}</strong>
             </div>
-            <button className={`sandbox-toggle ${sandbox ? "checked" : ""}`} onClick={toggleSandbox} disabled={running}>
+            <button className={`sandbox-toggle ${sandbox ? "checked" : ""}`} onClick={toggleSandbox} disabled={v2RunActive}>
               <span className="switch"><span /></span>
               <span>{sandbox ? t("switchToLocal") : t("switchToSbx")}</span>
             </button>
-            {!environment?.sandbox && <button className="sandbox-config" onClick={chooseSandboxExecutable} disabled={running}>{t("selectSbxExecutable")}</button>}
+            {!environment?.sandbox && <button className="sandbox-config" onClick={chooseSandboxExecutable} disabled={v2RunActive}>{t("selectSbxExecutable")}</button>}
             {!environment?.sandbox && environment?.sandboxDiagnostic && <details className="environment-details">
               <summary>{t("sbxCheckDetails")}</summary><pre>{localizeProbeDiagnostic(environment.sandboxDiagnostic, language)}</pre>
             </details>}
@@ -1355,6 +1362,7 @@ export default function App() {
         </main>
         {nameDialogContent}
         {syncDialogContent}
+        {authDialogContent}
         {error && <div className="toast error-toast">{error}<button onClick={() => setError("")}><X size={14} /></button></div>}
         {status && <div className="toast status-toast">{status}{updateReady && <button className="restart-update" onClick={() => void installUpdate()}>{t("restartUpdate")}</button>}<button onClick={() => setStatus("")}><X size={14} /></button></div>}
       </div>
@@ -1424,8 +1432,6 @@ export default function App() {
     );
   };
 
-  const activeMessages: ChatMessage[] = messages;
-
   return (
     <div className={`app-shell project-mode ${dropActive ? "drop-active" : ""}`}
       onDragOver={(event) => { event.preventDefault(); setDropActive(true); }}
@@ -1462,8 +1468,7 @@ export default function App() {
             );
           })}
         </div>
-        <div className="sidebar-section-title session-heading"><span>{t("sessions")}</span><button className="plain-button" onClick={newSession} title={t("newSession")}><Plus size={16} /></button></div>
-        <div className="session-list">
+        <div className="sidebar-section-title session-heading"><span>{t("sessions")}</span><button className="plain-button" onClick={newSession} title={t("newSession")}><Plus size={16} /></button></div>        <div className="session-list">
           {[...project.sessions].sort((left, right) => right.updatedAt - left.updatedAt).map((item) => (
             <div key={item.id} className="session-row-item">
               <button className={`session-row ${item.id === session?.id ? "selected" : ""} ${unreadSessions.has(sessionReadKey(project.name, item.id)) ? "unread" : ""}`} onClick={() => selectSession(item.id)}>
@@ -1473,9 +1478,9 @@ export default function App() {
               </button>
               <button
                 className="session-delete-button"
-                title={t(runningSessionId === item.id ? "runningSessionDeleteError" : "deleteSession")}
+                title={t(v2RunActive && item.id === session?.id ? "runningSessionDeleteError" : "deleteSession")}
                 aria-label={`${t("deleteSession")}: ${item.title}`}
-                disabled={runningSessionId === item.id}
+                disabled={v2RunActive && item.id === session?.id}
                 onClick={() => setDeleteDialog({ kind: "session", sessionId: item.id, name: item.title })}
               >
                 <Trash2 size={13} />
@@ -1488,10 +1493,10 @@ export default function App() {
             <span>{t("openCodeExecution")}</span>
             <strong>{executionLabel}</strong>
           </div>
-          <button className={`sandbox-toggle ${sandbox ? "checked" : ""}`} onClick={toggleSandbox} disabled={running}>
+          <button className={`sandbox-toggle ${sandbox ? "checked" : ""}`} onClick={toggleSandbox} disabled={v2RunActive}>
             <span className="switch"><span /></span><span>{sandbox ? t("switchToLocal") : t("switchToSbx")}</span>
           </button>
-          {!environment?.sandbox && <button className="sandbox-config" onClick={chooseSandboxExecutable} disabled={running}>{t("selectSbxExecutable")}</button>}
+          {!environment?.sandbox && <button className="sandbox-config" onClick={chooseSandboxExecutable} disabled={v2RunActive}>{t("selectSbxExecutable")}</button>}
           {!environment?.sandbox && environment?.sandboxDiagnostic && <details className="environment-details">
             <summary>{t("sbxCheckDetails")}</summary><pre>{localizeProbeDiagnostic(environment.sandboxDiagnostic, language)}</pre>
           </details>}
@@ -1528,26 +1533,21 @@ export default function App() {
             <button className={view === "chat" ? "selected" : ""} onClick={() => setView("chat")}><MessageSquareText size={14} /> {t("chat")}</button>
             <button className={view === "terminal" ? "selected" : ""} onClick={() => setView("terminal")}><Terminal size={14} /> {t("terminal")}</button>
           </div>
-          {view === "chat" && (
-            <div className="view-switch chat-version-switch" title="Chat implementation">
-              <button className={chatVersion === "legacy" ? "selected" : ""} onClick={() => setChatVersion("legacy")}>Legacy</button>
-              <button className={chatVersion === "v2" ? "selected" : ""} onClick={() => setChatVersion("v2")}>Chat v2</button>
-            </div>
-          )}
           <span className={`execution-indicator ${executionStatusClass}`} title={sandbox && !environment?.sandbox ? t("executionModeWarning") : undefined}>
             <span />{executionLabel}
           </span>
           <div className="toolbar-controls">
             {view === "chat" && <>
-              <label className="model-select">
-                <span>{t("model")}</span>
-                <select value={project.model} onChange={(event) => void setModel(event.target.value)} aria-label={t("selectModel")}>
-                  <option value="">{t("defaultModel")}</option>
-                  {project.model && !models.includes(project.model) && <option value={project.model}>{project.model}</option>}
-                  {models.map((model) => <option key={model} value={model}>{model}</option>)}
-                </select>
-                <ChevronDown size={13} />
-              </label>
+              <ModelPicker
+                value={project.model}
+                models={models}
+                label={t("model")}
+                defaultLabel={t("defaultModel")}
+                searchPlaceholder={t("searchModels")}
+                emptyLabel={t("noModelsFound")}
+                openRequest={modelPickerOpen}
+                onChange={(next) => void setModel(next)}
+              />
               <button className="icon-button" title={t("newSession")} onClick={newSession}><MessageSquarePlus size={16} /></button>
             </>}
             <button className="icon-button" title={t("checkOpenCodeAndSbx")} onClick={checkEnvironment}><RefreshCw size={15} /></button>
@@ -1570,14 +1570,16 @@ export default function App() {
             }
           }}
         >
-          {chatVersion === "v2" ? (
-            !v2Snapshot?.messages?.length ? (
+          {!v2Snapshot?.messages?.length ? (
               <div className="chat-empty">
                 <div className="chat-empty-icon"><Terminal size={23} /></div>
                 <span className="eyebrow">{t("readyWhenYouAre")}</span>
                 <h2>{t("startWithPrompt")}</h2>
-                <p>Chat v2 mirrors the real OpenCode session (live events + history).</p>
-                {v2Busy && <p className="v2-status-line"><LoaderCircle className="spin" size={13} /> Loading session…</p>}
+                <p>{t("runningInProject")} <strong>{project.name}</strong>.<br />{t("addContextByDrop")}</p>
+                <div className="prompt-suggestion" onClick={() => setDraft(t("promptSuggestion"))}>
+                  <span>↳</span> {t("promptSuggestion")}
+                </div>
+                {v2Loading && <p className="v2-status-line"><LoaderCircle className="spin" size={13} /> {t("loadingSession")}</p>}
                 {v2Error && <p className="v2-error-line">{v2Error}</p>}
               </div>
             ) : (
@@ -1675,23 +1677,24 @@ export default function App() {
                     ))}
                   </div>
                 ) : null}
-                {v2SessionState?.lastTurn && (
+                {v2SessionState?.lastTurn && v2SessionState.lastTurn.outcome !== "failed" && (
                   <div className={`v2-turn-summary ${v2SessionState.lastTurn.outcome}`}>
                     {t(
                       v2SessionState.lastTurn.outcome === "completed"
                         ? "turnCompletedIn"
-                        : v2SessionState.lastTurn.outcome === "failed"
-                          ? "turnFailedAfter"
-                          : "turnCancelledAfter",
+                        : "turnCancelledAfter",
                       { duration: formatDurationMs(v2SessionState.lastTurn.durationMs) },
                     )}
                   </div>
                 )}
-                {v2SessionState?.status && v2SessionState.status !== "idle" && v2SessionState.status !== "completed" && (
+                {v2SessionState?.status && ["running", "starting", "waiting", "needs-input", "stale"].includes(v2SessionState.status) && (
                   <div className={`v2-session-status ${v2SessionState.status}`}>
                     {(v2SessionState.status === "running" || v2SessionState.status === "starting" || v2SessionState.status === "waiting" || v2SessionState.status === "stale") && <LoaderCircle className="spin" size={12} />}
-                    {" "}Session: {v2SessionState.status === "stale" ? t("sessionRefreshing") : v2SessionState.status}{v2SessionState.error ? ` — ${v2SessionState.error}` : ""}
+                    {" "}Session: {v2SessionState.status === "stale" ? t("sessionRefreshing") : v2SessionState.status}{v2SessionState.error && v2SessionState.status !== "failed" ? ` — ${v2SessionState.error}` : ""}
                   </div>
+                )}
+                {v2SessionState?.status === "failed" && v2SessionState.error && !v2HasErrorPart && (
+                  <div className="v2-error-line">{t("previousTurnFailed", { error: v2SessionState.error })}</div>
                 )}
                 {v2SessionState?.model && (
                   <div className="v2-session-model" title={v2SessionState.model.variant ? `variant: ${v2SessionState.model.variant}` : undefined}>
@@ -1701,154 +1704,6 @@ export default function App() {
                 )}
                 {v2Error && <p className="v2-error-line">{v2Error}</p>}
               </div>
-            )
-          ) : !activeMessages.length ? (
-            <div className="chat-empty">
-              <div className="chat-empty-icon"><Terminal size={23} /></div>
-              <span className="eyebrow">{t("readyWhenYouAre")}</span>
-              <h2>{t("startWithPrompt")}</h2>
-              <p>{t("runningInProject")} <strong>{project.name}</strong>.<br />{t("addContextByDrop")}</p>
-              <div className="prompt-suggestion" onClick={() => setDraft(t("promptSuggestion"))}>
-                <span>↳</span> {t("promptSuggestion")}
-              </div>
-            </div>
-          ) : (
-            <div className="messages">
-              {activeMessages.map((message, index) => {
-                const rawOutputId = message.id;
-                const rawOutput = rawOutputId ? rawOutputCache[rawOutputId] : undefined;
-                const rawOutputOpen = rawOutputId ? expandedRawOutput[rawOutputId] ?? false : false;
-                const rawOutputIsLoading = rawOutputId ? loadingRawOutput[rawOutputId] ?? false : false;
-                return (
-                <article key={`${index}-${message.role}`} className={`message ${message.role}`}>
-                  <div className="message-avatar">{message.role === "user" ? "Y" : <Terminal size={14} />}</div>
-                  <div className="message-body">
-                    <div className="message-heading">
-                      <div className="message-label">
-                        {message.role === "user"
-                          ? message.sourceDevice ? `${t("you")} (${message.sourceDevice})` : t("you")
-                          : t("openCode")}
-                      </div>
-                      {message.role === "assistant" && message.content && message.status !== "running" && (
-                        <button
-                          type="button"
-                          className="copy-answer-button"
-                          title={t("copyAnswer")}
-                          aria-label={t("copyAnswer")}
-                          onClick={() => void copyResponse(`${session?.id ?? ""}-${index}`, message.content)}
-                        >
-                          {copiedMessageId === `${session?.id ?? ""}-${index}` ? <Check size={12} /> : <Copy size={12} />}
-                        </button>
-                      )}
-                    </div>
-                    <pre>{message.content}</pre>
-                    {message.role === "assistant" && message.status && (() => {
-                      const elapsed = message.durationMs ?? (message.startedAt ? Math.max(0, clock - message.startedAt) : undefined);
-                      const hasOpenCodeActivity = message.activities?.some((activity) =>
-                        activity.id !== "launcher" && !activity.id.startsWith("stderr-"));
-                      const noOutput = !hasOpenCodeActivity && !message.content;
-                      const latestActivity = message.activities?.[message.activities.length - 1];
-                      const progress = message.status === "running" && noOutput && elapsed !== undefined && elapsed > 30_000
-                        ? t("noResponseYet")
-                        : message.progress === "launching" && (elapsed ?? 0) < 10_000
-                          ? t("startingOpenCode")
-                          : message.progress === "working"
-                            ? latestActivity?.title === "Thinking" ? t("thinking")
-                              : latestActivity?.title === "Step complete" ? t("stepComplete")
-                                : latestActivity?.title === "OpenCode error" ? t("openCodeError")
-                                  : latestActivity?.title === "OpenCode CLI" ? t("openCodeCli")
-                                    : latestActivity?.title === "Git Bash" ? t("gitBashLabel")
-                                    : latestActivity?.title.startsWith("OpenCode event: ")
-                                      ? t("openCodeEvent", { type: latestActivity.title.slice("OpenCode event: ".length) })
-                                      : latestActivity?.title ?? t("working")
-                            : t("waitingForOutput");
-                      const statusLabel = message.status === "running"
-                        ? progress
-                        : message.status === "completed" ? t("responseComplete")
-                          : message.status === "cancelled" ? t("stopped")
-                            : t("runFailed");
-                      const activityKey = `${session?.id ?? ""}-${index}`;
-                      const expanded = expandedActivities[activityKey] ?? false;
-                      return (
-                        <>
-                          <div className={`message-progress ${message.status}`}>
-                            {message.status === "running" && <LoaderCircle className="spin" size={13} />}
-                            <span>{statusLabel}</span>
-                            {elapsed !== undefined && <time>{formatDuration(elapsed, language)}</time>}
-                          </div>
-                          {!!message.activities?.length && (
-                            <div className="activity-panel">
-                              <button
-                                className="activity-toggle"
-                                aria-expanded={expanded}
-                                onClick={() => setExpandedActivities((current) => ({ ...current, [activityKey]: !expanded }))}
-                              >
-                                {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                                <span>{t("activity")}</span>
-                                <span className="activity-count">{t("stepCount", { count: message.activities.length })}</span>
-                              </button>
-                              {expanded && <div className="activity-list">
-                                {message.activities.map((activity) => (
-                                  <div key={activity.id} className={`activity-row ${activity.status}`}>
-                                    <span className="activity-state-dot" />
-                                    <div>
-                                      <strong>{activity.title === "Thinking" ? t("thinking")
-                                        : activity.title === "Step complete" ? t("stepComplete")
-                                          : activity.title === "OpenCode error" ? t("openCodeError")
-                                            : activity.title === "OpenCode CLI" ? t("openCodeCli")
-                                              : activity.title === "Git Bash" ? t("gitBashLabel")
-                                              : activity.title.startsWith("OpenCode event: ")
-                                                ? t("openCodeEvent", { type: activity.title.slice("OpenCode event: ".length) })
-                                                : activity.title}</strong>
-                                      {activity.detail && <p>{activity.detail}</p>}
-                                    </div>
-                                  </div>
-                                ))}
-                              </div>}
-                            </div>
-                          )}
-                        </>
-                      );
-                    })()}
-                    {message.role === "assistant" && message.rawOutputAvailable && rawOutputId && (
-                      <section className="raw-output-section">
-                        <button
-                          type="button"
-                          className="raw-output-toggle"
-                          aria-expanded={rawOutputOpen}
-                          onClick={() => void toggleRawOutput(rawOutputId)}
-                        >
-                          {rawOutputOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                          <span>{t("rawOutput")}</span>
-                          {rawOutputIsLoading && <LoaderCircle className="spin" size={13} />}
-                        </button>
-                        {rawOutputOpen && (
-                          <div className="raw-output-viewer">
-                            {rawOutputIsLoading && <p className="raw-output-loading">{t("rawOutputLoading")}</p>}
-                            {rawOutput && (
-                              <>
-                                {(rawOutput.stdoutTruncated || rawOutput.stderrTruncated) && (
-                                  <p className="raw-output-truncated">{t("rawOutputTruncated")}</p>
-                                )}
-                                <div className="raw-output-stream">
-                                  <h4>{t("stdout")}</h4>
-                                  <pre>{rawOutput.stdout || t("rawOutputEmpty")}</pre>
-                                </div>
-                                <div className="raw-output-stream">
-                                  <h4>{t("stderr")}</h4>
-                                  <pre>{rawOutput.stderr || t("rawOutputEmpty")}</pre>
-                                </div>
-                              </>
-                            )}
-                          </div>
-                        )}
-                      </section>
-                    )}
-                  </div>
-                </article>
-                );
-              })}
-            </div>
           )}
         </div> : (
           <section className="terminal-view">
@@ -1906,7 +1761,7 @@ export default function App() {
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Escape" && (chatVersion === "v2" ? v2RunActive : running)) void stop();
+                if (event.key === "Escape" && v2RunActive) void stop();
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
                   void send();
@@ -1928,14 +1783,15 @@ export default function App() {
                   event.target.value = "";
                 }} />
                 <span>Shift</span><span>+</span><kbd>Enter</kbd><span>{t("forNewLine")}</span><kbd>Enter</kbd><span>{t("toSend")}</span>
+                <span className="composer-command-hint">{t("chatCommandsHint")}</span>
               </div>
               <button
-                className={`send-button ${(chatVersion === "v2" ? v2RunActive : running) ? "stop" : ""}`}
-                onClick={(chatVersion === "v2" ? v2RunActive : running) ? stop : send}
-                disabled={(chatVersion === "v2" ? v2RunActive : running) ? false : (!draft.trim() || !state.gitBashInstalled)}
-                title={(chatVersion === "v2" ? v2RunActive : running) ? t("stopEscape") : t("sendPrompt")}
+                className={`send-button ${v2RunActive ? "stop" : ""}`}
+                onClick={v2RunActive ? stop : send}
+                disabled={v2RunActive ? false : (!draft.trim() || !state.gitBashInstalled || v2Loading)}
+                title={v2RunActive ? t("stopEscape") : v2Loading ? t("loadingSession") : t("sendPrompt")}
               >
-                {(chatVersion === "v2" ? v2RunActive : running) ? <Square size={15} fill="currentColor" /> : <Send size={16} />}
+                {v2RunActive ? <Square size={15} fill="currentColor" /> : v2Loading ? <LoaderCircle className="spin" size={15} /> : <Send size={16} />}
               </button>
             </div>
           </div>
@@ -1971,6 +1827,7 @@ export default function App() {
       {dropActive && <div className="drop-catcher"><ArrowDown size={20} /> {t("dropFilesProject")}</div>}
       {nameDialogContent}
       {syncDialogContent}
+      {authDialogContent}
       {deleteDialogContent}
       {status && <div className="toast status-toast">{status}{updateReady && <button className="restart-update" onClick={() => void installUpdate()}>{t("restartUpdate")}</button>}<button onClick={() => setStatus("")}><X size={14} /></button></div>}
       {error && <div className="toast error-toast">{error}<button onClick={() => setError("")}><X size={14} /></button></div>}

@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import type { ImportedFile, RawPromptOutput, SyncStatus, TerminalOutput } from "../src/types";
+import type { ImportedFile, SyncStatus, TerminalOutput } from "../src/types";
 
 contextBridge.exposeInMainWorld("opencode", {
   getState: () => ipcRenderer.invoke("app:get-state"),
@@ -7,7 +7,6 @@ contextBridge.exposeInMainWorld("opencode", {
   chooseSandboxExecutable: () => ipcRenderer.invoke("sandbox:choose-executable"),
   setWorkspace: (path: string) => ipcRenderer.invoke("workspace:set", path),
   setSandbox: (sandbox: boolean) => ipcRenderer.invoke("app:set-sandbox", sandbox),
-  setChatVersion: (version: "legacy" | "v2") => ipcRenderer.invoke("app:set-chat-version", version),
   createProject: (name: string) => ipcRenderer.invoke("project:create", name),
   openProject: (name: string) => ipcRenderer.invoke("project:open", name),
   createSession: (project: string) => ipcRenderer.invoke("session:create", project),
@@ -35,18 +34,16 @@ contextBridge.exposeInMainWorld("opencode", {
   checkEnvironment: () => ipcRenderer.invoke("opencode:check"),
   setModel: (project: string, model: string) =>
     ipcRenderer.invoke("project:set-model", project, model),
-  sendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean) =>
-    ipcRenderer.invoke("opencode:prompt", project, sessionId, prompt, sandbox),
-  getRawOutput: (project: string, sessionId: string, messageId: string): Promise<RawPromptOutput> =>
-    ipcRenderer.invoke("opencode:get-raw-output", project, sessionId, messageId),
-  cancelPrompt: (sessionId: string) =>
-    ipcRenderer.invoke("opencode:cancel", sessionId),
   v2EnsureSession: (project: string, sessionId: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:ensure-session", project, sessionId, sandbox),
   v2GetSnapshot: (project: string, sessionId: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:get-snapshot", project, sessionId, sandbox),
   v2ListModels: (project: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:models", project, sandbox),
+  v2AuthInfo: (project: string, sandbox: boolean) =>
+    ipcRenderer.invoke("opencode:v2:auth-info", project, sandbox),
+  v2Restart: (project: string, sandbox: boolean) =>
+    ipcRenderer.invoke("opencode:v2:restart", project, sandbox),
   v2SendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:prompt", project, sessionId, prompt, sandbox),
   v2Interrupt: (project: string, sessionId: string, sandbox: boolean) =>
@@ -64,28 +61,6 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("terminal:run", project, runId, command),
   cancelTerminalCommand: (runId: string) =>
     ipcRenderer.invoke("terminal:cancel", runId),
-  onOutput: (callback: (event: {
-    sessionId: string;
-    text?: string;
-    activity?: { id: string; title: string; detail?: string; status: "running" | "completed" | "error" };
-    progress?: "launching" | "waiting" | "working";
-    status?: "running" | "completed" | "cancelled" | "error";
-    rawOutputAvailable?: boolean;
-    durationMs?: number;
-  }) => void) => {
-    const listener = (_event: Electron.IpcRendererEvent, data: {
-      sessionId: string;
-      text?: string;
-      activity?: { id: string; title: string; detail?: string; status: "running" | "completed" | "error" };
-      progress?: "launching" | "waiting" | "working";
-      status?: "running" | "completed" | "cancelled" | "error";
-      rawOutputAvailable?: boolean;
-      durationMs?: number;
-    }) =>
-      callback(data);
-    ipcRenderer.on("opencode:output", listener);
-    return () => ipcRenderer.removeListener("opencode:output", listener);
-  },
   onTerminalOutput: (callback: (data: TerminalOutput) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, data: TerminalOutput) => callback(data);
     ipcRenderer.on("terminal:output", listener);

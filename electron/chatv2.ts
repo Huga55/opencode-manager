@@ -59,14 +59,20 @@ type ServerHandle = {
   ready: Promise<void>;
   /** OpenCode session IDs known on this server; used to re-sync after an SSE reconnect. */
   sessions: Set<string>;
+  /** Model labels (`provider/id`) reported by this server; `undefined` until the first fetch. */
+  models?: Set<string>;
   /** Set when an SSE drop was seen; cleared once re-synced on `server.connected`. */
   sseDropped?: boolean;
 };
 
 type ApiResult = { res: Response; bodyText: string; json: unknown };
 
+type V1AuthEntry = { type?: string; key?: string; access?: string; refresh?: string; expires?: number };
+
 export class ChatV2Manager extends EventEmitter {
   private servers = new Map<string, ServerHandle>();
+  /** In-flight server starts, so two concurrent snapshots cannot spawn two servers (and two sandboxes). */
+  private starting = new Map<string, Promise<ServerHandle>>();
   /** In-flight `ensureSession` calls, so a snapshot and the first prompt cannot create two sessions. */
   private ensuring = new Map<string, Promise<{ id: string; title?: string }>>();
   /** Last model applied per `<server>::<session>`, so a prompt does not re-switch every time. */
@@ -168,6 +174,314 @@ export class ChatV2Manager extends EventEmitter {
     if (!server.sandboxExe) throw new Error("Missing sandbox command for sandbox transport.");
     if (!server.sandboxName) throw new Error("Missing sandbox name for sandbox transport.");
     return `${this.sandboxExeCommand(server.sandboxExe)} exec ${this.shellQuote(server.sandboxName)} bash -lc ${this.shellQuote(inner)}`;
+  }
+
+  /**
+   * Run a command through Git Bash and return stdout. `input` is written to stdin (never logged).
+   */
+  private runShellCommand(command: string, cwd: string, timeoutMs: number, input?: string): Promise<string> {
+    if (!this.opts.gitBashPath) return Promise.reject(new Error("Git Bash is not installed. Install Git for Windows to continue."));
+    return this.shellEnv.launch(command, true).then((launch) => new Promise<string>((resolve, reject) => {
+      const child = spawn(this.opts.gitBashPath!, launch.args, { cwd, env: launch.env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+      let out = "";
+      let err = "";
+      let settled = false;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn();
+      };
+      const timer = setTimeout(() => {
+        try { if (!child.killed) child.kill(); } catch { /* */ }
+        finish(() => reject(new Error(`timed out after ${timeoutMs}ms`)));
+      }, timeoutMs);
+      timer.unref?.();
+      child.stdout.on("data", (chunk: Buffer) => { out += chunk.toString(); });
+      child.stderr.on("data", (chunk: Buffer) => { err += chunk.toString(); });
+      child.once("error", (error) => finish(() => reject(error)));
+      child.once("close", (code) => finish(() => {
+        if (code === 0) resolve(out);
+        else reject(new Error((err.trim() || out.trim() || `exited with code ${code ?? "unknown"}`).slice(0, 400)));
+      }));
+      // The payload may contain provider secrets: it is only piped to the child, never logged.
+      child.stdin.on("error", () => { /* the child may exit before reading */ });
+      child.stdin.end(input ?? "");
+    }));
+  }
+
+  /** Integration IDs present in `opencode auth export` JSON (values are never logged). */
+  private credentialIntegrationIds(json: string): Set<string> {
+    const ids = new Set<string>();
+    try {
+      const parsed: unknown = JSON.parse(json);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const integrationID = asObj(item)?.integrationID;
+          if (typeof integrationID === "string" && integrationID) ids.add(integrationID);
+        }
+      }
+    } catch { /* not a credential export */ }
+    return ids;
+  }
+
+  /**
+   * OpenCode 1.x stores credentials in `auth.json` (`$XDG_DATA_HOME` or `~/.local/share`).
+   * A v1 host is common even when the sandbox runs v2, so the app reads that file directly.
+   * Values stay in memory and are never logged; only provider ids are exposed as diagnostics.
+   */
+  private async readHostV1Auth(cwd: string): Promise<Record<string, V1AuthEntry> | undefined> {
+    for (const command of [
+      'cat "${XDG_DATA_HOME:-$HOME/.local/share}/opencode/auth.json"',
+      'cat "$HOME/.local/share/opencode/auth.json"',
+    ]) {
+      const result = await this.tryShell(command, cwd, 15000);
+      if (result.error || !result.output.trim()) continue;
+      try {
+        const parsed: unknown = JSON.parse(result.output);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, V1AuthEntry>;
+      } catch { /* try the next location */ }
+    }
+    return undefined;
+  }
+
+  /** The Go/Zen account key from a 1.x `auth.json` (v1 id `opencode`, v2 id `opencode-go`). */
+  private v1ApiKey(auth: Record<string, V1AuthEntry> | undefined): string | undefined {
+    for (const provider of ["opencode-go", "opencode"]) {
+      const entry = auth?.[provider];
+      if (!entry) continue;
+      if ((entry.type === "api" || entry.type === "zen") && typeof entry.key === "string" && entry.key.trim()) {
+        return entry.key.trim();
+      }
+    }
+    return undefined;
+  }
+
+  /** Convert a 1.x OAuth entry into the v2 `auth import` shape (the only shape v2 can ingest). */
+  private v1OAuthCredential(auth: Record<string, V1AuthEntry> | undefined): string | undefined {
+    const entry = auth?.opencode ?? auth?.["opencode-go"];
+    if (!entry || entry.type !== "oauth") return undefined;
+    if (typeof entry.access !== "string" || typeof entry.refresh !== "string" || typeof entry.expires !== "number") return undefined;
+    return JSON.stringify([{
+      id: `cred_${randomUUID().replace(/-/g, "").slice(0, 26)}`,
+      integrationID: "opencode",
+      label: "OpenCode 1.x",
+      active: true,
+      value: { type: "oauth", methodID: "device", refresh: entry.refresh, access: entry.access, expires: entry.expires },
+    }]);
+  }
+
+  /** Run a command, returning either stdout or a short error (never the credential payload). */
+  private async tryShell(command: string, cwd: string, timeoutMs: number): Promise<{ output: string; error?: string }> {
+    try {
+      return { output: await this.runShellCommand(command, cwd, timeoutMs) };
+    } catch (error) {
+      return { output: "", error: this.errMsg(error) };
+    }
+  }
+
+  /**
+   * Read stored credentials from the host. The default command talks to OpenCode's background
+   * service (the same store a Git Bash TUI uses); `--standalone` reads the database directly and is
+   * the fallback for installs where the service is unavailable.
+   */
+  private async exportHostCredentials(cwd: string): Promise<{ integrations: string[]; output: string; error?: string }> {
+    let lastError: string | undefined;
+    for (const command of ["opencode auth export", "opencode --standalone auth export"]) {
+      const result = await this.tryShell(command, cwd, 30000);
+      if (!result.error) return { integrations: [...this.credentialIntegrationIds(result.output)], output: result.output };
+      lastError = result.error;
+    }
+    return { integrations: [], output: "", ...(lastError ? { error: lastError } : {}) };
+  }
+
+  private async exportSandboxCredentials(sandboxExe: string, sandboxName: string, cwd: string): Promise<{ integrations: string[]; output: string; error?: string }> {
+    const exe = this.sandboxExeCommand(sandboxExe);
+    const name = this.shellQuote(sandboxName);
+    let lastError: string | undefined;
+    for (const command of [
+      `${exe} exec ${name} opencode auth export`,
+      `${exe} exec ${name} opencode --standalone auth export`,
+    ]) {
+      const result = await this.tryShell(command, cwd, 60000);
+      if (!result.error) return { integrations: [...this.credentialIntegrationIds(result.output)], output: result.output };
+      lastError = result.error;
+    }
+    return { integrations: [], output: "", ...(lastError ? { error: lastError } : {}) };
+  }
+
+  private async importSandboxCredentials(sandboxExe: string, sandboxName: string, cwd: string, payload: string): Promise<void> {
+    const exe = this.sandboxExeCommand(sandboxExe);
+    const name = this.shellQuote(sandboxName);
+    let lastError: unknown;
+    for (const command of [
+      `${exe} exec -i ${name} opencode --standalone auth import`,
+      `${exe} exec -i ${name} opencode auth import`,
+    ]) {
+      try {
+        await this.runShellCommand(command, cwd, 60000, payload);
+        return;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  }
+
+  /**
+   * Give the sandbox the OpenCode credentials the user already has in Git Bash.
+   *
+   * OpenCode stores credentials in its own data directory: the host database is not shared with
+   * the sandbox, so premium models fail there even though the same account works in a terminal.
+   * Official `opencode auth export` / `auth import` bridge the credential store. It runs before
+   * the in-sandbox server starts, and only adds integrations the sandbox does not have yet, so a
+   * token refreshed inside the sandbox is never overwritten by a stale host copy.
+   */
+  private async prepareSandboxAuth(sandboxExe: string, sandboxName: string, cwd: string): Promise<void> {
+    const exe = this.sandboxExeCommand(sandboxExe);
+    const name = this.shellQuote(sandboxName);
+    // Create the sandbox WITHOUT launching the agent (`sbx create` mounts this workspace as PATH).
+    // `sbx run --detach` stays as a fallback for older sbx builds that predate `create`.
+    try {
+      await this.runShellCommand(`${exe} create --name ${name} opencode ${this.shellQuote(cwd)}`, cwd, 180000);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/already exists|exists already|already running/i.test(message)) {
+        await this.runShellCommand(`${exe} run --detach --name ${name} opencode`, cwd, 180000).catch((fallbackError) => {
+          this.log(`sandbox auth: sandbox preparation failed name=${sandboxName}: ${this.errMsg(fallbackError)}`);
+        });
+      }
+    }
+    const host = await this.exportHostCredentials(cwd);
+    const v1 = await this.readHostV1Auth(cwd);
+    let credentialsPayload = host.integrations.length ? host.output : undefined;
+    let hostIds = host.integrations;
+    if (!hostIds.length) {
+      // A v1 host cannot export v2 credentials; its OAuth entry is still convertible.
+      const oauth = this.v1OAuthCredential(v1);
+      if (oauth) {
+        credentialsPayload = oauth;
+        hostIds = ["opencode"];
+      }
+    }
+    if (!hostIds.length) {
+      if (v1 && Object.keys(v1).length) {
+        this.log(`sandbox auth: host 1.x auth.json providers=${Object.keys(v1).join(",")} apiKey=${Boolean(this.v1ApiKey(v1))}`);
+      } else if (host.error) {
+        this.log(`sandbox auth: host export failed name=${sandboxName} error=${host.error}`);
+      } else {
+        this.log(`sandbox auth: host has no stored credentials name=${sandboxName}`);
+      }
+      return;
+    }
+    const existing = await this.exportSandboxCredentials(sandboxExe, sandboxName, cwd);
+    if (existing.error) this.log(`sandbox auth: sandbox export failed name=${sandboxName} error=${existing.error}`);
+    const missing = hostIds.filter((id) => !existing.integrations.includes(id));
+    if (!missing.length) {
+      this.log(`sandbox auth: credentials already present name=${sandboxName} integrations=${existing.integrations.join(",")}`);
+      return;
+    }
+    await this.importSandboxCredentials(sandboxExe, sandboxName, cwd, credentialsPayload!);
+    const after = await this.exportSandboxCredentials(sandboxExe, sandboxName, cwd);
+    this.log(`sandbox auth: imported host credentials name=${sandboxName} added=${missing.join(",")} ok=${missing.every((id) => after.integrations.includes(id))}`);
+  }
+
+  private async readCredentials(server: ServerHandle): Promise<string[]> {
+    try {
+      const { res, json } = await this.apiFetch(server, `${server.url}/api/credential`, { method: "GET", headers: this.authHeaders(server) }, 10000);
+      if (!res.ok) return [];
+      return [...new Set(arr(asObj(json)?.data).map((item) => str(asObj(item)?.integrationID)).filter((id): id is string => Boolean(id)))];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Diagnostic: which stored integrations the ACTIVE server can see (IDs only, never values). */
+  private async logServerCredentials(server: ServerHandle): Promise<void> {
+    const integrations = await this.readCredentials(server);
+    this.log(`server stored credentials=${integrations.length}${integrations.length ? ` integrations=${integrations.join(",")}` : " (none)"}`);
+  }
+
+  /** Info for the `/connect` command: server catalog + credential visibility on host and sandbox. */
+  /** Provider env var names that are non-empty inside the sandbox (values never leave it). */
+  private async readSandboxEnv(sandboxExe: string, sandboxName: string, cwd: string): Promise<string[]> {
+    const keys = ["OPENCODE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY", "GITHUB_TOKEN"];
+    const script = keys.map((key) => `[ -n "\${${key}:-}" ] && printf '%s\\n' ${key}`).join("; ");
+    const command = `${this.sandboxExeCommand(sandboxExe)} exec ${this.shellQuote(sandboxName)} bash -lc ${this.shellQuote(script)}`;
+    const result = await this.tryShell(command, cwd, 60000);
+    return result.error ? [] : result.output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  }
+
+  async getAuthInfo(projectName: string, cwd: string, sandboxExe: string | null): Promise<import("../src/types").OpenCodeAuthInfo> {
+    const server = await this.ensureServer(projectName, cwd, sandboxExe);
+    await server.ready;
+    // Same wait/settle logic as the model picker, so the dialog does not report an empty catalog
+    // while the server is still loading providers.
+    const labels = await this.listModels(projectName, cwd, sandboxExe);
+    const counts = new Map<string, number>();
+    for (const label of labels) {
+      const provider = label.split("/")[0];
+      counts.set(provider, (counts.get(provider) ?? 0) + 1);
+    }
+    const host = await this.exportHostCredentials(cwd);
+    const v1 = await this.readHostV1Auth(cwd);
+    const v1OpencodeType = v1?.opencode?.type ?? v1?.["opencode-go"]?.type;
+    const hostVersion = (await this.tryShell("opencode --version", cwd, 15000)).output.trim().split(/\r?\n/)[0];
+    let sandboxCredentials: string[] | undefined;
+    let sandboxCredentialsError: string | undefined;
+    let sandboxEnv: string[] | undefined;
+    let sandboxVersion: string | undefined;
+    if (sandboxExe && server.sandboxName) {
+      const sandbox = await this.exportSandboxCredentials(sandboxExe, server.sandboxName, cwd);
+      sandboxCredentials = sandbox.integrations.sort();
+      sandboxCredentialsError = sandbox.error;
+      sandboxEnv = (await this.readSandboxEnv(sandboxExe, server.sandboxName, cwd)).sort();
+      const versionCommand = `${this.sandboxExeCommand(sandboxExe)} exec ${this.shellQuote(server.sandboxName)} opencode --version`;
+      sandboxVersion = (await this.tryShell(versionCommand, cwd, 30000)).output.trim().split(/\r?\n/)[0];
+    }
+    return {
+      mode: sandboxExe ? "sandbox" : "local",
+      ...(server.sandboxName ? { sandboxName: server.sandboxName } : {}),
+      serverUrl: server.url,
+      models: { total: labels.length, providers: [...counts.entries()].map(([id, count]) => ({ id, count })).sort((left, right) => right.count - left.count) },
+      serverCredentials: (await this.readCredentials(server)).sort(),
+      hostCredentials: host.integrations.sort(),
+      ...(host.error ? { hostCredentialsError: host.error } : {}),
+      ...(v1 ? { hostV1Credentials: Object.keys(v1).sort() } : {}),
+      ...(v1OpencodeType ? { hostV1OpencodeType: v1OpencodeType } : {}),
+      hostEnv: Object.keys(this.shellEnv.cached() ?? {})
+        .filter((key) => /^(OPENCODE_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|GOOGLE_GENERATIVE_AI_API_KEY|GROQ_API_KEY|OPENROUTER_API_KEY|XAI_API_KEY|GITHUB_TOKEN)$/i.test(key))
+        .sort(),
+      ...(hostVersion ? { hostVersion } : {}),
+      ...(sandboxCredentials ? { sandboxCredentials } : {}),
+      ...(sandboxCredentialsError ? { sandboxCredentialsError } : {}),
+      ...(sandboxEnv ? { sandboxEnv } : {}),
+      ...(sandboxVersion ? { sandboxVersion } : {}),
+    };
+  }
+
+  /**
+   * Restart the OpenCode server for a workspace (used by `/connect` after changing shell env or
+   * sbx secrets). Re-captures the interactive shell environment, but keeps the sandbox itself.
+   */
+  async restartServer(projectName: string, cwd: string, sandboxExe: string | null): Promise<void> {
+    const mode = sandboxExe ? "sandbox" : "local";
+    const key = `${mode}::${cwd.toLowerCase()}`;
+    const server = this.servers.get(key);
+    if (server) {
+      try { server.sseAbort?.abort(); } catch { /* already gone */ }
+      try { if (!server.child.killed) server.child.kill(); } catch { /* already gone */ }
+      this.servers.delete(key);
+    }
+    this.starting.delete(key);
+    this.shellEnv.reset();
+    if (sandboxExe) {
+      // Stop the sandbox so the next `sbx run` starts it with the freshly captured environment and
+      // sbx secrets (a killed `sbx run` child can leave the in-sandbox server alive).
+      const name = this.sandboxName(cwd);
+      await this.tryShell(`${this.sandboxExeCommand(sandboxExe)} stop ${this.shellQuote(name)}`, cwd, 60000);
+    }
+    await this.ensureServer(projectName, cwd, sandboxExe);
   }
 
   private async fetchViaSandbox(server: ServerHandle, url: string, init: RequestInit | undefined, timeoutMs: number): Promise<ApiResult> {
@@ -278,7 +592,15 @@ export class ChatV2Manager extends EventEmitter {
       this.log(`discarding stale server handle mode=${mode} pid=${existing.child.pid ?? "unknown"} url=${existing.url || "(none)"}`);
       this.cleanupServer(key);
     }
+    const inFlight = this.starting.get(key);
+    if (inFlight) return inFlight;
+    const task = this.startServer(projectName, cwd, sandboxExe, mode, key)
+      .finally(() => { if (this.starting.get(key) === task) this.starting.delete(key); });
+    this.starting.set(key, task);
+    return task;
+  }
 
+  private async startServer(projectName: string, cwd: string, sandboxExe: string | null, mode: string, key: string): Promise<ServerHandle> {
     if (!this.opts.gitBashPath) throw new Error("Git Bash is not installed. Install Git for Windows to continue.");
     const args = ["serve", "--hostname", "127.0.0.1", "--port", "0"];
     const quotedArgs = args.map((argument) => this.shellQuote(argument)).join(" ");
@@ -286,8 +608,28 @@ export class ChatV2Manager extends EventEmitter {
     // Sandbox mode: `sbx run --name <name> opencode -- serve ...` creates (or restarts) a
     // dedicated sandbox for this workspace and runs the OpenCode server INSIDE it.
     const sandboxName = sandboxExe ? this.sandboxName(cwd) : undefined;
+    if (sandboxExe && sandboxName) {
+      // Host credentials are not visible inside the sandbox; bridge them before the server starts.
+      try { await this.prepareSandboxAuth(sandboxExe, sandboxName, cwd); }
+      catch (error) { this.log(`sandbox auth prep failed name=${sandboxName}: ${this.errMsg(error)}`); }
+    }
+    // Pass the OpenCode API key from the user's Git Bash into the agent session (`-e KEY` takes the
+    // value from the current environment, so the secret never appears in the command line). This
+    // is what enables OpenCode Zen/Go models in SBX when the host login is env-based rather than
+    // stored via `opencode auth login`. A 1.x host keeps that key in auth.json, so read it too.
+    let hostOpencodeKey = sandboxExe ? (this.shellEnv.cached() ?? process.env).OPENCODE_API_KEY : undefined;
+    let keySource = "Git Bash";
+    if (sandboxExe && !hostOpencodeKey) {
+      const v1Key = this.v1ApiKey(await this.readHostV1Auth(cwd));
+      if (v1Key) {
+        hostOpencodeKey = v1Key;
+        keySource = "OpenCode 1.x auth.json";
+      }
+    }
+    const sandboxEnvArgs = sandboxExe && hostOpencodeKey ? " -e OPENCODE_API_KEY" : "";
+    if (sandboxEnvArgs) this.log(`sandbox env passthrough: OPENCODE_API_KEY (from ${keySource})`);
     const command = sandboxExe && sandboxName
-      ? `${this.sandboxExeCommand(sandboxExe)} run --name ${this.shellQuote(sandboxName)} opencode -- ${quotedArgs}`
+      ? `${this.sandboxExeCommand(sandboxExe)} run --name ${this.shellQuote(sandboxName)}${sandboxEnvArgs} opencode -- ${quotedArgs}`
       : serverInner;
 
     this.log(`starting server mode=${mode} project=${projectName} cwd=${cwd} cmd=${command}`);
@@ -296,9 +638,10 @@ export class ChatV2Manager extends EventEmitter {
     // instead of leaving orphaned servers behind. Windows keeps the plain spawn (the app target).
     const posix = process.platform !== "win32";
     const launch = await this.shellEnv.launch(command, Boolean(sandboxExe));
+    const spawnEnv = hostOpencodeKey ? { ...(launch.env ?? process.env), OPENCODE_API_KEY: hostOpencodeKey } : launch.env;
     const child = spawn(this.opts.gitBashPath, launch.args, {
       cwd,
-      env: launch.env,
+      env: spawnEnv,
       windowsHide: true,
       detached: posix,
       stdio: ["pipe", "pipe", "pipe"],
@@ -355,13 +698,14 @@ export class ChatV2Manager extends EventEmitter {
           this.log(`server reported url=${resolvedUrl} pid=${child.pid ?? "unknown"} mode=${mode}`);
           void this.waitForHealthy(handle, mode).then(() => {
             this.log(`server healthy url=${resolvedUrl} pid=${child.pid ?? "unknown"} mode=${mode}`);
+            void this.logServerCredentials(handle);
             succeedReady();
             this.startSse(handle, projectName).catch((error) => this.log(`sse start failed: ${this.errMsg(error)}`));
           }).catch((error) => {
             const err = error instanceof Error ? error : new Error(String(error));
             this.log(`server health check failed url=${resolvedUrl} pid=${child.pid ?? "unknown"} mode=${mode}: ${this.errMsg(err)}`);
             failReady(err);
-            this.cleanupServer(key);
+            this.cleanupIfCurrent(key, handle);
           });
         }
       }
@@ -371,7 +715,7 @@ export class ChatV2Manager extends EventEmitter {
     child.on("error", (error) => {
       const err = error instanceof Error ? error : new Error(String(error));
       if (!resolvedUrl) failReady(new Error(`Failed to start OpenCode serve (${mode}, cwd=${cwd}): ${this.errMsg(err)}`));
-      this.cleanupServer(key);
+      this.cleanupIfCurrent(key, handle);
     });
     child.on("close", (code, signal) => {
       this.log(`server exited pid=${child.pid ?? "unknown"} mode=${mode} code=${code ?? "null"} signal=${signal ?? "null"} url=${resolvedUrl || "(none)"}`);
@@ -379,7 +723,7 @@ export class ChatV2Manager extends EventEmitter {
         const tail = recent.length ? ` Recent output: ${recent.slice(-8).join(" | ")}` : "";
         failReady(new Error(`OpenCode serve exited before becoming ready (${mode}, code ${code ?? "unknown"}, signal ${signal ?? "unknown"}, cwd=${cwd}).${tail} Check that 'opencode serve' works in this project.`));
       }
-      this.cleanupServer(key);
+      this.cleanupIfCurrent(key, handle);
     });
 
     const startupWatchdog = setTimeout(() => {
@@ -392,6 +736,11 @@ export class ChatV2Manager extends EventEmitter {
     startupWatchdog.unref?.();
     handle.child.once("close", () => clearTimeout(startupWatchdog));
     return handle;
+  }
+
+  private cleanupIfCurrent(key: string, handle: ServerHandle) {
+    // A killed/restarted child fires `close` later; it must not tear down the replacement server.
+    if (this.servers.get(key) === handle) this.cleanupServer(key);
   }
 
   private cleanupServer(key: string) {
@@ -596,7 +945,17 @@ export class ChatV2Manager extends EventEmitter {
           server.sessions.add(existingId);
           this.adapter.setTitle(projectName, existingId, str(info?.title) ?? title, num(asObj(info?.time)?.updated));
           this.adapter.setModel(projectName, existingId, mapModelRef(info?.model), false);
-          const applied = await this.applyModel(projectName, server, existingId, model);
+          let applied: ChatV2ModelRef | undefined;
+          try {
+            // Opening the chat must not fail when the selected model is unavailable on this
+            // server (e.g. SBX before its catalog settles): show the history, fail at prompt.
+            const requested = parseModelRef(model);
+            if (requested) await this.ensureModelAvailable(server, requested);
+            applied = await this.applyModel(projectName, server, existingId, model);
+          } catch (error) {
+            this.log(`session model not applied id=${existingId} url=${server.url}: ${this.errMsg(error)}`);
+            applied = mapModelRef(info?.model);
+          }
           this.log(`ensureSession reused existing session id=${existingId} url=${server.url} model=${formatModelRef(applied) ?? formatModelRef(mapModelRef(info?.model)) ?? "(unknown)"}`);
           return { id: existingId, title: str(info?.title) ?? title, model: applied };
         }
@@ -625,7 +984,11 @@ export class ChatV2Manager extends EventEmitter {
       this.adapter.setTitle(projectName, id, str(info?.title) ?? title);
       const createdModel = mapModelRef(info?.model) ?? modelRef;
       this.adapter.setModel(projectName, id, createdModel, false);
-      if (modelRef) this.appliedModels.set(`${server.key}::${id}`, formatModelRef(modelRef)!);
+      // Only treat the model as applied when the server actually kept it; otherwise the prompt
+      // path must switch explicitly (and will verify availability first).
+      if (modelRef && createdModel && createdModel.providerID === modelRef.providerID && createdModel.id === modelRef.id) {
+        this.appliedModels.set(`${server.key}::${id}`, formatModelRef(modelRef)!);
+      }
       this.log(`ensureSession created session id=${id} url=${server.url} model=${formatModelRef(createdModel) ?? "(server default)"}`);
       return { id, title: str(info?.title) ?? title, model: createdModel };
     } catch (error) {
@@ -957,6 +1320,9 @@ export class ChatV2Manager extends EventEmitter {
   ): Promise<{ userMessageId: string }> {
     const mode = sandboxExe ? "sandbox" : "local";
     const createdAt = Date.now();
+    // True only once the prompt request itself is sent. Pre-flight failures (server/model) must
+    // not be recorded as a failed turn.
+    let turnStarted = false;
 
     try {
       const server = await this.ensureServer(projectName, cwd, sandboxExe);
@@ -966,17 +1332,25 @@ export class ChatV2Manager extends EventEmitter {
         throw new Error(`OpenCode serve process is not running before prompt (${mode}, pid=${server.child.pid ?? "unknown"}, url=${server.url || "(none)"}, cwd=${cwd}).`);
       }
       server.sessions.add(sessionId);
+      // Verify the model exists on this server BEFORE starting a turn. Sandbox servers load their
+      // provider catalog asynchronously, and a switch/prompt against a not-yet-registered model
+      // fails mid-turn with "Model unavailable", leaving a failed turn in the session history.
+      const requestedModel = parseModelRef(model);
+      if (requestedModel) await this.ensureModelAvailable(server, requestedModel);
       // The model must be set on the session (the prompt body has no model field). Doing it before
       // every prompt also fixes sessions that were created earlier with the implicit default.
       const appliedModel = await this.applyModel(projectName, server, sessionId, model);
       const url = `${server.url}/api/session/${encodeURIComponent(sessionId)}/prompt`;
       this.log(`prompt start mode=${mode} pid=${server.child.pid ?? "unknown"} url=${url} sessionId=${sessionId} messageId=${messageId} chars=${text.length} model=${formatModelRef(appliedModel) ?? "(server default)"}`);
+      turnStarted = true;
       const { res, bodyText, json } = await this.apiFetch(server, url, {
         method: "POST",
         headers: this.authHeaders(server, { "content-type": "application/json" }),
         body: JSON.stringify({ id: messageId, text, resume: true }),
       }, 30000);
       if (!res.ok) {
+        // Rejected before the prompt was queued: not a failed turn.
+        turnStarted = false;
         const detail = bodyText.slice(0, 500);
         throw new Error(`Prompt request rejected by OpenCode server (${mode}, url=${url}, session=${sessionId}, status=${res.status})${detail ? `: ${detail}` : ""}`);
       }
@@ -1004,7 +1378,10 @@ export class ChatV2Manager extends EventEmitter {
       const err = error instanceof Error ? error : new Error(String(error));
       const wrapped = new Error(`Failed to send prompt to OpenCode server (${mode}, session=${sessionId}, cwd=${cwd}): ${this.errMsg(err)}`);
       const current = this.adapter.state(projectName, sessionId).status;
-      if (current !== "completed" && current !== "cancelled") {
+      if (!turnStarted) {
+        // Nothing was sent: leave the session as it was instead of storing a failed turn.
+        this.adapter.setStatus(projectName, sessionId, "idle");
+      } else if (current !== "completed" && current !== "cancelled") {
         this.adapter.setStatus(projectName, sessionId, "failed", wrapped.message);
       }
       this.log(`prompt failed ${wrapped.message}`);
@@ -1085,20 +1462,92 @@ export class ChatV2Manager extends EventEmitter {
   }
 
   /**
+   * Fetch the server's model catalog once. The server reports an empty list until its providers
+   * settle (plugins/auth load asynchronously), which is why callers poll instead of trusting one
+   * response.
+   */
+  private async readModels(server: ServerHandle): Promise<{ status: number; bodyText: string; models: Set<string> }> {
+    const { res, bodyText, json } = await this.apiFetch(server, `${server.url}/api/model`, { method: "GET", headers: this.authHeaders(server) }, 15000);
+    const models = new Set<string>();
+    for (const item of arr(asObj(json)?.data)) {
+      const model = asObj(item);
+      const providerID = str(model?.providerID);
+      // `Model.Info.id` is the identifier a session switch accepts (`Model.Ref.id`); `modelID` is
+      // the canonical family name and collapses variants (e.g. `…-pro`/`…-fast`) into one entry.
+      const id = str(model?.id) ?? str(model?.modelID);
+      if (providerID && id) models.add(`${providerID}/${id}`);
+    }
+    if (models.size) server.models = models;
+    return { status: res.status, bodyText, models };
+  }
+
+  /**
+   * Wait until the selected model exists on the ACTIVE server. Sandbox servers need several
+   * seconds to load providers/credentials, and switching to (or prompting with) a model that the
+   * catalog does not contain yet ends as `Model unavailable` in the middle of a turn. Failing
+   * here instead keeps the failed turn out of the session history.
+   */
+  private async ensureModelAvailable(server: ServerHandle, ref: ChatV2ModelRef): Promise<void> {
+    const label = formatModelRef(ref)!;
+    if (server.models?.has(label)) return;
+    const deadline = Date.now() + (server.sandboxExe ? 25000 : 12000);
+    let lastSize = -1;
+    let stableSince = Date.now();
+    while (Date.now() < deadline) {
+      const { models } = await this.readModels(server).catch(() => ({ models: new Set<string>() }));
+      if (models.has(label)) return;
+      if (models.size) {
+        // The catalog is filled incrementally (free models first, then signed-in providers), so
+        // only fail once it stopped growing and the model is still missing.
+        if (models.size !== lastSize) {
+          lastSize = models.size;
+          stableSince = Date.now();
+        } else if (Date.now() - stableSince > (server.sandboxExe ? 12000 : 4000)) {
+          break;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    const detail = server.models?.size
+      ? "The active OpenCode server does not offer this model."
+      : "The active OpenCode server did not report any models; check OpenCode authorization and the model catalog.";
+    const hint = server.sandboxExe && server.sandboxName
+      ? `Sign in inside the sandbox (sbx exec -it ${server.sandboxName} opencode auth login) or configure sbx secrets.`
+      : "Choose another model or sign in to OpenCode.";
+    throw new Error(`Model '${label}' is not available on the active OpenCode server (${server.sandboxExe ? "sandbox" : "local"}, url=${server.url}). ${detail} ${hint}`);
+  }
+
+  /**
    * Models available to the ACTIVE OpenCode server (same auth/config the server uses).
    * The string form matches the app's model setting: `providerID/modelID`.
    */
   async listModels(projectName: string, cwd: string, sandboxExe: string | null): Promise<string[]> {
     const server = await this.ensureServer(projectName, cwd, sandboxExe);
     await server.ready;
-    const { res, bodyText, json } = await this.apiFetch(server, `${server.url}/api/model`, { method: "GET", headers: this.authHeaders(server) }, 15000);
-    if (!res.ok) throw new Error(`OpenCode model list failed (HTTP ${res.status})${bodyText ? `: ${bodyText.slice(0, 300)}` : ""}`);
-    const models = new Set<string>();
-    for (const item of arr(asObj(json)?.data)) {
-      const model = asObj(item);
-      const providerID = str(model?.providerID);
-      const id = str(model?.modelID) ?? str(model?.id);
-      if (providerID && id) models.add(`${providerID}/${id}`);
+    const first = await this.readModels(server);
+    if (first.status < 200 || first.status >= 300) {
+      throw new Error(`OpenCode model list failed (HTTP ${first.status})${first.bodyText ? `: ${first.bodyText.slice(0, 300)}` : ""}`);
+    }
+    let models = first.models;
+    if (models.size && !server.sandboxExe) return [...models].sort();
+    const deadline = Date.now() + (server.sandboxExe ? 20000 : 10000);
+    let lastSize = models.size;
+    let stableSince = Date.now();
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const next = await this.readModels(server).catch(() => undefined);
+      if (!next) continue;
+      models = next.models;
+      if (!models.size) continue;
+      // In SBX the list grows while providers/credentials load, so return the settled catalog
+      // (free models alone would hide the subscribed ones in the picker).
+      if (!server.sandboxExe) break;
+      if (models.size !== lastSize) {
+        lastSize = models.size;
+        stableSince = Date.now();
+      } else if (Date.now() - stableSince > 4000) {
+        break;
+      }
     }
     return [...models].sort();
   }
