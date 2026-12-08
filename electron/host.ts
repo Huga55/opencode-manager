@@ -107,6 +107,8 @@ export class OpenCodeHost extends EventEmitter {
   private chatV2?: ChatV2Manager;
   private syncServer?: DesktopSyncServer;
   private readonly pendingPrompts = new Set<string>();
+  private readonly warmingSessions = new Set<string>();
+  private syncPublishTimer?: ReturnType<typeof setTimeout>;
   private shuttingDown = false;
   private initialized = false;
   private v2LocalIds = new Map<string, V2Target>();
@@ -377,24 +379,42 @@ export class OpenCodeHost extends EventEmitter {
         ...(cached.state.pendingPermissions.length ? { pendingPermissions: cached.state.pendingPermissions as SyncPermission[] } : {}),
       };
     }
+    // Do not block the phone snapshot on starting an OpenCode server or loading remote history.
+    // Return the metadata immediately and warm the history in the background; the phone gets a
+    // follow-up snapshot as soon as the warm load finishes.
+    this.warmV2Session(projectName, session, state);
+    return { messages: [] };
+  }
+
+  private warmV2Session(projectName: string, session: StoredSession, state: AppState): void {
+    const sandbox = state.sandbox;
+    const ocId = sessionV2Id(session, sandbox);
+    if (!ocId) return;
+    const key = `${sandbox ? "sandbox" : "local"}::${projectName}::${session.id}`;
+    if (this.warmingSessions.has(key)) return;
+    this.warmingSessions.add(key);
     const cwd = projectPath(state.workspacePath, projectName);
     const startedAt = Date.now();
-    try {
-      const snapshot = await mgr.getSnapshot(projectName, cwd, sandbox ? sandboxExecutable(state) : null, ocId);
-      this.logLine(`[sync] v2 history loaded project=${projectName} session=${session.id} messages=${snapshot.messages.length} ms=${Date.now() - startedAt}`);
-      const model = snapshot.session?.model ?? snapshot.state.model;
-      return {
-        messages: mapV2MessagesToSync(snapshot.messages),
-        status: snapshot.state.status,
-        ...(snapshot.state.lastTurn ? { lastTurn: snapshot.state.lastTurn } : {}),
-        ...(model ? { model } : {}),
-        ...(snapshot.state.pendingQuestions.length ? { pendingQuestions: snapshot.state.pendingQuestions as SyncQuestion[] } : {}),
-        ...(snapshot.state.pendingPermissions.length ? { pendingPermissions: snapshot.state.pendingPermissions as SyncPermission[] } : {}),
-      };
-    } catch (error) {
-      this.logLine(`[sync] v2 history failed project=${projectName} session=${session.id}: ${error instanceof Error ? error.message : String(error)}`);
-      return { messages: [] };
-    }
+    void this.getChatV2()
+      .getSnapshot(projectName, cwd, sandbox ? sandboxExecutable(state) : null, ocId)
+      .then((snapshot) => {
+        this.logLine(`[sync] v2 history warmed project=${projectName} session=${session.id} messages=${snapshot.messages.length} ms=${Date.now() - startedAt}`);
+        this.scheduleSyncPublish();
+      })
+      .catch((error: unknown) => {
+        this.logLine(`[sync] v2 history warm failed project=${projectName} session=${session.id}: ${error instanceof Error ? error.message : String(error)}`);
+      })
+      .finally(() => {
+        this.warmingSessions.delete(key);
+      });
+  }
+
+  private scheduleSyncPublish(): void {
+    if (this.syncPublishTimer) clearTimeout(this.syncPublishTimer);
+    this.syncPublishTimer = setTimeout(() => {
+      this.syncPublishTimer = undefined;
+      void this.publishSyncSnapshot();
+    }, 250);
   }
 
   private async buildSyncSnapshot(): Promise<SyncSnapshot> {
@@ -439,7 +459,9 @@ export class OpenCodeHost extends EventEmitter {
         return;
       case "session": {
         const status = v2RunStatusToSync(event.state.status);
-        server.publish({ ...base, status, sessionStatus: status });
+        const message = { ...base, status, sessionStatus: status };
+        if (status === "running") server.publish(message);
+        else server.publishNotification(message);
         if (status !== "running") void server.publishSnapshot();
         return;
       }
@@ -464,19 +486,19 @@ export class OpenCodeHost extends EventEmitter {
         return;
       }
       case "question":
-        server.publish({ ...base, question: event.request });
+        server.publishNotification({ ...base, question: event.request });
         return;
       case "question-resolved":
         server.publish({ ...base, questionId: event.requestId });
         return;
       case "permission":
-        server.publish({ ...base, permission: event.request });
+        server.publishNotification({ ...base, permission: event.request });
         return;
       case "permission-resolved":
         server.publish({ ...base, permissionId: event.requestId });
         return;
       case "error":
-        server.publish({ ...base, status: "error", sessionStatus: "error" });
+        server.publishNotification({ ...base, status: "error", sessionStatus: "error" });
         void server.publishSnapshot();
         return;
       default:
@@ -497,7 +519,7 @@ export class OpenCodeHost extends EventEmitter {
       if (!terminal) return;
       const status = v2RunStatusToSync(event.state.status);
       this.logLine(`[sync] unmapped terminal event project=${event.projectName} ocSession=${event.sessionId} status=${status}`);
-      server.publish({
+      server.publishNotification({
         projectName: event.projectName,
         sessionId: event.sessionId,
         sessionTitle: event.state.title ?? "Session",
@@ -509,7 +531,7 @@ export class OpenCodeHost extends EventEmitter {
     }
     if (event.type === "question" || event.type === "permission") {
       this.logLine(`[sync] unmapped ${event.type} event project=${event.projectName} ocSession=${event.sessionId}`);
-      server.publish({
+      server.publishNotification({
         projectName: event.projectName,
         sessionId: event.sessionId,
         ...(event.type === "question" ? { question: event.request } : { permission: event.request }),
@@ -869,6 +891,10 @@ export class OpenCodeHost extends EventEmitter {
   async shutdown(): Promise<void> {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
+    if (this.syncPublishTimer) {
+      clearTimeout(this.syncPublishTimer);
+      this.syncPublishTimer = undefined;
+    }
     try {
       await this.syncServer?.stop();
     } catch (error) {

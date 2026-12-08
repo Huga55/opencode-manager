@@ -118,6 +118,10 @@ type StoredDevice = {
 type PairRequest = { code?: unknown; deviceName?: unknown };
 type PairResponse = { deviceId: string; token: string };
 type RateLimit = { startedAt: number; attempts: number };
+type PendingNotification = { event: Record<string, unknown>; at: number };
+
+const MAX_PENDING_NOTIFICATIONS = 20;
+const PENDING_NOTIFICATION_TTL_MS = 24 * 60 * 60 * 1000;
 export type SyncPromptRequest = {
   requestId: string;
   projectName: string;
@@ -192,6 +196,7 @@ export class DesktopSyncServer {
   private readonly connected = new Map<string, WebSocket>();
   private readonly permissionUpdates = new Set<string>();
   private readonly attempts = new Map<string, RateLimit>();
+  private readonly pendingNotifications = new Map<string, PendingNotification[]>();
   private server: HttpsServer | undefined;
   private webSockets: WebSocketServer | undefined;
   private pairingCode: string | null = null;
@@ -303,6 +308,7 @@ export class DesktopSyncServer {
     }
     this.connected.get(deviceId)?.close(4001, "Device access revoked");
     this.connected.delete(deviceId);
+    this.pendingNotifications.delete(deviceId);
     this.publishStatus();
     return this.getStatus();
   }
@@ -337,6 +343,45 @@ export class DesktopSyncServer {
   async publishSnapshot(): Promise<void> {
     await Promise.all([...this.connected.entries()].map(([deviceId, socket]) =>
       this.sendSnapshot(socket, this.devices.get(deviceId))));
+  }
+
+  /**
+   * Terminal runs and questions are notifications: deliver them live and keep a short queue for
+   * paired phones that are offline, so reconnecting still surfaces the missed event.
+   */
+  publishNotification(event: Record<string, unknown>): void {
+    const now = Date.now();
+    const message = JSON.stringify({ type: "event", ...event });
+    for (const device of this.devices.values()) {
+      const socket = this.connected.get(device.id);
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(message);
+        continue;
+      }
+      const queue = (this.pendingNotifications.get(device.id) ?? [])
+        .filter((item) => now - item.at < PENDING_NOTIFICATION_TTL_MS)
+        // Keep only the latest terminal event per session while the phone is offline.
+        .filter((item) => !(event.status !== undefined &&
+          item.event.projectName === event.projectName &&
+          item.event.sessionId === event.sessionId &&
+          item.event.status !== undefined));
+      queue.push({ event, at: now });
+      while (queue.length > MAX_PENDING_NOTIFICATIONS) queue.shift();
+      this.pendingNotifications.set(device.id, queue);
+    }
+  }
+
+  private flushPendingNotifications(deviceId: string): void {
+    const queue = this.pendingNotifications.get(deviceId);
+    if (!queue?.length) return;
+    this.pendingNotifications.delete(deviceId);
+    const now = Date.now();
+    const socket = this.connected.get(deviceId);
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    for (const item of queue) {
+      if (now - item.at >= PENDING_NOTIFICATION_TTL_MS) continue;
+      socket.send(JSON.stringify({ type: "event", ...item.event }));
+    }
   }
 
   /** Queues a real sync event so the phone exercises its normal notification path. */
@@ -398,7 +443,7 @@ export class DesktopSyncServer {
           this.publishStatus();
         });
         webSockets.emit("connection", client, request);
-        void this.sendSnapshot(client, device);
+        void this.sendSnapshot(client, device).then(() => this.flushPendingNotifications(device.id));
         this.publishStatus();
       });
     });
