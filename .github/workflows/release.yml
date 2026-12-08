@@ -67,7 +67,11 @@ jobs:
               version="${major}.${minor}.$((10#$patch + 1))"
             fi
           fi
-          npm version "$version" --no-git-tag-version
+          # `npm version` refuses to run when the version is unchanged; a committed major bump
+          # already sets package.json to the target version.
+          if [[ "$(node -p "require('./package.json').version")" != "$version" ]]; then
+            npm version "$version" --no-git-tag-version
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - run: npm run typecheck
       - run: npm run package:win
