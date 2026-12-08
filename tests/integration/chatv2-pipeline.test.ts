@@ -78,6 +78,9 @@ test("renderer store: instant user row, no error flash, terminal status stays te
     });
     assert.ok(completed, `run never completed; statuses=${statusLog.join(" -> ")} store=${store?.state.status}`);
     assert.equal(store?.state.status, "completed");
+    assert.ok(store?.state.lastTurn, "a completed turn reports its total duration");
+    assert.equal(store?.state.lastTurn?.outcome, "completed");
+    assert.ok((store?.state.lastTurn?.durationMs ?? 0) > 0, "duration is positive");
     assert.equal(store?.state.error, undefined, "a successful run must not surface an error");
 
     const assistant = (store?.messages ?? []).filter((message) => message.role === "assistant");

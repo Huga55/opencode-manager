@@ -15,10 +15,15 @@
   },
   "include": [
     "../src/chatV2Store.ts",
+    "../src/chatV2Feed.ts",
     "../src/types.ts",
     "../electron/chatv2-events.ts",
     "../electron/chatv2.ts",
     "../electron/shell-env.ts",
+    "../electron/chatv2-cache.ts",
+    "../electron/chatv2-interactions.ts",
+    "../electron/sync-v2.ts",
+    "../electron/host.ts",
     "./**/*.test.ts"
   ]
 }

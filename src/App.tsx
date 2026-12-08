@@ -32,6 +32,8 @@ import type { AppState, ChatMessage, ChatV2Snapshot, DroppedFile, EnvironmentChe
 import type { SyncStatus } from "./types";
 import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
 import { applyV2Event, mergeV2Snapshot, v2Key as chatV2Key } from "./chatV2Store";
+import { buildV2Sections, formatDurationMs } from "./chatV2Feed";
+import { V2ActivityBlock, V2FeedMessage } from "./chatV2View";
 import QRCode from "qrcode";
 
 type OpenFile = { path: string; content: string; editable: boolean; dirty: boolean };
@@ -143,6 +145,7 @@ export default function App() {
   const [v2Busy, setV2Busy] = useState(false);
   const [v2Error, setV2Error] = useState("");
   const [v2QuestionDrafts, setV2QuestionDrafts] = useState<Record<string, string>>({});
+  const [expandedV2Activities, setExpandedV2Activities] = useState<Set<string>>(new Set());
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [terminalCommand, setTerminalCommand] = useState("");
   const [terminalEntries, setTerminalEntries] = useState<Record<string, TerminalOutput[]>>({});
@@ -180,6 +183,15 @@ export default function App() {
   const v2Key = project && session ? `${project.name}::${session.id}` : "";
   const v2Snapshot = v2Key ? v2Snapshots[v2Key] : undefined;
   const v2SessionState = v2Snapshot?.state;
+  const v2Sections = useMemo(() => buildV2Sections(v2Snapshot?.messages ?? [], language), [v2Snapshot?.messages, language]);
+  const toggleV2Activity = useCallback((key: string) => {
+    setExpandedV2Activities((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
   // A run is "active" while the prompt request itself is in flight or OpenCode reports progress.
   const v2RunActive = chatVersion === "v2"
     && (v2Busy || v2SessionState?.status === "running" || v2SessionState?.status === "starting" || v2SessionState?.status === "waiting");
@@ -187,6 +199,8 @@ export default function App() {
 
   useEffect(() => {
     window.localStorage.setItem("opencode-manager-chat-version", chatVersion);
+    // The main process routes incoming mobile prompts to the same engine the desktop uses.
+    void window.opencode.setChatVersion(chatVersion);
   }, [chatVersion]);
 
   useEffect(() => {
@@ -501,7 +515,17 @@ export default function App() {
     }
     let active = true;
     setError("");
-    void window.opencode.getModels(selectedProject).then((items) => {
+    const loadModels = async (): Promise<string[]> => {
+      if (chatVersion === "v2") {
+        try {
+          // Prefer the ACTIVE server: its auth/config decides which models actually exist.
+          const serverModels = await window.opencode.v2ListModels(selectedProject, sandbox);
+          if (serverModels.length) return serverModels;
+        } catch { /* fall back to the CLI catalog below */ }
+      }
+      return window.opencode.getModels(selectedProject);
+    };
+    void loadModels().then((items) => {
       if (active) setModels(items);
     }).catch((reason: unknown) => {
       if (active) {
@@ -510,7 +534,7 @@ export default function App() {
       }
     });
     return () => { active = false; };
-  }, [selectedProject, state?.workspacePath, language]);
+  }, [selectedProject, state?.workspacePath, language, chatVersion, sandbox]);
 
   const runAction = async (action: () => Promise<unknown>) => {
     setError("");
@@ -1558,41 +1582,24 @@ export default function App() {
               </div>
             ) : (
               <div className="messages v2-messages">
-                {v2Snapshot.messages.map((message) => (
-                  <article key={message.id} className={`message ${message.role === "user" ? "user" : "assistant"} v2-message`}>
-                    <div className="message-avatar">{message.role === "user" ? "Y" : <Terminal size={14} />}</div>
-                    <div className="message-body">
-                      <div className="message-heading">
-                        <div className="message-label">{message.role === "user" ? t("you") : message.role === "assistant" ? t("openCode") : message.role}</div>
-                        {message.role === "assistant" && (
-                          <span className={`v2-msg-status ${message.status ?? "completed"}`}>{message.status ?? "completed"}</span>
-                        )}
-                      </div>
-                      <div className="v2-parts">
-                        {message.parts.map((part) => (
-                          <div key={part.id} className={`v2-part v2-part-${part.kind} ${part.toolState ?? part.status ?? ""}`}>
-                            {part.kind === "text" && <pre className="v2-text">{part.text}</pre>}
-                            {part.kind === "reasoning" && <details className="v2-reasoning"><summary>Reasoning</summary><pre>{part.text}</pre></details>}
-                            {part.kind === "tool" && (
-                              <div className={`v2-tool-card ${part.toolState ?? "pending"}`}>
-                                <div className="v2-tool-header">
-                                  <span className="v2-tool-dot" />
-                                  <strong>{part.toolName ?? "tool"}</strong>
-                                  <span className="v2-tool-state">{part.toolState ?? part.status ?? "pending"}</span>
-                                </div>
-                                {part.input && <details className="v2-tool-detail"><summary>Input</summary><pre>{part.input}</pre></details>}
-                                {part.output && <details className="v2-tool-detail" open={part.toolState !== "completed"}><summary>Output</summary><pre>{part.output}</pre></details>}
-                                {part.error && <div className="v2-tool-error"><pre>{part.error}</pre></div>}
-                              </div>
-                            )}
-                            {(part.kind === "status" || part.kind === "step") && <div className="v2-status-part">{part.text ?? part.status}</div>}
-                            {part.kind === "error" && <div className="v2-error-part"><pre>{part.error ?? part.text}</pre></div>}
-                            {(part.kind === "file" || part.kind === "patch") && <div className="v2-file-part"><strong>{part.kind}</strong>{part.text && <pre>{part.text}</pre>}</div>}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  </article>
+                {v2Sections.map((section) => (
+                  <section key={section.key} className="v2-day">
+                    {section.label && <div className="v2-day-label">{section.label}</div>}
+                    {section.items.map((item) => (
+                      item.kind === "activity" ? (
+                        <div key={item.key} className="v2-activity-standalone">
+                          <V2ActivityBlock
+                            activity={item}
+                            isOpen={(key) => expandedV2Activities.has(key)}
+                            onToggle={toggleV2Activity}
+                            language={language}
+                          />
+                        </div>
+                      ) : (
+                        <V2FeedMessage key={item.key} item={item} language={language} />
+                      )
+                    ))}
+                  </section>
                 ))}
                 {(v2SessionState?.pendingPermissions?.length || v2SessionState?.pendingQuestions?.length) ? (
                   <div className="v2-interactions">
@@ -1668,10 +1675,22 @@ export default function App() {
                     ))}
                   </div>
                 ) : null}
+                {v2SessionState?.lastTurn && (
+                  <div className={`v2-turn-summary ${v2SessionState.lastTurn.outcome}`}>
+                    {t(
+                      v2SessionState.lastTurn.outcome === "completed"
+                        ? "turnCompletedIn"
+                        : v2SessionState.lastTurn.outcome === "failed"
+                          ? "turnFailedAfter"
+                          : "turnCancelledAfter",
+                      { duration: formatDurationMs(v2SessionState.lastTurn.durationMs) },
+                    )}
+                  </div>
+                )}
                 {v2SessionState?.status && v2SessionState.status !== "idle" && v2SessionState.status !== "completed" && (
                   <div className={`v2-session-status ${v2SessionState.status}`}>
-                    {(v2SessionState.status === "running" || v2SessionState.status === "starting" || v2SessionState.status === "waiting") && <LoaderCircle className="spin" size={12} />}
-                    {" "}Session: {v2SessionState.status}{v2SessionState.error ? ` — ${v2SessionState.error}` : ""}
+                    {(v2SessionState.status === "running" || v2SessionState.status === "starting" || v2SessionState.status === "waiting" || v2SessionState.status === "stale") && <LoaderCircle className="spin" size={12} />}
+                    {" "}Session: {v2SessionState.status === "stale" ? t("sessionRefreshing") : v2SessionState.status}{v2SessionState.error ? ` — ${v2SessionState.error}` : ""}
                   </div>
                 )}
                 {v2SessionState?.model && (

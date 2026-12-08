@@ -5,6 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { ChatV2Manager } from "../../electron/chatv2";
+import { ChatV2Cache, chatV2CacheKey } from "../../electron/chatv2-cache";
 import type { ChatV2Event, ChatV2Snapshot } from "../../src/types";
 
 /**
@@ -82,6 +83,9 @@ test("real OpenCode session: instant echo, clean completion, no duplicates", { s
     const done1 = await waitFor(manager, cwd, sessionId, (snapshot) =>
       snapshot.state.status === "completed" || snapshot.state.status === "failed" || snapshot.state.status === "cancelled", 180_000);
     assert.equal(done1.state.status, "completed", `turn 1 ended with ${done1.state.status}: ${done1.state.error ?? ""}`);
+    assert.ok(done1.state.lastTurn, "history snapshot exposes the completed turn duration");
+    assert.equal(done1.state.lastTurn?.outcome, "completed");
+    assert.ok((done1.state.lastTurn?.durationMs ?? 0) > 0);
 
     const users1 = done1.messages.filter((message) => message.role === "user");
     assert.equal(users1.filter((message) => message.id === messageId).length, 1, "the optimistic row must not be duplicated");
@@ -131,6 +135,75 @@ test("real OpenCode session: instant echo, clean completion, no duplicates", { s
   }
 });
 
+test("cached history is shown first, then replaced by the authoritative snapshot", { skip: skipReason, timeout: 180_000 }, async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "chatv2-cache-first-"));
+  const cacheDir = path.join(cwd, "chatv2-cache");
+  const manager = new ChatV2Manager({ gitBashPath: process.env.SHELL || "/bin/bash", cacheDir });
+  try {
+    const created = await manager.ensureSession(PROJECT, cwd, null, undefined, "cache test");
+    const cache = new ChatV2Cache(cacheDir);
+    await cache.save({
+      projectName: PROJECT,
+      mode: "local",
+      sessionId: created.id,
+      sessionUpdatedAt: 1234,
+      title: "Cached title",
+      messageCount: 1,
+      lastMessageId: "msg_cached",
+      messages: [{
+        id: "msg_cached",
+        sessionId: created.id,
+        role: "user",
+        status: "completed",
+        createdAt: 1000,
+        parts: [{ id: "msg_cached:text:0", messageId: "msg_cached", sessionId: created.id, kind: "text", text: "cached hello" }],
+      }],
+    });
+    assert.ok(await cache.load(chatV2CacheKey(PROJECT, "local", created.id)), "cache entry is readable");
+
+    const snapshots: ChatV2Snapshot[] = [];
+    manager.on("event", (event: ChatV2Event) => {
+      if (event.type === "snapshot") snapshots.push(event.snapshot);
+    });
+    const authoritative = await manager.getSnapshot(PROJECT, cwd, null, created.id);
+
+    assert.ok(snapshots.length >= 2, `expected cache + authoritative snapshots, got ${snapshots.length}`);
+    assert.equal(snapshots[0].state.status, "stale");
+    assert.equal(snapshots[0].messages[0]?.id, "msg_cached");
+    assert.equal(snapshots[0].session?.title, "Cached title");
+    assert.equal(snapshots.at(-1)?.state.status, authoritative.state.status);
+    assert.notEqual(authoritative.state.status, "stale", "the authoritative snapshot must not stay stale");
+  } finally {
+    manager.shutdown();
+    await sleep(500);
+    await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test("deleting a session removes it in OpenCode and clears the history cache", { skip: skipReason, timeout: 180_000 }, async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "chatv2-delete-"));
+  const cacheDir = path.join(cwd, "chatv2-cache");
+  const manager = new ChatV2Manager({ gitBashPath: process.env.SHELL || "/bin/bash", cacheDir });
+  try {
+    const created = await manager.ensureSession(PROJECT, cwd, null, undefined, "delete test");
+    await manager.getSnapshot(PROJECT, cwd, null, created.id);
+    const cache = new ChatV2Cache(cacheDir);
+    const key = chatV2CacheKey(PROJECT, "local", created.id);
+    assert.ok(await cache.load(key), "history cache exists before deletion");
+
+    await manager.deleteSession(PROJECT, cwd, null, created.id);
+    assert.equal(await cache.load(key), undefined, "cache is removed with the session");
+
+    // OpenCode no longer has the session: reusing the id must create a different one.
+    const recreated = await manager.ensureSession(PROJECT, cwd, null, created.id, "delete test");
+    assert.notEqual(recreated.id, created.id);
+  } finally {
+    manager.shutdown();
+    await sleep(500);
+    await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
 test("Chat v2 pins the selected OpenCode model instead of the server default", { skip: skipReason, timeout: 180_000 }, async () => {
   const cwd = await mkdtemp(path.join(tmpdir(), "chatv2-model-"));
   const manager = new ChatV2Manager({
@@ -155,6 +228,12 @@ test("Chat v2 pins the selected OpenCode model instead of the server default", {
     const after = await manager.getSnapshot(PROJECT, cwd, null, created.id);
     assert.equal(after.session?.model?.id, "deepseek-v4.1-flash-free");
     assert.equal(after.state.model?.id, "deepseek-v4.1-flash-free");
+
+    // The model catalog comes from the active server (empty here is possible when its catalog
+    // fetch is blocked; the renderer falls back to `opencode models`).
+    const models = await manager.listModels(PROJECT, cwd, null);
+    assert.ok(Array.isArray(models));
+    assert.ok(models.every((model) => model.includes("/")));
   } finally {
     manager.shutdown();
     await sleep(500);

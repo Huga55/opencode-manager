@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld("opencode", {
   chooseSandboxExecutable: () => ipcRenderer.invoke("sandbox:choose-executable"),
   setWorkspace: (path: string) => ipcRenderer.invoke("workspace:set", path),
   setSandbox: (sandbox: boolean) => ipcRenderer.invoke("app:set-sandbox", sandbox),
+  setChatVersion: (version: "legacy" | "v2") => ipcRenderer.invoke("app:set-chat-version", version),
   createProject: (name: string) => ipcRenderer.invoke("project:create", name),
   openProject: (name: string) => ipcRenderer.invoke("project:open", name),
   createSession: (project: string) => ipcRenderer.invoke("session:create", project),
@@ -44,6 +45,8 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("opencode:v2:ensure-session", project, sessionId, sandbox),
   v2GetSnapshot: (project: string, sessionId: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:get-snapshot", project, sessionId, sandbox),
+  v2ListModels: (project: string, sandbox: boolean) =>
+    ipcRenderer.invoke("opencode:v2:models", project, sandbox),
   v2SendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:prompt", project, sessionId, prompt, sandbox),
   v2Interrupt: (project: string, sessionId: string, sandbox: boolean) =>

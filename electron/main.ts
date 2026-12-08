@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Notification, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, shell, Tray } from "electron";
 import { autoUpdater } from "electron-updater";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -6,9 +6,23 @@ import { constants, existsSync } from "node:fs";
 import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { DesktopSyncServer, type SyncPromptRequest, type SyncSnapshot, type SyncStatus } from "./sync";
-import { ChatV2Manager, type V2Event } from "./chatv2";
+import type { SyncStatus } from "./sync";
+import type { V2Event } from "./chatv2";
 import { ShellEnvResolver } from "./shell-env";
+import {
+  DEFAULT_MODEL,
+  OpenCodeHost,
+  projectPath,
+  requireProjectSession,
+  sandboxExecutable,
+  sessionV2Id,
+  setSessionV2Id,
+  withDefaultModel,
+  type AppState,
+  type StoredMessage,
+  type StoredSession,
+  type StoredProject,
+} from "./host";
 
 declare const __UPDATE_REPOSITORY__: string;
 
@@ -28,18 +42,6 @@ type RawPromptOutput = {
   stdoutTruncated: boolean;
   stderrTruncated: boolean;
 };
-type StoredMessage = {
-  id?: string;
-  role: "user" | "assistant";
-  content: string;
-  sourceDevice?: string;
-  rawOutputAvailable?: boolean;
-  status?: "running" | "completed" | "cancelled" | "error";
-  progress?: ChatProgress;
-  startedAt?: number;
-  durationMs?: number;
-  activities?: ChatActivity[];
-};
 type PromptOutput = {
   projectName: string;
   sessionId: string;
@@ -55,30 +57,9 @@ type PromptOutput = {
   durationMs?: number;
 };
 type PromptOutputUpdate = Omit<PromptOutput, "projectName" | "sessionId" | "sessionTitle" | "messageId" | "sourceDevice">;
-type StoredSession = {
-  id: string;
-  opencodeId?: string;
-  sandboxOpencodeId?: string;
-  opencodeV2Id?: string;
-  sandboxOpencodeV2Id?: string;
-  title: string;
-  updatedAt: number;
-  messages: StoredMessage[];
-};
-type StoredProject = { name: string; model: string; sessions: StoredSession[]; activeSessionId: string };
-type AppState = {
-  workspacePath: string;
-  projects: StoredProject[];
-  workspaceProjects: Record<string, StoredProject[]>;
-  sandbox: boolean;
-  sandboxPath: string;
-  syncEnabled: boolean;
-};
 type FileEntry = { name: string; path: string; directory: boolean };
 type JsonObject = Record<string, unknown>;
 
-const DEFAULT_MODEL = "opencode/big-pickle";
-const statePath = path.join(app.getPath("userData"), "state.json");
 const rawOutputDirectory = path.join(app.getPath("userData"), "raw-output");
 const maxRawOutputBytesPerStream = 5 * 1024 * 1024;
 const gitBashCandidates = [
@@ -97,136 +78,25 @@ const children = new Map<string, ChildProcess>();
 const cancelledPrompts = new Set<string>();
 const activePromptSessions = new Set<string>();
 let mainWindow: BrowserWindow | undefined;
-let syncServer: DesktopSyncServer | undefined;
-let chatV2: ChatV2Manager | undefined;
+let tray: Tray | undefined;
+let quitting = false;
+let readyToQuit = false;
+let trayReady = false;
+let shutdownStarted = false;
 
-function buildSandboxExe(state: AppState): string {
-  return sandboxExecutable(state);
+let host: OpenCodeHost | undefined;
+function getHost(): OpenCodeHost {
+  if (!host) throw new Error("OpenCode host is not ready.");
+  return host;
 }
-
-/**
- * OpenCode session ID -> app session cache. Chat v2 events arrive at a high rate during
- * streaming; resolving each one through `loadState()` (disk read) both added latency and could
- * reorder events, so the mapping is cached and events are forwarded through a single queue.
- *
- * The key is the OpenCode session ID alone: it is globally unique, while the project name that
- * arrives with an event is only the hint of the server it came from (two app projects can share
- * one workspace/server).
- */
-type V2Target = { projectName: string; sessionId: string };
-const v2LocalIds = new Map<string, V2Target>();
-
-function rememberV2SessionId(projectName: string, ocSessionId: string, localSessionId: string) {
-  v2LocalIds.set(ocSessionId, { projectName, sessionId: localSessionId });
-}
-
-async function resolveLocalSession(projectName: string, ocSessionId: string): Promise<V2Target | null> {
-  const cached = v2LocalIds.get(ocSessionId);
-  if (cached) return cached;
-  const state = await loadState();
-  // Prefer the hinted project, but fall back to a global search so an event cannot be lost just
-  // because several app projects point at the same workspace directory.
-  const hinted = state.projects.find((p) => p.name === projectName);
-  const owners = hinted ? [hinted, ...state.projects.filter((p) => p !== hinted)] : state.projects;
-  for (const project of owners) {
-    const match = project.sessions.find((s) => s.opencodeV2Id === ocSessionId || s.sandboxOpencodeV2Id === ocSessionId);
-    if (!match) continue;
-    const target = { projectName: project.name, sessionId: match.id };
-    v2LocalIds.set(ocSessionId, target);
-    return target;
-  }
-  return null;
-}
-
-function mapV2EventToLocalIds(event: V2Event, target: V2Target): V2Event {
-  const localId = target.sessionId;
-  if (event.type === "snapshot") {
-    const snapshot = event.snapshot;
-    return {
-      ...event,
-      projectName: target.projectName,
-      sessionId: localId,
-      snapshot: {
-        ...snapshot,
-        projectName: target.projectName,
-        sessionId: localId,
-        state: { ...snapshot.state, sessionId: localId },
-        messages: snapshot.messages.map((message) => ({
-          ...message,
-          sessionId: localId,
-          parts: (message.parts || []).map((part) => ({ ...part, sessionId: localId })),
-        })),
-      },
-    };
-  }
-  if (event.type === "message-upsert") {
-    return {
-      ...event,
-      projectName: target.projectName,
-      sessionId: localId,
-      message: { ...event.message, sessionId: localId, parts: (event.message.parts || []).map((part) => ({ ...part, sessionId: localId })) },
-    };
-  }
-  return { ...event, projectName: target.projectName, sessionId: localId } as V2Event;
-}
-
-/** Preserve event order end-to-end: OpenCode event -> (async id mapping) -> renderer. */
-let v2ForwardQueue: Promise<void> = Promise.resolve();
-
-function getChatV2(): ChatV2Manager {
-  if (!chatV2) {
-    chatV2 = new ChatV2Manager({
-      gitBashPath,
-      log: (m) => console.log(m),
-    });
-    chatV2.on("event", (event: V2Event) => {
-      v2ForwardQueue = v2ForwardQueue
-        .then(async () => {
-          const target = await resolveLocalSession(event.projectName, event.sessionId);
-          const mapped = target ? mapV2EventToLocalIds(event, target) : event;
-          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("opencode:v2:event", mapped);
-        })
-        .catch((error: unknown) => {
-          console.error(`[chatv2] failed to forward ${event.type} event: ${error instanceof Error ? error.message : String(error)}`);
-        });
-    });
-  }
-  return chatV2;
-}
+const loadState = (): Promise<AppState> => getHost().loadState();
+const saveState = (state: AppState): Promise<void> => getHost().saveState(state);
+const publishSyncSnapshot = (): void => getHost().publishSyncSnapshot();
 
 
-function withDefaultModel(projects: StoredProject[]): StoredProject[] {
-  return projects.map((project) => ({
-    ...project,
-    model: project.model || DEFAULT_MODEL,
-  }));
-}
 
-async function loadState(): Promise<AppState> {
-  try {
-    const state = JSON.parse(await readFile(statePath, "utf8")) as Partial<AppState>;
-    return {
-      workspacePath: typeof state.workspacePath === "string" ? state.workspacePath : "",
-      projects: Array.isArray(state.projects) ? withDefaultModel(state.projects) : [],
-      workspaceProjects: state.workspaceProjects && typeof state.workspaceProjects === "object"
-        ? state.workspaceProjects
-        : {},
-      sandbox: state.sandbox === true,
-      sandboxPath: typeof state.sandboxPath === "string" ? state.sandboxPath : "",
-      syncEnabled: state.syncEnabled === true,
-    };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    return { workspacePath: "", projects: [], workspaceProjects: {}, sandbox: false, sandboxPath: "", syncEnabled: false };
-  }
-}
 
-async function saveState(state: AppState): Promise<void> {
-  await mkdir(path.dirname(statePath), { recursive: true });
-  const temporaryPath = `${statePath}.${randomUUID()}.tmp`;
-  await writeFile(temporaryPath, JSON.stringify(state, null, 2), "utf8");
-  await rename(temporaryPath, statePath);
-}
+
 
 function rawOutputFilePath(messageId: string): string {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(messageId)) {
@@ -266,34 +136,6 @@ async function removeRawOutput(messageId: string): Promise<void> {
   }
 }
 
-async function getSyncSnapshot(): Promise<SyncSnapshot> {
-  const state = await loadState();
-  return {
-    projects: state.projects.map((project) => ({
-      name: project.name,
-      activeSessionId: project.activeSessionId,
-      sessions: project.sessions.map((session) => ({
-        id: session.id,
-        title: session.title,
-        updatedAt: session.updatedAt,
-        messages: session.messages.slice(-100).map((message) => ({
-          ...message,
-          content: message.content.length > 40_000 ? message.content.slice(-40_000) : message.content,
-          activities: message.activities?.slice(-100),
-        })),
-      })),
-    })),
-  };
-}
-
-function getSyncServer(): DesktopSyncServer {
-  if (!syncServer) throw new Error("Desktop sync is not ready.");
-  return syncServer;
-}
-
-function publishSyncSnapshot(): void {
-  void syncServer?.publishSnapshot();
-}
 
 function sendTerminalOutput(
   projectName: string,
@@ -377,12 +219,11 @@ function toGitBashPath(value: string): string {
   return resolved.replace(/\\/g, "/");
 }
 
-function sandboxExecutable(state: AppState): string {
-  return state.sandboxPath ? quoteShell(toGitBashPath(state.sandboxPath)) : "sbx";
-}
 
 function sandboxCommand(state: AppState): string {
-  return `${sandboxExecutable(state)} run`;
+  // The executable may be an absolute Windows path (`C:\…\sbx.exe`). Git Bash treats backslashes
+  // as escapes, so it must be quoted or the path collapses to `C:Users…sbx.exe` (code 127).
+  return `${quoteShell(sandboxExecutable(state))} run`;
 }
 
 function asObject(value: unknown): JsonObject | null {
@@ -410,12 +251,6 @@ function summarizeInput(value: unknown): string | undefined {
   return summary.length > 240 ? `${summary.slice(0, 237)}…` : summary || undefined;
 }
 
-function projectPath(workspacePath: string, name: string): string {
-  const root = path.resolve(workspacePath);
-  const target = path.resolve(root, name);
-  if (path.dirname(target) !== root) throw new Error("Invalid project name.");
-  return target;
-}
 
 function safeFilePath(root: string, relativePath: string): string {
   const target = path.resolve(root, relativePath);
@@ -470,21 +305,58 @@ function createWindow(): void {
     void shell.openExternal(url);
     return { action: "deny" };
   });
+  mainWindow.on("close", (event) => {
+    if (quitting || !trayReady) return;
+    event.preventDefault();
+    mainWindow?.hide();
+  });
+}
+
+function showMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) createWindow();
+  if (!mainWindow) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function createTray(): void {
+  if (tray) return;
+  try {
+    const iconPath = path.join(__dirname, "../../assets/app-icon.ico");
+    const image = nativeImage.createFromPath(iconPath);
+    tray = new Tray(image.isEmpty() ? nativeImage.createEmpty() : image.resize({ width: 16, height: 16 }));
+  } catch (error) {
+    console.error(`[tray] could not create tray: ${error instanceof Error ? error.message : String(error)}`);
+    return;
+  }
+  trayReady = true;
+  tray.setToolTip("OpenCode Manager");
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: "Open", click: () => showMainWindow() },
+    { type: "separator" },
+    { label: "Quit", click: () => app.quit() },
+  ]));
+  tray.on("double-click", () => showMainWindow());
+}
+
+async function shutdownAll(): Promise<void> {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+  for (const [key, child] of children) {
+    try { child.kill(); } catch { /* already gone */ }
+    children.delete(key);
+  }
+  await host?.shutdown();
 }
 
 app.whenReady().then(async () => {
-  syncServer = new DesktopSyncServer(
-    app.getPath("userData"),
-    getSyncSnapshot,
-    (status: SyncStatus) => {
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("sync:status", status);
-    },
-    async (_deviceId: string, request: SyncPromptRequest) => {
-      const state = await loadState();
-      const project = state.projects.find((item) => item.name === request.projectName);
-      if (!project?.sessions.some((session) => session.id === request.sessionId)) {
-        throw new Error("Select a valid project session.");
-      }
+  host = new OpenCodeHost({
+    userDataPath: app.getPath("userData"),
+    gitBashPath,
+    log: (message) => console.log(message),
+    onLegacyPrompt: async (request) => {
+      const state = await getHost().loadState();
       if (children.has(request.sessionId)) throw new Error("Stop the running session before sending another prompt.");
       const window = mainWindow;
       if (!window || window.isDestroyed()) throw new Error("The desktop app is not ready.");
@@ -497,23 +369,19 @@ app.whenReady().then(async () => {
         request.deviceName,
       );
     },
-  );
-  await syncServer.load();
-  const state = await loadState();
-  let syncRestoreError: string | undefined;
-  if (state.syncEnabled) {
-    try {
-      await syncServer.start(false);
-    } catch (error) {
-      syncRestoreError = error instanceof Error ? error.message : String(error);
-    }
-  }
+  });
+  host.on("v2-event", (event: V2Event) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("opencode:v2:event", event);
+  });
+  host.on("sync-status", (status: SyncStatus) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("sync:status", status);
+  });
+  const { syncError } = await host.initialize();
   createWindow();
-  const restoreError = syncRestoreError;
-  const window = mainWindow;
-  if (restoreError && window) {
-    window.once("ready-to-show", () => {
-      dialog.showErrorBox("Mobile sharing could not be restored", restoreError);
+  createTray();
+  if (syncError && mainWindow) {
+    mainWindow.once("ready-to-show", () => {
+      dialog.showErrorBox("Mobile sharing could not be restored", syncError);
     });
   }
   autoUpdater.on("update-available", (info) => {
@@ -546,45 +414,31 @@ app.whenReady().then(async () => {
 });
 
 app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") app.quit();
+  // With a tray, closing the window only hides it: the host, OpenCode server and sync stay alive.
+  // Without a tray (e.g. a headless display), keep the previous behaviour and quit.
+  if (!trayReady) app.quit();
 });
 
-app.on("before-quit", () => {
-  void syncServer?.stop();
-  chatV2?.shutdown();
+app.on("before-quit", (event) => {
+  if (readyToQuit) return;
+  event.preventDefault();
+  if (quitting) return;
+  quitting = true;
+  void shutdownAll().finally(() => {
+    readyToQuit = true;
+    app.quit();
+  });
 });
 
-ipcMain.handle("sync:get-status", () => getSyncServer().getStatus());
-ipcMain.handle("sync:start", async () => {
-  const state = await loadState();
-  const previous = state.syncEnabled;
-  state.syncEnabled = true;
-  await saveState(state);
-  try {
-    return await getSyncServer().start();
-  } catch (error) {
-    state.syncEnabled = previous;
-    await saveState(state);
-    throw error;
-  }
-});
-ipcMain.handle("sync:refresh-code", () => getSyncServer().refreshPairingCode());
-ipcMain.handle("sync:stop", async () => {
-  const state = await loadState();
-  const previous = state.syncEnabled;
-  state.syncEnabled = false;
-  await saveState(state);
-  try {
-    return await getSyncServer().stop();
-  } catch (error) {
-    state.syncEnabled = previous;
-    await saveState(state);
-    throw error;
-  }
-});
-ipcMain.handle("sync:revoke-device", (_event, deviceId: string) => getSyncServer().revokeDevice(deviceId));
+app.on("activate", () => showMainWindow());
+
+ipcMain.handle("sync:get-status", () => getHost().getSyncStatus());
+ipcMain.handle("sync:start", () => getHost().startSync());
+ipcMain.handle("sync:refresh-code", () => getHost().refreshPairingCode());
+ipcMain.handle("sync:stop", () => getHost().stopSync());
+ipcMain.handle("sync:revoke-device", (_event, deviceId: string) => getHost().revokeDevice(deviceId));
 ipcMain.handle("sync:set-device-prompt-permission", (_event, deviceId: string, allowed: boolean) =>
-  getSyncServer().setDevicePromptPermission(deviceId, allowed));
+  getHost().setDevicePromptPermission(deviceId, allowed));
 
 ipcMain.handle("app:get-state", async () => {
   const state = await loadState();
@@ -633,6 +487,11 @@ ipcMain.handle("workspace:set", async (_event, directory: string) => {
   await saveState(state);
   publishSyncSnapshot();
   return resolved;
+});
+
+ipcMain.handle("app:set-chat-version", async (_event, version: string) => {
+  // The phone switches to the new history source immediately (no window dependency).
+  getHost().setChatVersion(version === "v2" ? "v2" : "legacy");
 });
 
 ipcMain.handle("app:set-sandbox", async (_event, sandbox: boolean) => {
@@ -734,7 +593,9 @@ ipcMain.handle("session:delete", async (_event, projectName: string, sessionId: 
   const sessionIndex = project?.sessions.findIndex((session) => session.id === sessionId) ?? -1;
   if (!project || sessionIndex < 0) throw new Error("Session not found.");
   if (children.has(sessionId)) throw new Error("Stop the running session before deleting it.");
-  for (const message of project.sessions[sessionIndex].messages) {
+  const session = project.sessions[sessionIndex];
+  await getHost().deleteV2Session(projectName, sessionId, state.sandbox);
+  for (const message of session.messages) {
     if (message.id && message.rawOutputAvailable) await removeRawOutput(message.id);
   }
   project.sessions.splice(sessionIndex, 1);
@@ -1040,7 +901,7 @@ async function runPromptInternal(
       ...output,
     };
     sendOutput(event);
-    syncServer?.publish(event);
+    getHost().publishSyncEvent(event);
     if (
       output.status &&
       Notification.isSupported() &&
@@ -1447,151 +1308,25 @@ ipcMain.handle("app:check-updates", async () => {
 
 ipcMain.handle("app:install-update", () => autoUpdater.quitAndInstall());
 
-function requireProjectSession(state: AppState, projectName: string, sessionId: string) {
-  const project = state.projects.find((item) => item.name === projectName);
-  const session = project?.sessions.find((item) => item.id === sessionId);
-  if (!project || !session) throw new Error("Select a valid project session.");
-  if (!state.workspacePath) throw new Error("Choose a projects folder first.");
-  const cwd = projectPath(state.workspacePath, projectName);
-  return { project, session, cwd };
-}
 
-function sessionV2Id(session: StoredSession, sandbox: boolean): string | undefined {
-  return sandbox ? session.sandboxOpencodeV2Id : session.opencodeV2Id;
-}
-function setSessionV2Id(session: StoredSession, sandbox: boolean, id: string) {
-  if (sandbox) session.sandboxOpencodeV2Id = id; else session.opencodeV2Id = id;
-}
 
-ipcMain.handle("opencode:v2:ensure-session", async (_event, projectName: string, sessionId: string, sandbox: boolean) => {
-  const state = await loadState();
-  const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
-  const mgr = getChatV2();
-  const sbx = sandbox ? buildSandboxExe(state) : null;
-  const ensured = await mgr.ensureSession(projectName, cwd, sbx, sessionV2Id(session, sandbox), session.title !== "New session" ? session.title : undefined, project.model);
-  setSessionV2Id(session, sandbox, ensured.id);
-  rememberV2SessionId(projectName, ensured.id, session.id);
-  if (ensured.title && session.title === "New session") session.title = ensured.title;
-  await saveState(state);
-  publishSyncSnapshot();
-  return { opencodeSessionId: ensured.id, title: session.title };
-});
+ipcMain.handle("opencode:v2:ensure-session", async (_event, projectName: string, sessionId: string, sandbox: boolean) =>
+  getHost().ensureV2Session(projectName, sessionId, sandbox));
 
-ipcMain.handle("opencode:v2:get-snapshot", async (_event, projectName: string, sessionId: string, sandbox: boolean) => {
-  const state = await loadState();
-  const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
-  const mgr = getChatV2();
-  const sbx = sandbox ? buildSandboxExe(state) : null;
-  let ocId = sessionV2Id(session, sandbox);
-  if (!ocId) {
-    // Prepare the OpenCode session while the user is still typing (and start the server), so the
-    // first prompt renders instantly instead of waiting for a cold start. A session with no
-    // messages is indistinguishable from "nothing sent yet" in the mirror.
-    try {
-      const ensured = await mgr.ensureSession(projectName, cwd, sbx, undefined, session.title !== "New session" ? session.title : undefined, project.model);
-      ocId = ensured.id;
-      setSessionV2Id(session, sandbox, ensured.id);
-      await saveState(state);
-    } catch (error) {
-      console.log(`[chatv2] snapshot pre-create session failed project=${projectName} localSession=${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
-      return { projectName, sessionId, session: { id: sessionId, title: session.title, updatedAt: session.updatedAt }, messages: [], state: { sessionId, status: "idle", pendingPermissions: [], pendingQuestions: [] } };
-    }
-  }
-  rememberV2SessionId(projectName, ocId, session.id);
-  const snap = await mgr.getSnapshot(projectName, cwd, sbx, ocId);
-  return {
-    ...snap,
-    sessionId,
-    session: {
-      id: sessionId,
-      title: snap.session?.title ?? session.title,
-      updatedAt: snap.session?.updatedAt ?? session.updatedAt,
-      ...(snap.session?.model ? { model: snap.session.model } : {}),
-    },
-    messages: snap.messages.map((m: any) => ({ ...m, sessionId, parts: (m.parts || []).map((p: any) => ({ ...p, sessionId })) })),
-    state: { ...snap.state, sessionId },
-  };
-});
+ipcMain.handle("opencode:v2:get-snapshot", async (_event, projectName: string, sessionId: string, sandbox: boolean) =>
+  getHost().getV2Snapshot(projectName, sessionId, sandbox));
 
-ipcMain.handle("opencode:v2:prompt", async (_event, projectName: string, sessionId: string, prompt: string, sandbox: boolean) => {
-  const state = await loadState();
-  const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
-  const mgr = getChatV2();
-  const sbx = sandbox ? buildSandboxExe(state) : null;
-  const mode = sandbox ? "sandbox" : "local";
-  let ocId = sessionV2Id(session, sandbox);
-  console.log(`[chatv2] ipc prompt start project=${projectName} localSession=${sessionId} mode=${mode} cwd=${cwd} existingOcSession=${ocId ?? "(none)"} model=${project.model} promptChars=${prompt.length}`);
+ipcMain.handle("opencode:v2:models", async (_event, projectName: string, sandbox: boolean) =>
+  getHost().listV2Models(projectName, sandbox));
 
-  const ensure = async (existing?: string) => {
-    const ensured = await mgr.ensureSession(projectName, cwd, sbx, existing, session.title !== "New session" ? session.title : undefined, project.model);
-    console.log(`[chatv2] ipc prompt ensured session project=${projectName} localSession=${sessionId} mode=${mode} ocSession=${ensured.id}`);
-    setSessionV2Id(session, sandbox, ensured.id);
-    rememberV2SessionId(projectName, ensured.id, session.id);
-    ocId = ensured.id;
-    if (session.title === "New session") session.title = prompt.slice(0, 48) || "New session";
-    session.updatedAt = Date.now();
-    await saveState(state);
-    publishSyncSnapshot();
-    return ensured.id;
-  };
+ipcMain.handle("opencode:v2:prompt", async (_event, projectName: string, sessionId: string, prompt: string, sandbox: boolean) =>
+  getHost().promptV2(projectName, sessionId, prompt, sandbox));
 
-  try {
-    if (!ocId) await ensure();
-    else rememberV2SessionId(projectName, ocId, session.id);
+ipcMain.handle("opencode:v2:interrupt", async (_event, projectName: string, sessionId: string, sandbox: boolean) =>
+  getHost().interruptV2(projectName, sessionId, sandbox));
 
-    // Render the user's own message immediately, before the prompt POST. The message carries
-    // the client-supplied OpenCode message ID, so the row OpenCode later confirms is the row
-    // already on screen.
-    let messageId = mgr.beginPrompt(projectName, ocId!, prompt);
-    let result;
-    try {
-      result = await mgr.prompt(projectName, cwd, sbx, ocId!, prompt, messageId, project.model);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (!/status=404/.test(message)) throw error;
-      // The stored OpenCode session no longer exists on the server: create a fresh one and retry.
-      console.log(`[chatv2] ipc prompt stale session, recreating project=${projectName} localSession=${sessionId} mode=${mode} ocSession=${ocId}`);
-      mgr.dropPrompt(projectName, ocId!, messageId);
-      setSessionV2Id(session, sandbox, "");
-      await ensure(undefined);
-      messageId = mgr.beginPrompt(projectName, ocId!, prompt);
-      result = await mgr.prompt(projectName, cwd, sbx, ocId!, prompt, messageId, project.model);
-    }
-    // Events arrive over SSE; history snapshot can be re-fetched on reconnect/selection.
-    return { opencodeSessionId: ocId!, userMessageId: result.userMessageId };
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    console.error(`[chatv2] ipc prompt failed project=${projectName} localSession=${sessionId} mode=${mode} cwd=${cwd}: ${msg}`);
-    throw new Error(`Chat v2 prompt failed (${mode}, project=${projectName}, session=${sessionId}): ${msg}`);
-  }
-});
+ipcMain.handle("opencode:v2:reply-permission", async (_event, projectName: string, sessionId: string, requestId: string, reply: "once" | "always" | "reject", sandbox: boolean) =>
+  getHost().replyPermissionV2(projectName, sessionId, requestId, reply, sandbox));
 
-ipcMain.handle("opencode:v2:interrupt", async (_event, projectName: string, sessionId: string, sandbox: boolean) => {
-  const state = await loadState();
-  const { session, cwd } = requireProjectSession(state, projectName, sessionId);
-  const ocId = sessionV2Id(session, sandbox);
-  if (!ocId) return;
-  rememberV2SessionId(projectName, ocId, session.id);
-  const sbx = sandbox ? buildSandboxExe(state) : null;
-  await getChatV2().interrupt(projectName, cwd, sbx, ocId);
-});
-
-ipcMain.handle("opencode:v2:reply-permission", async (_event, projectName: string, sessionId: string, requestId: string, reply: "once" | "always" | "reject", sandbox: boolean) => {
-  const state = await loadState();
-  const { session, cwd } = requireProjectSession(state, projectName, sessionId);
-  const ocId = sessionV2Id(session, sandbox);
-  if (!ocId) throw new Error("No OpenCode session for this chat.");
-  rememberV2SessionId(projectName, ocId, session.id);
-  const sbx = sandbox ? buildSandboxExe(state) : null;
-  await getChatV2().replyPermission(projectName, cwd, sbx, ocId, requestId, reply);
-});
-
-ipcMain.handle("opencode:v2:reply-question", async (_event, projectName: string, sessionId: string, questionId: string, answer: unknown, sandbox: boolean) => {
-  const state = await loadState();
-  const { session, cwd } = requireProjectSession(state, projectName, sessionId);
-  const ocId = sessionV2Id(session, sandbox);
-  if (!ocId) throw new Error("No OpenCode session for this chat.");
-  rememberV2SessionId(projectName, ocId, session.id);
-  const sbx = sandbox ? buildSandboxExe(state) : null;
-  await getChatV2().replyQuestion(projectName, cwd, sbx, ocId, questionId, answer);
-});
+ipcMain.handle("opencode:v2:reply-question", async (_event, projectName: string, sessionId: string, questionId: string, answer: unknown, sandbox: boolean) =>
+  getHost().replyQuestionV2(projectName, sessionId, questionId, answer, sandbox));

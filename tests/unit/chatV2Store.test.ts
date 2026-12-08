@@ -114,6 +114,95 @@ test("merging into an empty store just adopts the snapshot", () => {
   assert.equal(mergeV2Snapshot(blank, snapshot).state.status, "completed");
 });
 
+test("a cache snapshot cannot overwrite fresher live text (cache-first race)", () => {
+  const live = apply([
+    {
+      type: "message-upsert",
+      projectName: PROJECT,
+      sessionId: SESSION,
+      message: {
+        id: "msg_race",
+        sessionId: SESSION,
+        role: "assistant",
+        status: "streaming",
+        createdAt: 100,
+        parts: [part("msg_race:text:0", "msg_race", "fresh live text")],
+      },
+    },
+    { type: "session", projectName: PROJECT, sessionId: SESSION, state: { ...emptySessionState(SESSION), status: "running" } },
+  ]);
+  const cached: ChatV2Snapshot = {
+    projectName: PROJECT,
+    sessionId: SESSION,
+    state: { ...emptySessionState(SESSION), status: "stale" },
+    messages: [{
+      id: "msg_race",
+      sessionId: SESSION,
+      role: "assistant",
+      status: "completed",
+      createdAt: 100,
+      parts: [part("msg_race:text:0", "msg_race", "old cached text")],
+    }],
+  };
+  const merged = applyV2Event(live, { type: "snapshot", projectName: PROJECT, sessionId: SESSION, source: "cache", snapshot: cached });
+  assert.equal(merged.messages[0].parts[0].text, "fresh live text", "live text must win over an older cache snapshot");
+  assert.equal(merged.state.status, "running", "live run status must not regress to stale");
+});
+
+test("a server snapshot stays authoritative and replaces cached/live content", () => {
+  const live = apply([
+    {
+      type: "message-upsert",
+      projectName: PROJECT,
+      sessionId: SESSION,
+      message: {
+        id: "msg_server",
+        sessionId: SESSION,
+        role: "assistant",
+        status: "streaming",
+        createdAt: 100,
+        parts: [part("msg_server:text:0", "msg_server", "local optimistic")],
+      },
+    },
+  ]);
+  const authoritative: ChatV2Snapshot = {
+    projectName: PROJECT,
+    sessionId: SESSION,
+    state: { ...emptySessionState(SESSION), status: "completed" },
+    messages: [{
+      id: "msg_server",
+      sessionId: SESSION,
+      role: "assistant",
+      status: "completed",
+      createdAt: 100,
+      parts: [part("msg_server:text:0", "msg_server", "server truth")],
+    }],
+  };
+  const applied = applyV2Event(live, { type: "snapshot", projectName: PROJECT, sessionId: SESSION, source: "server", snapshot: authoritative });
+  assert.equal(applied.messages[0].parts[0].text, "server truth");
+  assert.equal(applied.state.status, "completed");
+});
+
+test("reapplying a server snapshot does not duplicate rows", () => {
+  const snapshot: ChatV2Snapshot = {
+    projectName: PROJECT,
+    sessionId: SESSION,
+    state: { ...emptySessionState(SESSION), status: "completed" },
+    messages: [{
+      id: "msg_repeat",
+      sessionId: SESSION,
+      role: "assistant",
+      status: "completed",
+      createdAt: 100,
+      parts: [part("msg_repeat:text:0", "msg_repeat", "answer")],
+    }],
+  };
+  const first = applyV2Event(undefined, { type: "snapshot", projectName: PROJECT, sessionId: SESSION, source: "server", snapshot });
+  const second = applyV2Event(first, { type: "snapshot", projectName: PROJECT, sessionId: SESSION, source: "server", snapshot });
+  assert.equal(second.messages.length, 1);
+  assert.equal(second.messages[0].parts.length, 1);
+});
+
 test("permission and question events move the session into needs-input and back", () => {
   const withPermission = apply([
     { type: "permission", projectName: PROJECT, sessionId: SESSION, request: { id: "perm_1", sessionId: SESSION, action: "bash", resources: ["ls"] } },

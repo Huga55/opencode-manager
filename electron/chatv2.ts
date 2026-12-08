@@ -23,6 +23,8 @@ import {
   type Json,
 } from "./chatv2-events";
 import { ShellEnvResolver } from "./shell-env";
+import { ChatV2Cache, chatV2CacheKey } from "./chatv2-cache";
+import { reconcilePending } from "./chatv2-interactions";
 
 export type { ChatV2Event as V2Event, ChatV2Snapshot as V2Snapshot, ChatV2SessionState as V2SessionState, ChatV2Message as V2Message, ChatV2Part as V2Part, ChatV2ModelRef as V2ModelRef } from "../src/types";
 export type V2RunStatus = ChatV2RunStatus;
@@ -69,11 +71,18 @@ export class ChatV2Manager extends EventEmitter {
   private ensuring = new Map<string, Promise<{ id: string; title?: string }>>();
   /** Last model applied per `<server>::<session>`, so a prompt does not re-switch every time. */
   private appliedModels = new Map<string, string>();
+  /** Sessions whose history has been loaded from OpenCode in this process (adapter is fresh). */
+  private historyLoaded = new Set<string>();
+  /** Consecutive authoritative empty lists, so one transient empty response cannot hide a card. */
+  private emptyFormStreak = new Map<string, number>();
+  private emptyPermissionStreak = new Map<string, number>();
   private adapter: V2EventAdapter;
   private shellEnv: ShellEnvResolver;
+  private cache?: ChatV2Cache;
 
   constructor(private opts: {
     gitBashPath: string | undefined;
+    cacheDir?: string;
     log?: (msg: string) => void;
     now?: () => number;
   }) {
@@ -86,6 +95,9 @@ export class ChatV2Manager extends EventEmitter {
     // Use the user's real Git Bash environment (not just the login profile) so proxies, PATH and
     // provider variables match what works in their terminal.
     this.shellEnv = new ShellEnvResolver({ bashPath: opts.gitBashPath, log: (message) => this.log(message) });
+    if (opts.cacheDir) {
+      this.cache = new ChatV2Cache(opts.cacheDir, { log: (message) => this.log(`cache: ${message}`) });
+    }
   }
 
   private log(msg: string) { this.opts.log?.(`[chatv2] ${msg.replace(/^\[chatv2\]\s*/, "")}`); }
@@ -128,6 +140,16 @@ export class ChatV2Manager extends EventEmitter {
   }
 
   /**
+   * The `sbx` executable is either a bare command name or an absolute Windows path chosen in the
+   * app (`C:\Users\…\sbx.exe`). Commands are executed by Git Bash, which treats backslashes as
+   * escape characters, so an unquoted path collapses to `C:Users…sbx.exe` (bash: command not
+   * found, exit 127). Always quote it: the whole path (including spaces) is then passed verbatim.
+   */
+  private sandboxExeCommand(exe: string): string {
+    return this.shellQuote(exe);
+  }
+
+  /**
    * Deterministic sbx sandbox name per workspace. We own this sandbox for Chat v2 so the
    * OpenCode server and all HTTP/SSE probes run in the SAME microVM (same localhost).
    */
@@ -145,7 +167,7 @@ export class ChatV2Manager extends EventEmitter {
   private sandboxExecCommand(server: { sandboxExe: string | null; sandboxName?: string }, inner: string): string {
     if (!server.sandboxExe) throw new Error("Missing sandbox command for sandbox transport.");
     if (!server.sandboxName) throw new Error("Missing sandbox name for sandbox transport.");
-    return `${server.sandboxExe} exec ${this.shellQuote(server.sandboxName)} bash -lc ${this.shellQuote(inner)}`;
+    return `${this.sandboxExeCommand(server.sandboxExe)} exec ${this.shellQuote(server.sandboxName)} bash -lc ${this.shellQuote(inner)}`;
   }
 
   private async fetchViaSandbox(server: ServerHandle, url: string, init: RequestInit | undefined, timeoutMs: number): Promise<ApiResult> {
@@ -265,7 +287,7 @@ export class ChatV2Manager extends EventEmitter {
     // dedicated sandbox for this workspace and runs the OpenCode server INSIDE it.
     const sandboxName = sandboxExe ? this.sandboxName(cwd) : undefined;
     const command = sandboxExe && sandboxName
-      ? `${sandboxExe} run --name ${this.shellQuote(sandboxName)} opencode -- ${quotedArgs}`
+      ? `${this.sandboxExeCommand(sandboxExe)} run --name ${this.shellQuote(sandboxName)} opencode -- ${quotedArgs}`
       : serverInner;
 
     this.log(`starting server mode=${mode} project=${projectName} cwd=${cwd} cmd=${command}`);
@@ -376,6 +398,9 @@ export class ChatV2Manager extends EventEmitter {
     const server = this.servers.get(key);
     if (!server) return;
     this.servers.delete(key);
+    this.historyLoaded.clear();
+    this.emptyFormStreak.clear();
+    this.emptyPermissionStreak.clear();
     for (const mapKey of [...this.appliedModels.keys()]) {
       if (mapKey.startsWith(`${key}::`)) this.appliedModels.delete(mapKey);
     }
@@ -388,7 +413,7 @@ export class ChatV2Manager extends EventEmitter {
     // Stop the managed sandbox so we do not leave the in-sandbox OpenCode server running
     // after the host-side `sbx exec` child is gone. `sbx exec` will restart it on demand.
     if (server.sandboxExe && server.sandboxName && this.opts.gitBashPath) {
-      const command = `${server.sandboxExe} stop ${this.shellQuote(server.sandboxName)}`;
+      const command = `${this.sandboxExeCommand(server.sandboxExe)} stop ${this.shellQuote(server.sandboxName)}`;
       this.log(`stopping sandbox name=${server.sandboxName} cmd=${command}`);
       try {
         const launch = this.shellEnv.launchSync(command, true);
@@ -651,8 +676,55 @@ export class ChatV2Manager extends EventEmitter {
     }
   }
 
+  /** Messages currently known for a session (no network round-trip). */
+  cachedSession(projectName: string, sessionId: string): { messages: ChatV2Message[]; state: ChatV2SessionState } | undefined {
+    const messages = this.adapter.sessionMessages(sessionId);
+    if (!messages.length) return undefined;
+    return { messages, state: this.adapter.stateSnapshot(projectName, sessionId) };
+  }
+
+  /** True when the adapter holds a full history snapshot for the session (kept fresh by SSE). */
+  hasHistory(projectName: string, sessionId: string): boolean {
+    return this.historyLoaded.has(`${projectName}::${sessionId}`);
+  }
+
   async getSnapshot(projectName: string, cwd: string, sandboxExe: string | null, sessionId: string): Promise<ChatV2Snapshot> {
     const mode = sandboxExe ? "sandbox" : "local";
+    const cacheKey = chatV2CacheKey(projectName, mode, sessionId);
+
+    // Cache-first display: show the locally cached history immediately (marked `stale`), then
+    // replace it with the authoritative OpenCode snapshot below. Never wait for the server/VM to
+    // start when a valid cache exists.
+    if (this.cache) {
+      const cached = await this.cache.load(cacheKey);
+      if (cached?.messages.length) {
+        this.log(`snapshot cache hit mode=${mode} sessionId=${sessionId} messages=${cached.messages.length} ageMs=${Date.now() - cached.savedAt}`);
+        this.emit("event", {
+          type: "snapshot",
+          projectName,
+          sessionId,
+          source: "cache",
+          snapshot: {
+            projectName,
+            sessionId,
+            session: { id: sessionId, title: cached.title, updatedAt: cached.sessionUpdatedAt, ...(cached.model ? { model: cached.model } : {}) },
+            messages: cached.messages,
+            state: {
+              sessionId,
+              status: "stale",
+              title: cached.title,
+              updatedAt: cached.sessionUpdatedAt,
+              ...(cached.model ? { model: cached.model } : {}),
+              pendingPermissions: [],
+              pendingQuestions: [],
+            },
+          },
+        });
+      } else {
+        this.log(`snapshot cache miss mode=${mode} sessionId=${sessionId}`);
+      }
+    }
+
     const server = await this.ensureServer(projectName, cwd, sandboxExe);
     await server.ready;
     server.sessions.add(sessionId);
@@ -670,6 +742,8 @@ export class ChatV2Manager extends EventEmitter {
     const messages: ChatV2Message[] = [];
     let cursor: string | undefined;
     let guard = 0;
+    let historyOk = false;
+    let historyComplete = true;
     while (guard++ < 20) {
       const query = new URLSearchParams();
       query.set("limit", "200");
@@ -677,7 +751,8 @@ export class ChatV2Manager extends EventEmitter {
       if (cursor) query.set("cursor", cursor);
       try {
         const { res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(sessionId)}/message?${query.toString()}`, { method: "GET", headers: this.authHeaders(server) }, 15000);
-        if (!res.ok) { this.log(`snapshot messages page failed status=${res.status} sessionId=${sessionId}`); break; }
+        if (!res.ok) { historyComplete = false; this.log(`snapshot messages page failed status=${res.status} sessionId=${sessionId}`); break; }
+        historyOk = true;
         const body = asObj(json);
         for (const item of arr(body?.data)) {
           const mapped = mapMessageInfo(asObj(item) ?? {}, { sessionId, onUnhandled: (kind) => this.log(`unhandled type=${kind} sessionId=${sessionId}`) });
@@ -690,10 +765,13 @@ export class ChatV2Manager extends EventEmitter {
         if (!next) break;
         cursor = next;
       } catch (error) {
+        historyComplete = false;
         this.log(`snapshot messages error sessionId=${sessionId}: ${this.errMsg(error)}`);
         break;
       }
     }
+    // Authoritative history only (no optimistic/local rows): this is what the cache may store.
+    const historyMessages = messages.length ? [...messages] : [];
 
     // Locally accepted user messages that history does not contain yet (sent just now) are read
     // *after* every network round-trip (see below) so a prompt sent while this snapshot was in
@@ -719,9 +797,12 @@ export class ChatV2Manager extends EventEmitter {
           if (!id) continue;
           questions.push({ id, sessionID: sessionId, title: str(form.title) ?? "Question", fields: form.fields, metadata: asObj(form.metadata) ?? undefined });
         }
-        this.adapter.replacePendingQuestions(projectName, sessionId, questions);
+        const stateKey = `${projectName}::${sessionId}`;
+        const reconciled = reconcilePending(this.adapter.state(projectName, sessionId).pendingQuestions, questions, this.emptyFormStreak.get(stateKey) ?? 0);
+        this.emptyFormStreak.set(stateKey, reconciled.emptyStreak);
+        this.adapter.replacePendingQuestions(projectName, sessionId, reconciled.items);
       }
-    } catch { /* endpoint shape may vary */ }
+    } catch { /* endpoint shape may vary; keep the visible card */ }
     // best-effort refresh of pending permissions
     try {
       const { res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(sessionId)}/permission`, { method: "GET", headers: this.authHeaders(server) }, 10000);
@@ -735,9 +816,12 @@ export class ChatV2Manager extends EventEmitter {
           if (!id) continue;
           permissions.push({ id, sessionId, action: str(permission.action) ?? "permission", resources: arr(permission.resources).map(String), message: str(permission.message), metadata: asObj(permission.metadata) ?? undefined });
         }
-        this.adapter.replacePendingPermissions(projectName, sessionId, permissions);
+        const stateKey = `${projectName}::${sessionId}`;
+        const reconciled = reconcilePending(this.adapter.state(projectName, sessionId).pendingPermissions, permissions, this.emptyPermissionStreak.get(stateKey) ?? 0);
+        this.emptyPermissionStreak.set(stateKey, reconciled.emptyStreak);
+        this.adapter.replacePendingPermissions(projectName, sessionId, reconciled.items);
       }
-    } catch { /* */ }
+    } catch { /* keep the visible card */ }
 
     // Derive the run status from authoritative server state, never from "an assistant message
     // exists". `/api/session/active` is the live signal; `outcome` is the terminal outcome.
@@ -758,6 +842,7 @@ export class ChatV2Manager extends EventEmitter {
     const hasPending = state.pendingPermissions.length > 0 || state.pendingQuestions.length > 0;
     const running = active ? active.has(sessionId) : (busyAt !== undefined && (idleAt === undefined || busyAt > idleAt));
     const reconciled = this.adapter.seedSnapshot(projectName, sessionId, messages);
+    if (historyOk) this.historyLoaded.add(`${projectName}::${sessionId}`);
     const hasStreaming = reconciled.some((message) => message.role === "assistant" && message.status === "streaming");
     let status: ChatV2RunStatus;
     if (running) status = "running";
@@ -775,6 +860,20 @@ export class ChatV2Manager extends EventEmitter {
       status,
       error: status === "failed" ? (str(asObj(sessionInfo?.error)?.message) ?? state.error) : undefined,
     };
+    // Whole-turn duration from OpenCode timestamps: the triggering user message and the turn's
+    // idle marker (`time.idle` / idle message). Never derived from the final assistant message.
+    const turnIdleAt = num(asObj(sessionInfo?.time)?.idle);
+    const lastUser = [...historyMessages].reverse().find((message) => message.role === "user");
+    if (!running && status !== "starting" && outcome && turnIdleAt !== undefined && lastUser?.createdAt !== undefined) {
+      nextState.lastTurn = {
+        startedAt: lastUser.createdAt,
+        endedAt: turnIdleAt,
+        durationMs: Math.max(0, turnIdleAt - lastUser.createdAt),
+        outcome: outcome === "failed" ? "failed" : outcome === "interrupted" ? "cancelled" : "completed",
+      };
+    } else if (running || status === "starting") {
+      nextState.lastTurn = undefined;
+    }
     // The adapter now holds the reconciled timeline (history + live overlay).
     Object.assign(this.adapter.state(projectName, sessionId), nextState);
 
@@ -790,7 +889,21 @@ export class ChatV2Manager extends EventEmitter {
       messages: reconciled,
       state: nextState,
     };
-    this.emit("event", { type: "snapshot", projectName, sessionId, snapshot } satisfies ChatV2Event);
+    // Persist only the authoritative history; statuses/questions/permissions are never cached.
+    if (this.cache && historyOk && historyComplete) {
+      await this.cache.save({
+        projectName,
+        mode,
+        sessionId,
+        sessionUpdatedAt: num(asObj(sessionInfo?.time)?.updated) ?? nextState.updatedAt,
+        title: snapshot.session?.title,
+        model: nextState.model,
+        messageCount: historyMessages.length,
+        lastMessageId: historyMessages.at(-1)?.id,
+        messages: historyMessages,
+      }).catch((error) => this.log(`cache write failed sessionId=${sessionId}: ${this.errMsg(error)}`));
+    }
+    this.emit("event", { type: "snapshot", projectName, sessionId, source: "server", snapshot } satisfies ChatV2Event);
     return snapshot;
   }
 
@@ -805,6 +918,8 @@ export class ChatV2Manager extends EventEmitter {
   beginPrompt(projectName: string, sessionId: string, text: string): string {
     const messageId = `msg_${randomUUID().replace(/-/g, "")}`;
     const createdAt = Date.now();
+    // A new user task: the previous run's duration must not linger in the UI.
+    this.adapter.resetTurn(projectName, sessionId);
     this.adapter.addLocalUserMessage(projectName, sessionId, {
       id: messageId,
       sessionId,
@@ -916,6 +1031,76 @@ export class ChatV2Manager extends EventEmitter {
     } catch (error) {
       throw new Error(`Failed to interrupt OpenCode session (${mode}, url=${url}, session=${sessionId}): ${this.errMsg(error)}`);
     }
+  }
+
+  /**
+   * Delete a session in OpenCode and drop every local trace (adapter state, cache, model cache).
+   * A running session is interrupted first and given a short grace period; if OpenCode still
+   * refuses the delete, the error is surfaced and the local record is left untouched.
+   */
+  async deleteSession(projectName: string, cwd: string, sandboxExe: string | null, sessionId: string): Promise<void> {
+    const mode = sandboxExe ? "sandbox" : "local";
+    const server = await this.ensureServer(projectName, cwd, sandboxExe);
+    await server.ready;
+    const url = `${server.url}/api/session/${encodeURIComponent(sessionId)}`;
+    this.log(`delete session start mode=${mode} sessionId=${sessionId}`);
+    try {
+      const active = await this.fetchActiveSessions(server);
+      const state = this.adapter.state(projectName, sessionId);
+      const running = active
+        ? active.has(sessionId)
+        : state.status === "running" || state.status === "starting" || state.status === "waiting" || state.status === "needs-input";
+      if (running) {
+        this.log(`delete session interrupt first sessionId=${sessionId}`);
+        await this.apiFetch(server, `${url}/interrupt`, { method: "POST", headers: this.authHeaders(server) }, 10000)
+          .catch((error) => this.log(`delete session interrupt failed: ${this.errMsg(error)}`));
+        for (let attempt = 0; attempt < 10; attempt++) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          const current = await this.fetchActiveSessions(server);
+          if (!current || !current.has(sessionId)) break;
+        }
+      }
+      const { res, bodyText } = await this.apiFetch(server, url, { method: "DELETE", headers: this.authHeaders(server) }, 15000);
+      if (!res.ok && res.status !== 404) {
+        throw new Error(`HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 300)}` : ""}`);
+      }
+    } catch (error) {
+      throw new Error(`Failed to delete OpenCode session (${mode}, url=${url}, session=${sessionId}): ${this.errMsg(error)}`);
+    }
+    // OpenCode is gone (or already gone): drop local state and every cache entry for this session.
+    this.adapter.resetSession(projectName, sessionId);
+    this.historyLoaded.delete(`${projectName}::${sessionId}`);
+    this.emptyFormStreak.delete(`${projectName}::${sessionId}`);
+    this.emptyPermissionStreak.delete(`${projectName}::${sessionId}`);
+    for (const mapKey of [...this.appliedModels.keys()]) {
+      if (mapKey.endsWith(`::${sessionId}`)) this.appliedModels.delete(mapKey);
+    }
+    await this.cache?.removeKey(chatV2CacheKey(projectName, mode, sessionId));
+    this.log(`delete session done mode=${mode} sessionId=${sessionId}`);
+  }
+
+  /** Drop a cached history entry (used when a session is deleted in either mode). */
+  async clearCache(projectName: string, mode: "local" | "sandbox", sessionId: string): Promise<void> {
+    await this.cache?.removeKey(chatV2CacheKey(projectName, mode, sessionId));
+  }
+
+  /**
+   * Models available to the ACTIVE OpenCode server (same auth/config the server uses).
+   * The string form matches the app's model setting: `providerID/modelID`.
+   */
+  async listModels(projectName: string, cwd: string, sandboxExe: string | null): Promise<string[]> {
+    const server = await this.ensureServer(projectName, cwd, sandboxExe);
+    await server.ready;
+    const { res, bodyText, json } = await this.apiFetch(server, `${server.url}/api/model`, { method: "GET", headers: this.authHeaders(server) }, 15000);
+    if (!res.ok) throw new Error(`OpenCode model list failed (HTTP ${res.status})${bodyText ? `: ${bodyText.slice(0, 300)}` : ""}`);
+    const models = new Set<string>();
+    for (const item of arr(asObj(json)?.data)) {
+      const model = asObj(item);
+      const providerID = str(model?.providerID);
+      const id = str(model?.modelID) ?? str(model?.id);
+      if (providerID && id) models.add(`${providerID}/${id}`);
+    }
+    return [...models].sort();
   }
 
   async replyPermission(projectName: string, cwd: string, sandboxExe: string | null, sessionId: string, requestId: string, reply: "once" | "always" | "reject"): Promise<void> {

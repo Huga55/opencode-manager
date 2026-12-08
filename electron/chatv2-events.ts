@@ -9,6 +9,7 @@ import type {
   ChatV2QuestionRequest,
   ChatV2RunStatus,
   ChatV2SessionState,
+  ChatV2TurnOutcome,
 } from "../src/types";
 
 /**
@@ -231,6 +232,8 @@ export class V2EventAdapter {
   private localEcho = new Map<string, ChatV2Message>();
   /** Sessions with an `execution.started` that has not reached a terminal execution event yet. */
   private executing = new Set<string>();
+  /** Earliest server timestamp of the current user turn, per session. */
+  private turnStarts = new Map<string, number>();
   private seenEvents = new Set<string>();
   private unhandled = new Set<string>();
   private shells = new Map<string, ShellRef>();
@@ -318,6 +321,42 @@ export class V2EventAdapter {
     }
   }
 
+  /** A new user task begins: drop the previous turn duration, stop tracking the old start. */
+  resetTurn(projectName: string, sessionId: string): void {
+    const state = this.state(projectName, sessionId);
+    state.lastTurn = undefined;
+    this.turnStarts.delete(this.sessionKey(projectName, sessionId));
+  }
+
+  /**
+   * Remember the earliest OpenCode/server timestamp for the current turn.
+   * Terminal states are never reopened, so a late prompt confirmation cannot erase a finished
+   * duration or restart the clock.
+   */
+  noteTurnStart(projectName: string, sessionId: string, at?: number): void {
+    const status = this.state(projectName, sessionId).status;
+    if (status === "completed" || status === "failed" || status === "cancelled") return;
+    const key = this.sessionKey(projectName, sessionId);
+    const timestamp = at ?? this.now();
+    const existing = this.turnStarts.get(key);
+    if (existing === undefined || timestamp < existing) this.turnStarts.set(key, timestamp);
+  }
+
+  /** The current user task reached a terminal state: store the whole-turn duration. */
+  finishTurn(projectName: string, sessionId: string, outcome: ChatV2TurnOutcome, at?: number): void {
+    const key = this.sessionKey(projectName, sessionId);
+    const startedAt = this.turnStarts.get(key);
+    this.turnStarts.delete(key);
+    if (startedAt === undefined) return;
+    const endedAt = at ?? this.now();
+    this.state(projectName, sessionId).lastTurn = {
+      startedAt,
+      endedAt,
+      durationMs: Math.max(0, endedAt - startedAt),
+      outcome,
+    };
+  }
+
   /** Mark in-flight assistant messages as finished when the execution reaches a terminal state. */
   private finalizeMessages(projectName: string, sessionId: string, status: ChatV2RunStatus): void {
     if (!TERMINAL_STATUSES.includes(status)) return;
@@ -350,6 +389,13 @@ export class V2EventAdapter {
   // ---------------------------------------------------------------------------------------
   // Messages and parts
   // ---------------------------------------------------------------------------------------
+
+  /** Messages currently known for a session (no network), used by desktop sync. */
+  sessionMessages(sessionId: string): ChatV2Message[] {
+    return [...this.messages.values()]
+      .filter((message) => message.sessionId === sessionId)
+      .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+  }
 
   /**
    * Seed the live accumulator from an authoritative history snapshot.
@@ -387,11 +433,23 @@ export class V2EventAdapter {
       for (const part of streamed ?? []) {
         const index = parts.findIndex((item) => item.id === part.id);
         if (index < 0) parts.push({ ...part, sessionId, messageId: message.id });
-        else parts[index] = { ...parts[index], ...definedFields(part), sessionId, messageId: message.id };
+        else {
+          // Keep OpenCode's authoritative creation time from history: live parts were timestamped
+          // on the client when the event arrived, which must not override the server timestamp.
+          parts[index] = {
+            ...parts[index],
+            ...definedFields(part),
+            createdAt: parts[index].createdAt ?? part.createdAt,
+            updatedAt: parts[index].updatedAt ?? part.updatedAt,
+            sessionId,
+            messageId: message.id,
+          };
+        }
       }
       return {
         ...message,
         ...definedFields(prior ?? {}),
+        createdAt: message.createdAt ?? prior?.createdAt,
         status: preferredStatus(prior?.status, message.status),
         parts,
       };
@@ -445,6 +503,8 @@ export class V2EventAdapter {
       ? { ...existing, ...base, parts: base.parts.length ? base.parts : existing.parts }
       : base;
     this.updateMessage(projectName, { ...merged, sessionId, status: preferredStatus(existing?.status, status) });
+    // The server's message timestamp is the real start of the user task.
+    this.noteTurnStart(projectName, sessionId, merged.createdAt);
   }
 
   dropLocalUserMessage(projectName: string, sessionId: string, messageId: string) {
@@ -625,22 +685,26 @@ export class V2EventAdapter {
     // ---- Execution lifecycle -------------------------------------------------------------
     if (type === "session.execution.started") {
       this.executing.add(this.sessionKey(projectName, sessionId));
+      this.noteTurnStart(projectName, sessionId, num(obj.created));
       this.setStatus(projectName, sessionId, "running");
       return;
     }
     if (type === "session.execution.succeeded") {
       this.executing.delete(this.sessionKey(projectName, sessionId));
+      this.finishTurn(projectName, sessionId, "completed", num(obj.created));
       this.setStatus(projectName, sessionId, "completed");
       return;
     }
     if (type === "session.execution.failed") {
       this.executing.delete(this.sessionKey(projectName, sessionId));
+      this.finishTurn(projectName, sessionId, "failed", num(obj.created));
       const message = str(asObj(payload.error)?.message) ?? str(payload.error) ?? "Execution failed";
       this.setStatus(projectName, sessionId, "failed", message);
       return;
     }
     if (type === "session.execution.interrupted") {
       this.executing.delete(this.sessionKey(projectName, sessionId));
+      this.finishTurn(projectName, sessionId, "cancelled", num(obj.created));
       this.setStatus(projectName, sessionId, "cancelled");
       return;
     }
@@ -648,6 +712,7 @@ export class V2EventAdapter {
     // an execution is still marked active, so a spurious mid-turn idle cannot end the run.
     if (type === "session.idle") {
       if (!this.executing.has(this.sessionKey(projectName, sessionId))) {
+        this.finishTurn(projectName, sessionId, "completed", num(obj.created));
         this.setStatus(projectName, sessionId, "completed");
       }
       return;
@@ -1054,6 +1119,7 @@ export class V2EventAdapter {
     for (const [key, message] of this.messages) if (message.sessionId === sessionId) this.messages.delete(key);
     for (const [key, message] of this.localEcho) if (message.sessionId === sessionId) this.localEcho.delete(key);
     this.executing.delete(sessionKey);
+    this.turnStarts.delete(sessionKey);
     this.states.delete(sessionKey);
   }
 }

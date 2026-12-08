@@ -14,8 +14,8 @@ function createAdapter() {
     emit: (event) => events.push(event),
     now: () => ++clock,
   });
-  const send = (type: string, data: Record<string, unknown>, id = `evt_${events.length}_${type}`) =>
-    adapter.handleRaw(PROJECT, { id, type, data: { sessionID: SESSION, ...data } });
+  const send = (type: string, data: Record<string, unknown>, id = `evt_${events.length}_${type}`, createdAt?: number) =>
+    adapter.handleRaw(PROJECT, { id, type, ...(createdAt !== undefined ? { created: createdAt } : {}), data: { sessionID: SESSION, ...data } });
   const lastPart = (partId: string): ChatV2Part | undefined => {
     for (let index = events.length - 1; index >= 0; index--) {
       const event = events[index];
@@ -136,6 +136,54 @@ test("a late execution-finished event cannot leave a message streaming", () => {
     .at(-1);
   // The status is monotonic: a trailing delta may add text but cannot downgrade `completed`.
   assert.equal(message?.message.status, "completed");
+});
+
+test("turn duration covers the whole run, not a single assistant message", () => {
+  const { adapter, send } = createAdapter();
+  send("session.execution.started", {}, "turn_e1", 1000);
+  send("session.text.started", { assistantMessageID: "msg_turn", ordinal: 0 }, "turn_e2", 1100);
+  send("session.text.delta", { assistantMessageID: "msg_turn", ordinal: 0, delta: "hi" }, "turn_e3", 2000);
+  send("session.execution.succeeded", {}, "turn_e4", 3500);
+  assert.deepEqual(adapter.stateSnapshot(PROJECT, SESSION).lastTurn, {
+    startedAt: 1000,
+    endedAt: 3500,
+    durationMs: 2500,
+    outcome: "completed",
+  });
+  // A replayed terminal event must not restart or extend the finished turn.
+  send("session.execution.succeeded", {}, "turn_e5", 9000);
+  assert.equal(adapter.stateSnapshot(PROJECT, SESSION).lastTurn?.durationMs, 2500);
+});
+
+test("failed and interrupted runs record their outcome and duration", () => {
+  const failed = createAdapter();
+  failed.send("session.execution.started", {}, "fail_e1", 500);
+  failed.send("session.execution.failed", { error: "boom" }, "fail_e2", 1700);
+  assert.deepEqual(failed.adapter.stateSnapshot(PROJECT, SESSION).lastTurn, {
+    startedAt: 500,
+    endedAt: 1700,
+    durationMs: 1200,
+    outcome: "failed",
+  });
+
+  const cancelled = createAdapter();
+  cancelled.send("session.execution.started", {}, "int_e1", 2000);
+  cancelled.send("session.execution.interrupted", {}, "int_e2", 2200);
+  assert.deepEqual(cancelled.adapter.stateSnapshot(PROJECT, SESSION).lastTurn, {
+    startedAt: 2000,
+    endedAt: 2200,
+    durationMs: 200,
+    outcome: "cancelled",
+  });
+});
+
+test("a new prompt clears the previous turn duration", () => {
+  const { adapter, send } = createAdapter();
+  send("session.execution.started", {}, "reset_e1", 1000);
+  send("session.execution.succeeded", {}, "reset_e2", 2000);
+  assert.ok(adapter.stateSnapshot(PROJECT, SESSION).lastTurn);
+  adapter.resetTurn(PROJECT, SESSION);
+  assert.equal(adapter.stateSnapshot(PROJECT, SESSION).lastTurn, undefined);
 });
 
 test("permission requests keep the run in needs-input until answered", () => {

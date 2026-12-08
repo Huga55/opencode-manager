@@ -130,6 +130,14 @@ export type ChatV2QuestionRequest = {
   metadata?: Record<string, unknown>;
 };
 
+export type ChatV2TurnOutcome = "completed" | "failed" | "cancelled";
+export type ChatV2TurnSummary = {
+  startedAt: number;
+  endedAt: number;
+  durationMs: number;
+  outcome: ChatV2TurnOutcome;
+};
+
 export type ChatV2SessionState = {
   sessionId: string;
   status: ChatV2RunStatus;
@@ -139,6 +147,8 @@ export type ChatV2SessionState = {
   activeMessageId?: string;
   /** Model the OpenCode session is actually configured with (mirrors the TUI model indicator). */
   model?: ChatV2ModelRef;
+  /** Duration of the last completed user task (one prompt run, not one assistant message). */
+  lastTurn?: ChatV2TurnSummary;
   pendingPermissions: ChatV2PermissionRequest[];
   pendingQuestions: ChatV2QuestionRequest[];
 };
@@ -152,7 +162,7 @@ export type ChatV2Snapshot = {
 };
 
 export type ChatV2Event =
-  | { type: "snapshot"; projectName: string; sessionId: string; snapshot: ChatV2Snapshot }
+  | { type: "snapshot"; projectName: string; sessionId: string; source?: "cache" | "server"; snapshot: ChatV2Snapshot }
   | { type: "session"; projectName: string; sessionId: string; state: ChatV2SessionState }
   | { type: "message-upsert"; projectName: string; sessionId: string; message: ChatV2Message }
   | { type: "message-remove"; projectName: string; sessionId: string; messageId: string }
@@ -169,6 +179,8 @@ export type OpenCodeBridge = {
   chooseSandboxExecutable: () => Promise<string | null>;
   setWorkspace: (path: string) => Promise<string>;
   setSandbox: (sandbox: boolean) => Promise<void>;
+  /** Reports the active chat mode to the main process (mobile prompts follow it). */
+  setChatVersion: (version: "legacy" | "v2") => Promise<void>;
   createProject: (name: string) => Promise<Project>;
   openProject: (name: string) => Promise<Project>;
   createSession: (project: string) => Promise<Session>;
@@ -190,6 +202,7 @@ export type OpenCodeBridge = {
   cancelPrompt: (sessionId: string) => Promise<void>;
   v2EnsureSession: (project: string, sessionId: string, sandbox: boolean) => Promise<{ opencodeSessionId: string; title: string }>;
   v2GetSnapshot: (project: string, sessionId: string, sandbox: boolean) => Promise<ChatV2Snapshot>;
+  v2ListModels: (project: string, sandbox: boolean) => Promise<string[]>;
   v2SendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean) => Promise<{ opencodeSessionId: string; userMessageId: string }>;
   v2Interrupt: (project: string, sessionId: string, sandbox: boolean) => Promise<void>;
   v2ReplyPermission: (project: string, sessionId: string, requestId: string, reply: "once" | "always" | "reject", sandbox: boolean) => Promise<void>;

@@ -61,7 +61,11 @@ export function applyV2Event(current: ChatV2Snapshot | undefined, event: ChatV2E
   const base = current ?? emptySnapshot(event.projectName, event.sessionId);
   switch (event.type) {
     case "snapshot":
-      return { ...event.snapshot, messages: sortMessages(event.snapshot.messages) };
+      // A cache snapshot may arrive after live SSE events (it is emitted before the network
+      // fetch); merging prevents older cached text from overwriting fresher live parts.
+      return event.source === "cache"
+        ? mergeV2Snapshot(current, event.snapshot)
+        : { ...event.snapshot, messages: sortMessages(event.snapshot.messages) };
     case "session":
       return {
         ...base,

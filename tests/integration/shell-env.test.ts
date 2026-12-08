@@ -58,6 +58,38 @@ test("captures ~/.bashrc exports that a plain login shell misses", { skip, timeo
   }
 });
 
+test("an sbx executable given as a Windows path survives Git Bash quoting", { skip, timeout: 60_000 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "chatv2-sbx-path-"));
+  const workspace = path.join(root, "workspace");
+  const marker = path.join(root, "sbx-args.txt");
+  await mkdir(workspace, { recursive: true });
+
+  // Regression: the executable path was interpolated into the shell command unquoted. Bash strips
+  // backslashes, so `C:\Users\…\sbx.exe` became `C:Users…sbx.exe` -> "command not found" (127).
+  // A path with backslashes and spaces reproduces the same mangling on POSIX.
+  const exe = path.join(root, "C:\\Users\\Jane Doe\\AppData\\Local\\Docker\\Sandboxes\\bin\\sbx.exe");
+  await writeFile(exe, `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(marker)}\nexit 1\n`, "utf8");
+  await chmod(exe, 0o755);
+
+  const manager = new ChatV2Manager({ gitBashPath: BASH });
+  try {
+    await assert.rejects(
+      () => manager.ensureSession("p", workspace, exe, undefined, "sbx path"),
+      (error: Error) => {
+        assert.doesNotMatch(error.message, /command not found/, "the quoted executable must be found");
+        return true;
+      },
+    );
+    const args = await readFile(marker, "utf8");
+    assert.match(args, /^run --name /m, "the executable ran with the sandbox arguments");
+    assert.match(args, /opencode --/);
+  } finally {
+    manager.shutdown();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
 test("the OpenCode server is spawned with the terminal environment and PATH", { skip, timeout: 120_000 }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), "chatv2-routing-"));
   const home = path.join(root, "home");
