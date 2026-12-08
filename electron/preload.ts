@@ -40,6 +40,23 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("opencode:get-raw-output", project, sessionId, messageId),
   cancelPrompt: (sessionId: string) =>
     ipcRenderer.invoke("opencode:cancel", sessionId),
+  v2EnsureSession: (project: string, sessionId: string, sandbox: boolean) =>
+    ipcRenderer.invoke("opencode:v2:ensure-session", project, sessionId, sandbox),
+  v2GetSnapshot: (project: string, sessionId: string, sandbox: boolean) =>
+    ipcRenderer.invoke("opencode:v2:get-snapshot", project, sessionId, sandbox),
+  v2SendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean) =>
+    ipcRenderer.invoke("opencode:v2:prompt", project, sessionId, prompt, sandbox),
+  v2Interrupt: (project: string, sessionId: string, sandbox: boolean) =>
+    ipcRenderer.invoke("opencode:v2:interrupt", project, sessionId, sandbox),
+  v2ReplyPermission: (project: string, sessionId: string, requestId: string, reply: "once" | "always" | "reject", sandbox: boolean) =>
+    ipcRenderer.invoke("opencode:v2:reply-permission", project, sessionId, requestId, reply, sandbox),
+  v2ReplyQuestion: (project: string, sessionId: string, questionId: string, answer: unknown, sandbox: boolean) =>
+    ipcRenderer.invoke("opencode:v2:reply-question", project, sessionId, questionId, answer, sandbox),
+  onV2Event: (callback: (event: any) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, data: any) => callback(data);
+    ipcRenderer.on("opencode:v2:event", listener);
+    return () => ipcRenderer.removeListener("opencode:v2:event", listener);
+  },
   runTerminalCommand: (project: string, runId: string, command: string) =>
     ipcRenderer.invoke("terminal:run", project, runId, command),
   cancelTerminalCommand: (runId: string) =>

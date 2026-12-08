@@ -1,0 +1,328 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { V2EventAdapter, mapMessageInfo, mapModelRef } from "../../electron/chatv2-events";
+import { parseModelRef } from "../../electron/chatv2";
+import type { ChatV2Event, ChatV2Part } from "../../src/types";
+
+const PROJECT = "demo";
+const SESSION = "ses_test";
+
+function createAdapter() {
+  const events: ChatV2Event[] = [];
+  let clock = 1000;
+  const adapter = new V2EventAdapter({
+    emit: (event) => events.push(event),
+    now: () => ++clock,
+  });
+  const send = (type: string, data: Record<string, unknown>, id = `evt_${events.length}_${type}`) =>
+    adapter.handleRaw(PROJECT, { id, type, data: { sessionID: SESSION, ...data } });
+  const lastPart = (partId: string): ChatV2Part | undefined => {
+    for (let index = events.length - 1; index >= 0; index--) {
+      const event = events[index];
+      if (event.type === "part-upsert" && event.part.id === partId) return event.part;
+    }
+    return undefined;
+  };
+  const partUpserts = (partId: string) =>
+    events.filter((event): event is Extract<ChatV2Event, { type: "part-upsert" }> => event.type === "part-upsert" && event.part.id === partId);
+  const statuses = () =>
+    events
+      .filter((event): event is Extract<ChatV2Event, { type: "session" }> => event.type === "session")
+      .map((event) => event.state.status);
+  return { adapter, events, send, lastPart, partUpserts, statuses };
+}
+
+test("text streaming accumulates one part and ends with the authoritative value", () => {
+  const { send, lastPart, partUpserts } = createAdapter();
+  send("session.execution.started", {});
+  send("session.text.started", { assistantMessageID: "msg_a1", ordinal: 0 });
+  send("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "Hel" });
+  send("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "lo" });
+  send("session.text.ended", { assistantMessageID: "msg_a1", ordinal: 0, text: "Hello" });
+
+  const part = lastPart("msg_a1:text:0");
+  assert.equal(part?.kind, "text");
+  assert.equal(part?.text, "Hello");
+  assert.equal(part?.status, "completed");
+  // Every delta emits the full accumulated value (idempotent), so a retried delta cannot double.
+  assert.deepEqual(partUpserts("msg_a1:text:0").map((event) => event.part.text), ["", "Hel", "Hello", "Hello"]);
+});
+
+test("replayed SSE events with the same event id are ignored", () => {
+  const { events, adapter } = createAdapter();
+  const event = {
+    id: "evt_fixed",
+    type: "session.text.delta",
+    data: { sessionID: SESSION, assistantMessageID: "msg_a2", ordinal: 0, delta: "abc" },
+  };
+  adapter.handleRaw(PROJECT, event);
+  const afterFirst = events.length;
+  adapter.handleRaw(PROJECT, event);
+  assert.equal(events.length, afterFirst);
+  const text = events.find((item) => item.type === "part-upsert" && item.part.id === "msg_a2:text:0");
+  assert.equal(text && text.type === "part-upsert" ? text.part.text : undefined, "abc");
+});
+
+test("one assistant message is never duplicated across steps, text and reasoning", () => {
+  const { send, events } = createAdapter();
+  send("session.step.started", { assistantMessageID: "msg_a3" });
+  send("session.reasoning.started", { assistantMessageID: "msg_a3", ordinal: 0 });
+  send("session.reasoning.delta", { assistantMessageID: "msg_a3", ordinal: 0, delta: "think" });
+  send("session.reasoning.ended", { assistantMessageID: "msg_a3", ordinal: 0, text: "thinking" });
+  send("session.text.started", { assistantMessageID: "msg_a3", ordinal: 0 });
+  send("session.text.delta", { assistantMessageID: "msg_a3", ordinal: 0, delta: "answer" });
+
+  const messages = events.filter((event): event is Extract<ChatV2Event, { type: "message-upsert" }> =>
+    event.type === "message-upsert" && event.message.role === "assistant");
+  assert.equal(new Set(messages.map((event) => event.message.id)).size, 1);
+  assert.ok(messages.every((event) => event.message.id === "msg_a3"));
+});
+
+test("tool lifecycle accumulates input, reports progress and stores the real output", () => {
+  const { send, lastPart } = createAdapter();
+  send("session.execution.started", {});
+  send("session.tool.input.started", { assistantMessageID: "msg_t1", id: "call_1", name: "bash" });
+  send("session.tool.input.delta", { assistantMessageID: "msg_t1", id: "call_1", delta: "{\"command\":" });
+  send("session.tool.input.delta", { assistantMessageID: "msg_t1", id: "call_1", delta: "\"ls\"}" });
+  send("session.tool.input.ended", { assistantMessageID: "msg_t1", id: "call_1", text: "{\"command\":\"ls\"}" });
+  send("session.tool.called", { assistantMessageID: "msg_t1", id: "call_1", input: { command: "ls" } });
+  assert.equal(lastPart("call_1")?.toolState, "running");
+
+  send("session.tool.progress", { assistantMessageID: "msg_t1", id: "call_1", metadata: { shellID: "sh_1" } });
+  send("session.tool.success", {
+    assistantMessageID: "msg_t1",
+    id: "call_1",
+    content: [{ type: "text", text: "a.txt\nb.txt" }],
+    metadata: { status: "completed", exit: 0 },
+  });
+
+  const part = lastPart("call_1");
+  assert.equal(part?.toolState, "completed");
+  assert.equal(part?.input, "{\"command\":\"ls\"}");
+  assert.equal(part?.output, "a.txt\nb.txt");
+  assert.equal((part?.metadata as Record<string, unknown> | undefined)?.exit, 0);
+});
+
+test("failed tool carries the error and never claims success", () => {
+  const { send, lastPart } = createAdapter();
+  send("session.tool.called", { assistantMessageID: "msg_t2", id: "call_2", input: { command: "nope" } });
+  send("session.tool.failed", { assistantMessageID: "msg_t2", id: "call_2", error: { message: "exit 1" }, content: [] });
+  const part = lastPart("call_2");
+  assert.equal(part?.toolState, "error");
+  assert.equal(part?.error, "exit 1");
+});
+
+test("execution lifecycle drives the run status and finalizes the assistant message", () => {
+  const { send, statuses, events } = createAdapter();
+  send("session.execution.started", {});
+  send("session.text.started", { assistantMessageID: "msg_s1", ordinal: 0 });
+  send("session.text.delta", { assistantMessageID: "msg_s1", ordinal: 0, delta: "hi" });
+  send("session.execution.succeeded", {});
+
+  assert.deepEqual(statuses(), ["running", "completed"]);
+  const finalMessage = events
+    .filter((event): event is Extract<ChatV2Event, { type: "message-upsert" }> => event.type === "message-upsert" && event.message.id === "msg_s1")
+    .at(-1);
+  assert.equal(finalMessage?.message.status, "completed");
+});
+
+test("a late execution-finished event cannot leave a message streaming", () => {
+  const { send, events } = createAdapter();
+  send("session.text.started", { assistantMessageID: "msg_s2", ordinal: 0 });
+  send("session.execution.succeeded", {});
+  send("session.text.delta", { assistantMessageID: "msg_s2", ordinal: 0, delta: "late" });
+  const message = events
+    .filter((event): event is Extract<ChatV2Event, { type: "message-upsert" }> => event.type === "message-upsert" && event.message.id === "msg_s2")
+    .at(-1);
+  // The status is monotonic: a trailing delta may add text but cannot downgrade `completed`.
+  assert.equal(message?.message.status, "completed");
+});
+
+test("permission requests keep the run in needs-input until answered", () => {
+  const { send, statuses, events } = createAdapter();
+  send("session.execution.started", {});
+  send("permission.asked", { id: "perm_1", action: "bash", resources: ["rm -rf /tmp/x"], message: "Allow?" });
+  send("session.execution.succeeded", {});
+  assert.deepEqual(statuses(), ["running", "needs-input"]);
+  const state = events.filter((event) => event.type === "session").at(-1);
+  assert.equal(state?.type === "session" ? state.state.pendingPermissions.length : 0, 1);
+
+  send("permission.replied", { requestID: "perm_1" });
+  const resolved = events.filter((event) => event.type === "session").at(-1);
+  assert.equal(resolved?.type === "session" ? resolved.state.pendingPermissions.length : -1, 0);
+});
+
+test("forms (questions) behave like permissions", () => {
+  const { send, events } = createAdapter();
+  send("form.created", { form: { id: "form_1", title: "Which file?", fields: [{ key: "path" }] } });
+  const asked = events.filter((event) => event.type === "session").at(-1);
+  assert.equal(asked?.type === "session" ? asked.state.status : "", "needs-input");
+  assert.equal(asked?.type === "session" ? asked.state.pendingQuestions.length : 0, 1);
+
+  send("form.replied", { id: "form_1" });
+  const answered = events.filter((event) => event.type === "session").at(-1);
+  assert.equal(answered?.type === "session" ? answered.state.pendingQuestions.length : -1, 0);
+});
+
+test("optimistic user message is echoed immediately and removed when the server rejects it", () => {
+  const { adapter, events } = createAdapter();
+  adapter.addLocalUserMessage(PROJECT, SESSION, {
+    id: "msg_local1",
+    sessionId: SESSION,
+    role: "user",
+    status: "pending",
+    parts: [{ id: "msg_local1:text:0", messageId: "msg_local1", sessionId: SESSION, kind: "text", text: "hello" }],
+  });
+  assert.deepEqual(events.map((event) => event.type), ["message-upsert"]);
+  assert.equal(adapter.localMessages(PROJECT, SESSION).length, 1);
+
+  adapter.dropLocalUserMessage(PROJECT, SESSION, "msg_local1");
+  assert.deepEqual(events.map((event) => event.type), ["message-upsert", "message-remove"]);
+  assert.equal(adapter.localMessages(PROJECT, SESSION).length, 0);
+});
+
+test("inbox delivery confirms the optimistic row instead of duplicating it", () => {
+  const { adapter, send, events } = createAdapter();
+  adapter.addLocalUserMessage(PROJECT, SESSION, {
+    id: "msg_local2",
+    sessionId: SESSION,
+    role: "user",
+    status: "pending",
+    parts: [{ id: "msg_local2:text:0", messageId: "msg_local2", sessionId: SESSION, kind: "text", text: "hello" }],
+  });
+  send("session.inbox.enqueued", { inboxID: "msg_local2", item: { type: "user", payload: { text: "hello" } } });
+  send("session.inbox.delivered", { inboxID: "msg_local2" });
+
+  const rows = events.filter((event): event is Extract<ChatV2Event, { type: "message-upsert" }> =>
+    event.type === "message-upsert" && event.message.role === "user");
+  assert.equal(new Set(rows.map((event) => event.message.id)).size, 1);
+  assert.equal(rows.at(-1)?.message.status, "completed");
+});
+
+test("a mid-run history snapshot is overlaid on live streamed text", () => {
+  const { adapter, send, lastPart } = createAdapter();
+  send("session.text.started", { assistantMessageID: "msg_h1", ordinal: 0 });
+  send("session.text.delta", { assistantMessageID: "msg_h1", ordinal: 0, delta: "partial answer" });
+
+  // History persisted the row before its text: the snapshot must not erase what is on screen.
+  const reconciled = adapter.seedSnapshot(PROJECT, SESSION, [
+    {
+      id: "msg_h1",
+      sessionId: SESSION,
+      role: "assistant",
+      status: "streaming",
+      parts: [{ id: "msg_h1:text:0", messageId: "msg_h1", sessionId: SESSION, kind: "text", text: "" }],
+    },
+  ]);
+  assert.equal(reconciled[0]?.parts[0]?.text, "partial answer");
+
+  // The next delta appends to the reconciled value instead of the stale history text.
+  send("session.text.delta", { assistantMessageID: "msg_h1", ordinal: 0, delta: " more" });
+  assert.equal(lastPart("msg_h1:text:0")?.text, "partial answer more");
+});
+
+test("a history snapshot never resurrects finished rows that were removed", () => {
+  const { adapter, send } = createAdapter();
+  send("session.text.started", { assistantMessageID: "msg_h2", ordinal: 0 });
+  send("session.execution.succeeded", {});
+  const reconciled = adapter.seedSnapshot(PROJECT, SESSION, []);
+  assert.deepEqual(reconciled, []);
+});
+
+test("a delivered message stays available to snapshots until history reports it", () => {
+  const { adapter, send } = createAdapter();
+  const id = "msg_local3";
+  adapter.addLocalUserMessage(PROJECT, SESSION, {
+    id,
+    sessionId: SESSION,
+    role: "user",
+    status: "pending",
+    parts: [{ id: `${id}:text:0`, messageId: id, sessionId: SESSION, kind: "text", text: "hello" }],
+  });
+  send("session.inbox.delivered", { inboxID: id });
+  assert.equal(adapter.localMessages(PROJECT, SESSION).length, 1, "delivery alone must not hide the row from a snapshot");
+
+  const reconciled = adapter.seedSnapshot(PROJECT, SESSION, [
+    {
+      id,
+      sessionId: SESSION,
+      role: "user",
+      status: "completed",
+      parts: [{ id: `${id}:text:0`, messageId: id, sessionId: SESSION, kind: "text", text: "hello" }],
+    },
+  ]);
+  assert.equal(reconciled.length, 1);
+  assert.equal(adapter.localMessages(PROJECT, SESSION).length, 0);
+});
+
+test("a spurious session.idle during an active execution does not end the run", () => {
+  const { send, statuses } = createAdapter();
+  send("session.execution.started", {});
+  send("session.idle", {});
+  assert.deepEqual(statuses(), ["running"]);
+  send("session.execution.succeeded", {});
+  assert.deepEqual(statuses(), ["running", "completed"]);
+});
+
+test("session.idle is accepted as the terminal signal when no execution is open", () => {
+  const { send, statuses } = createAdapter();
+  send("session.text.started", { assistantMessageID: "msg_idle1", ordinal: 0 });
+  assert.deepEqual(statuses(), ["running"]);
+  send("session.idle", {});
+  assert.deepEqual(statuses(), ["running", "completed"]);
+});
+
+test("a step ending does not finish the message and exposes changed files as paths", () => {
+  const { send, events, lastPart } = createAdapter();
+  send("session.execution.started", {});
+  send("session.step.started", { assistantMessageID: "msg_step1" });
+  send("session.text.started", { assistantMessageID: "msg_step1", ordinal: 0 });
+  send("session.text.delta", { assistantMessageID: "msg_step1", ordinal: 0, delta: "working" });
+  send("session.step.ended", { assistantMessageID: "msg_step1", files: ["src/a.ts", "src/b.ts"] });
+
+  const message = events
+    .filter((event): event is Extract<ChatV2Event, { type: "message-upsert" }> => event.type === "message-upsert" && event.message.id === "msg_step1")
+    .at(-1);
+  assert.equal(message?.message.status, "streaming", "a step ending is not the end of the run");
+  assert.equal(lastPart("msg_step1:patch:src/a.ts")?.kind, "patch");
+  assert.equal(lastPart("msg_step1:patch:src/b.ts")?.text, "src/b.ts");
+});
+
+test("model references parse from app model strings and mirror model switches", () => {
+  assert.deepEqual(parseModelRef("opencode/big-pickle"), { providerID: "opencode", id: "big-pickle" });
+  assert.deepEqual(parseModelRef("openrouter/anthropic/claude-3.5"), { providerID: "openrouter", id: "anthropic/claude-3.5" });
+  assert.equal(parseModelRef("no-provider"), undefined);
+  assert.equal(parseModelRef("/missing-provider"), undefined);
+  assert.equal(parseModelRef(undefined), undefined);
+  assert.deepEqual(mapModelRef({ providerID: "opencode", id: "big-pickle", variant: "default" }), { providerID: "opencode", id: "big-pickle", variant: "default" });
+  assert.equal(mapModelRef({ id: "x" }), undefined);
+
+  const { send, events } = createAdapter();
+  send("session.model.selected", { model: { providerID: "opencode", id: "big-pickle", variant: "default" } });
+  const sessionEvents = events.filter((event): event is Extract<ChatV2Event, { type: "session" }> => event.type === "session");
+  assert.deepEqual(sessionEvents.at(-1)?.state.model, { providerID: "opencode", id: "big-pickle", variant: "default" });
+});
+
+test("history messages map user text, assistant content and tool states", () => {
+  const user = mapMessageInfo({ id: "msg_u1", type: "user", sessionID: SESSION, text: "hello", time: { created: 10 } });
+  assert.equal(user?.role, "user");
+  assert.equal(user?.parts[0]?.text, "hello");
+
+  const assistant = mapMessageInfo({
+    id: "msg_a9",
+    type: "assistant",
+    sessionID: SESSION,
+    time: { created: 20, completed: 30 },
+    content: [
+      { type: "text", text: "Here you go" },
+      { type: "tool", id: "call_9", name: "bash", state: { status: "completed", input: { command: "ls" }, content: [{ type: "text", text: "file.txt" }] } },
+    ],
+  });
+  assert.equal(assistant?.status, "completed");
+  assert.deepEqual(assistant?.parts.map((part) => part.kind), ["text", "tool"]);
+  assert.equal(assistant?.parts[1]?.output, "file.txt");
+  assert.equal(assistant?.parts[1]?.toolState, "completed");
+
+  const idle = mapMessageInfo({ id: "msg_i1", type: "idle", sessionID: SESSION, outcome: "succeeded", time: { created: 40 } });
+  assert.equal(idle, null, "control-plane markers must not become timeline rows");
+});

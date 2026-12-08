@@ -1,0 +1,155 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { applyV2Event, mergeV2Snapshot, emptySessionState, emptySnapshot } from "../../src/chatV2Store";
+import type { ChatV2Event, ChatV2Message, ChatV2Part, ChatV2Snapshot } from "../../src/types";
+
+const PROJECT = "demo";
+const SESSION = "ses_store";
+
+function part(id: string, messageId: string, text: string, kind: ChatV2Part["kind"] = "text"): ChatV2Part {
+  return { id, messageId, sessionId: SESSION, kind, text };
+}
+
+function userMessage(id: string, text: string, createdAt = 100): ChatV2Message {
+  return {
+    id,
+    sessionId: SESSION,
+    role: "user",
+    status: "pending",
+    createdAt,
+    parts: [part(`${id}:text:0`, id, text)],
+  };
+}
+
+function apply(events: ChatV2Event[]): ChatV2Snapshot {
+  return events.reduce<ChatV2Snapshot | undefined>((current, event) => applyV2Event(current, event), undefined) as ChatV2Snapshot;
+}
+
+test("a part that arrives before its message creates one placeholder row, later filled in place", () => {
+  const snapshot = apply([
+    { type: "part-upsert", projectName: PROJECT, sessionId: SESSION, messageId: "msg_a1", part: part("msg_a1:text:0", "msg_a1", "Hel") },
+    { type: "message-upsert", projectName: PROJECT, sessionId: SESSION, message: { id: "msg_a1", sessionId: SESSION, role: "assistant", status: "streaming", parts: [] } },
+  ]);
+  assert.equal(snapshot.messages.length, 1);
+  assert.equal(snapshot.messages[0].role, "assistant");
+  assert.equal(snapshot.messages[0].parts.length, 1);
+  assert.equal(snapshot.messages[0].parts[0].text, "Hel");
+});
+
+test("streaming parts carry the full value, so applying them never concatenates duplicates", () => {
+  const snapshot = apply([
+    { type: "part-upsert", projectName: PROJECT, sessionId: SESSION, messageId: "msg_a2", part: part("msg_a2:text:0", "msg_a2", "Hello") },
+    { type: "part-upsert", projectName: PROJECT, sessionId: SESSION, messageId: "msg_a2", part: part("msg_a2:text:0", "msg_a2", "Hello world") },
+  ]);
+  assert.equal(snapshot.messages[0].parts[0].text, "Hello world");
+  assert.equal(snapshot.messages.length, 1);
+});
+
+test("message-remove drops the optimistic row", () => {
+  const snapshot = apply([
+    { type: "message-upsert", projectName: PROJECT, sessionId: SESSION, message: userMessage("msg_u1", "hi") },
+    { type: "message-remove", projectName: PROJECT, sessionId: SESSION, messageId: "msg_u1" },
+  ]);
+  assert.deepEqual(snapshot.messages, []);
+});
+
+test("snapshot messages are ordered chronologically even if delivered out of order", () => {
+  const snapshot = apply([
+    {
+      type: "snapshot",
+      projectName: PROJECT,
+      sessionId: SESSION,
+      snapshot: {
+        projectName: PROJECT,
+        sessionId: SESSION,
+        state: emptySessionState(SESSION),
+        messages: [userMessage("msg_b", "second", 200), userMessage("msg_a", "first", 100)],
+      },
+    },
+  ]);
+  assert.deepEqual(snapshot.messages.map((message) => message.id), ["msg_a", "msg_b"]);
+});
+
+test("a slow REST snapshot cannot resurrect `running` over a live `completed`", () => {
+  const live = apply([
+    { type: "session", projectName: PROJECT, sessionId: SESSION, state: { ...emptySessionState(SESSION), status: "running" } },
+    { type: "message-upsert", projectName: PROJECT, sessionId: SESSION, message: userMessage("msg_u2", "hi", 100) },
+    { type: "session", projectName: PROJECT, sessionId: SESSION, state: { ...emptySessionState(SESSION), status: "completed" } },
+  ]);
+  const staleSnapshot: ChatV2Snapshot = {
+    projectName: PROJECT,
+    sessionId: SESSION,
+    state: { ...emptySessionState(SESSION), status: "running" },
+    messages: [userMessage("msg_u2", "hi", 100)],
+  };
+  const merged = mergeV2Snapshot(live, staleSnapshot);
+  assert.equal(merged.state.status, "completed");
+});
+
+test("merging keeps streamed parts and the optimistic row the snapshot does not know yet", () => {
+  const live = apply([
+    { type: "message-upsert", projectName: PROJECT, sessionId: SESSION, message: userMessage("msg_u3", "my prompt", 300) },
+    { type: "part-upsert", projectName: PROJECT, sessionId: SESSION, messageId: "msg_a3", part: part("msg_a3:text:0", "msg_a3", "partial answer") },
+  ]);
+  const snapshot: ChatV2Snapshot = {
+    projectName: PROJECT,
+    sessionId: SESSION,
+    state: emptySessionState(SESSION),
+    messages: [{ id: "msg_a3", sessionId: SESSION, role: "assistant", status: "streaming", createdAt: 310, parts: [] }],
+  };
+  const merged = mergeV2Snapshot(live, snapshot);
+  assert.ok(merged.messages.some((message) => message.id === "msg_u3"), "optimistic user message survives the merge");
+  assert.equal(merged.messages.find((message) => message.id === "msg_a3")?.parts[0]?.text, "partial answer");
+});
+
+test("merging into an empty store just adopts the snapshot", () => {
+  const snapshot: ChatV2Snapshot = {
+    projectName: PROJECT,
+    sessionId: SESSION,
+    state: { ...emptySessionState(SESSION), status: "completed" },
+    messages: [userMessage("msg_u4", "hi", 100)],
+  };
+  assert.deepEqual(mergeV2Snapshot(undefined, snapshot), snapshot);
+  const blank = emptySnapshot(PROJECT, SESSION);
+  assert.equal(mergeV2Snapshot(blank, snapshot).state.status, "completed");
+});
+
+test("permission and question events move the session into needs-input and back", () => {
+  const withPermission = apply([
+    { type: "permission", projectName: PROJECT, sessionId: SESSION, request: { id: "perm_1", sessionId: SESSION, action: "bash", resources: ["ls"] } },
+  ]);
+  assert.equal(withPermission.state.status, "needs-input");
+  assert.equal(withPermission.state.pendingPermissions.length, 1);
+
+  const resolved = applyV2Event(withPermission, { type: "permission-resolved", projectName: PROJECT, sessionId: SESSION, requestId: "perm_1" });
+  assert.equal(resolved.state.pendingPermissions.length, 0);
+
+  const withQuestion = applyV2Event(resolved, {
+    type: "question",
+    projectName: PROJECT,
+    sessionId: SESSION,
+    request: { id: "form_1", sessionID: SESSION, title: "Which?", fields: [] },
+  });
+  assert.equal(withQuestion.state.pendingQuestions.length, 1);
+  const answered = applyV2Event(withQuestion, { type: "question-resolved", projectName: PROJECT, sessionId: SESSION, requestId: "form_1" });
+  assert.equal(answered.state.pendingQuestions.length, 0);
+});
+
+test("duplicate permission events do not stack cards", () => {
+  const request = { id: "perm_2", sessionId: SESSION, action: "bash", resources: ["ls"] };
+  const snapshot = apply([
+    { type: "permission", projectName: PROJECT, sessionId: SESSION, request },
+    { type: "permission", projectName: PROJECT, sessionId: SESSION, request },
+  ]);
+  assert.equal(snapshot.state.pendingPermissions.length, 1);
+});
+
+test("error events surface a failed run without touching the message list", () => {
+  const snapshot = apply([
+    { type: "message-upsert", projectName: PROJECT, sessionId: SESSION, message: userMessage("msg_u5", "hi") },
+    { type: "error", projectName: PROJECT, sessionId: SESSION, error: "boom" },
+  ]);
+  assert.equal(snapshot.state.status, "failed");
+  assert.equal(snapshot.state.error, "boom");
+  assert.equal(snapshot.messages.length, 1);
+});

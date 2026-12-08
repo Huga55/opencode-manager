@@ -72,6 +72,97 @@ export type SyncStatus = {
   devices: SyncDevice[];
 };
 
+export type ChatV2MessageKind = "user" | "assistant" | "system" | "tool";
+export type ChatV2PartKind = "text" | "reasoning" | "tool" | "file" | "patch" | "step" | "status" | "error" | "permission" | "question";
+export type ChatV2RunStatus = "idle" | "starting" | "running" | "waiting" | "needs-input" | "completed" | "failed" | "cancelled" | "stale";
+/** OpenCode message lifecycle, plus `pending` for a user message that was accepted locally but not delivered yet. */
+export type ChatV2MessageStatus = "pending" | "streaming" | "completed" | "error" | "cancelled";
+
+/** OpenCode model reference. `providerID`/`id` are the real identifiers (`opencode/big-pickle`). */
+export type ChatV2ModelRef = {
+  providerID: string;
+  id: string;
+  variant?: string;
+};
+
+export type ChatV2Part = {
+  id: string;
+  messageId: string;
+  sessionId: string;
+  kind: ChatV2PartKind;
+  text?: string;
+  toolName?: string;
+  toolState?: "pending" | "running" | "completed" | "error";
+  input?: string;
+  output?: string;
+  error?: string;
+  status?: string;
+  metadata?: Record<string, unknown>;
+  createdAt?: number;
+  updatedAt?: number;
+};
+
+export type ChatV2Message = {
+  id: string;
+  sessionId: string;
+  role: ChatV2MessageKind;
+  status?: ChatV2MessageStatus;
+  createdAt?: number;
+  updatedAt?: number;
+  parts: ChatV2Part[];
+  source?: string;
+};
+
+export type ChatV2PermissionRequest = {
+  id: string;
+  sessionId: string;
+  action: string;
+  resources: string[];
+  message?: string;
+  metadata?: Record<string, unknown>;
+};
+
+export type ChatV2QuestionRequest = {
+  id: string;
+  sessionID: string;
+  title?: string;
+  fields?: unknown;
+  metadata?: Record<string, unknown>;
+};
+
+export type ChatV2SessionState = {
+  sessionId: string;
+  status: ChatV2RunStatus;
+  title?: string;
+  updatedAt?: number;
+  error?: string;
+  activeMessageId?: string;
+  /** Model the OpenCode session is actually configured with (mirrors the TUI model indicator). */
+  model?: ChatV2ModelRef;
+  pendingPermissions: ChatV2PermissionRequest[];
+  pendingQuestions: ChatV2QuestionRequest[];
+};
+
+export type ChatV2Snapshot = {
+  projectName: string;
+  sessionId: string;
+  session?: { id: string; title?: string; updatedAt?: number; model?: ChatV2ModelRef };
+  messages: ChatV2Message[];
+  state: ChatV2SessionState;
+};
+
+export type ChatV2Event =
+  | { type: "snapshot"; projectName: string; sessionId: string; snapshot: ChatV2Snapshot }
+  | { type: "session"; projectName: string; sessionId: string; state: ChatV2SessionState }
+  | { type: "message-upsert"; projectName: string; sessionId: string; message: ChatV2Message }
+  | { type: "message-remove"; projectName: string; sessionId: string; messageId: string }
+  | { type: "part-upsert"; projectName: string; sessionId: string; messageId: string; part: ChatV2Part }
+  | { type: "permission"; projectName: string; sessionId: string; request: ChatV2PermissionRequest }
+  | { type: "permission-resolved"; projectName: string; sessionId: string; requestId: string }
+  | { type: "question"; projectName: string; sessionId: string; request: ChatV2QuestionRequest }
+  | { type: "question-resolved"; projectName: string; sessionId: string; requestId: string }
+  | { type: "error"; projectName: string; sessionId: string; error: string };
+
 export type OpenCodeBridge = {
   getState: () => Promise<AppState>;
   chooseWorkspace: () => Promise<string | null>;
@@ -97,6 +188,13 @@ export type OpenCodeBridge = {
   sendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean) => Promise<void>;
   getRawOutput: (project: string, sessionId: string, messageId: string) => Promise<RawPromptOutput>;
   cancelPrompt: (sessionId: string) => Promise<void>;
+  v2EnsureSession: (project: string, sessionId: string, sandbox: boolean) => Promise<{ opencodeSessionId: string; title: string }>;
+  v2GetSnapshot: (project: string, sessionId: string, sandbox: boolean) => Promise<ChatV2Snapshot>;
+  v2SendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean) => Promise<{ opencodeSessionId: string; userMessageId: string }>;
+  v2Interrupt: (project: string, sessionId: string, sandbox: boolean) => Promise<void>;
+  v2ReplyPermission: (project: string, sessionId: string, requestId: string, reply: "once" | "always" | "reject", sandbox: boolean) => Promise<void>;
+  v2ReplyQuestion: (project: string, sessionId: string, questionId: string, answer: unknown, sandbox: boolean) => Promise<void>;
+  onV2Event: (callback: (event: ChatV2Event) => void) => () => void;
   onOutput: (callback: (event: {
     projectName: string;
     sessionId: string;

@@ -28,9 +28,10 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AppState, ChatMessage, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, Project, RawPromptOutput, TerminalOutput } from "./types";
+import type { AppState, ChatMessage, ChatV2Snapshot, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, Project, RawPromptOutput, TerminalOutput } from "./types";
 import type { SyncStatus } from "./types";
 import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
+import { applyV2Event, mergeV2Snapshot, v2Key as chatV2Key } from "./chatV2Store";
 import QRCode from "qrcode";
 
 type OpenFile = { path: string; content: string; editable: boolean; dirty: boolean };
@@ -137,6 +138,11 @@ export default function App() {
   const [rawOutputCache, setRawOutputCache] = useState<Record<string, RawPromptOutput>>({});
   const [loadingRawOutput, setLoadingRawOutput] = useState<Record<string, boolean>>({});
   const [view, setView] = useState<"chat" | "terminal">("chat");
+  const [chatVersion, setChatVersion] = useState<"legacy" | "v2">(() => (window.localStorage.getItem("opencode-manager-chat-version") === "v2" ? "v2" : "legacy"));
+  const [v2Snapshots, setV2Snapshots] = useState<Record<string, import("./types").ChatV2Snapshot>>({});
+  const [v2Busy, setV2Busy] = useState(false);
+  const [v2Error, setV2Error] = useState("");
+  const [v2QuestionDrafts, setV2QuestionDrafts] = useState<Record<string, string>>({});
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [terminalCommand, setTerminalCommand] = useState("");
   const [terminalEntries, setTerminalEntries] = useState<Record<string, TerminalOutput[]>>({});
@@ -171,7 +177,58 @@ export default function App() {
   const fileInput = useRef<HTMLInputElement>(null);
   const project = state?.projects.find((item) => item.name === selectedProject) ?? null;
   const session = activeSession(project);
+  const v2Key = project && session ? `${project.name}::${session.id}` : "";
+  const v2Snapshot = v2Key ? v2Snapshots[v2Key] : undefined;
+  const v2SessionState = v2Snapshot?.state;
+  // A run is "active" while the prompt request itself is in flight or OpenCode reports progress.
+  const v2RunActive = chatVersion === "v2"
+    && (v2Busy || v2SessionState?.status === "running" || v2SessionState?.status === "starting" || v2SessionState?.status === "waiting");
   const t = (key: TranslationKey, values?: Record<string, string | number>) => translate(language, key, values);
+
+  useEffect(() => {
+    window.localStorage.setItem("opencode-manager-chat-version", chatVersion);
+  }, [chatVersion]);
+
+  useEffect(() => {
+    const off = window.opencode.onV2Event((event: any) => {
+      if (!event || !event.sessionId || !event.projectName) return;
+      const key = `${event.projectName}::${event.sessionId}`;
+      setV2Snapshots((current) => {
+        const prev = current[key];
+        const next = applyV2Event(prev, event);
+        if (next === prev) return current;
+        return { ...current, [key]: next };
+      });
+      // Mirror session metadata (title/updatedAt) into the sidebar list.
+      const title: string | undefined = event.type === "snapshot" ? event.snapshot?.session?.title
+        : event.type === "session" ? event.state?.title
+          : undefined;
+      const updatedAt: number | undefined = event.type === "snapshot" ? event.snapshot?.session?.updatedAt
+        : event.type === "session" ? event.state?.updatedAt
+          : undefined;
+      if (title || updatedAt) {
+        setState((cur) => {
+          if (!cur) return cur;
+          return { ...cur, projects: cur.projects.map((p) => p.name !== event.projectName ? p : ({
+            ...p, sessions: p.sessions.map((s) => s.id !== event.sessionId ? s : ({ ...s, title: title || s.title, updatedAt: updatedAt || s.updatedAt }))
+          })) };
+        });
+      }
+    });
+    return off;
+  }, []);
+
+  useEffect(() => {
+    if (chatVersion !== "v2" || !project || !session) return;
+    let cancelled = false;
+    setV2Busy(true);
+    setV2Error("");
+    void window.opencode.v2GetSnapshot(project.name, session.id, sandbox)
+      .then((snap) => { if (!cancelled) setV2Snapshots((cur) => ({ ...cur, [chatV2Key(project.name, session.id)]: mergeV2Snapshot(cur[chatV2Key(project.name, session.id)], snap) })); })
+      .catch((reason: unknown) => { if (!cancelled) setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language)); })
+      .finally(() => { if (!cancelled) setV2Busy(false); });
+    return () => { cancelled = true; };
+  }, [chatVersion, project?.name, session?.id, sandbox, language]);
   const diagnosticSuffix = (value?: string) => value ? `\n${localizeProbeDiagnostic(value, language)}` : "";
   const markSessionRead = useCallback((projectName: string, sessionId: string) => {
     const key = sessionReadKey(projectName, sessionId);
@@ -620,7 +677,7 @@ export default function App() {
 
   const send = async () => {
     const prompt = draft;
-    if (!project || !session || !prompt.trim() || running) return;
+    if (!project || !session || !prompt.trim() || (chatVersion === "legacy" ? running : v2Busy)) return;
     if (!environment?.opencode) {
       setError(t("installOpenCodeRestart"));
       return;
@@ -631,9 +688,25 @@ export default function App() {
     }
     setDraft("");
     setClock(Date.now());
+    setError("");
+    setV2Error("");
+    if (chatVersion === "v2") {
+      setV2Busy(true);
+      try {
+        // Live events stream in over SSE; don't snapshot mid-run and overwrite streamed content.
+        await window.opencode.v2SendPrompt(project.name, session.id, prompt, sandbox);
+      } catch (reason) {
+        setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+        // Keep the user's text: the optimistic row was removed, so nothing was sent.
+        setDraft((current) => current || prompt);
+      } finally {
+        setV2Busy(false);
+        textarea.current?.focus();
+      }
+      return;
+    }
     setRunning(true);
     setRunningSessionId(session.id);
-    setError("");
     try {
       await window.opencode.sendPrompt(project.name, session.id, prompt, sandbox);
       const fresh = await window.opencode.getState();
@@ -648,6 +721,13 @@ export default function App() {
   };
 
   const stop = async () => {
+    if (chatVersion === "v2") {
+      if (project && session) {
+        try { await window.opencode.v2Interrupt(project.name, session.id, sandbox); }
+        catch (reason) { setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language)); }
+      }
+      return;
+    }
     if (runningSessionId) await window.opencode.cancelPrompt(runningSessionId);
   };
 
@@ -1424,6 +1504,12 @@ export default function App() {
             <button className={view === "chat" ? "selected" : ""} onClick={() => setView("chat")}><MessageSquareText size={14} /> {t("chat")}</button>
             <button className={view === "terminal" ? "selected" : ""} onClick={() => setView("terminal")}><Terminal size={14} /> {t("terminal")}</button>
           </div>
+          {view === "chat" && (
+            <div className="view-switch chat-version-switch" title="Chat implementation">
+              <button className={chatVersion === "legacy" ? "selected" : ""} onClick={() => setChatVersion("legacy")}>Legacy</button>
+              <button className={chatVersion === "v2" ? "selected" : ""} onClick={() => setChatVersion("v2")}>Chat v2</button>
+            </div>
+          )}
           <span className={`execution-indicator ${executionStatusClass}`} title={sandbox && !environment?.sandbox ? t("executionModeWarning") : undefined}>
             <span />{executionLabel}
           </span>
@@ -1460,7 +1546,144 @@ export default function App() {
             }
           }}
         >
-          {!activeMessages.length ? (
+          {chatVersion === "v2" ? (
+            !v2Snapshot?.messages?.length ? (
+              <div className="chat-empty">
+                <div className="chat-empty-icon"><Terminal size={23} /></div>
+                <span className="eyebrow">{t("readyWhenYouAre")}</span>
+                <h2>{t("startWithPrompt")}</h2>
+                <p>Chat v2 mirrors the real OpenCode session (live events + history).</p>
+                {v2Busy && <p className="v2-status-line"><LoaderCircle className="spin" size={13} /> Loading session…</p>}
+                {v2Error && <p className="v2-error-line">{v2Error}</p>}
+              </div>
+            ) : (
+              <div className="messages v2-messages">
+                {v2Snapshot.messages.map((message) => (
+                  <article key={message.id} className={`message ${message.role === "user" ? "user" : "assistant"} v2-message`}>
+                    <div className="message-avatar">{message.role === "user" ? "Y" : <Terminal size={14} />}</div>
+                    <div className="message-body">
+                      <div className="message-heading">
+                        <div className="message-label">{message.role === "user" ? t("you") : message.role === "assistant" ? t("openCode") : message.role}</div>
+                        {message.role === "assistant" && (
+                          <span className={`v2-msg-status ${message.status ?? "completed"}`}>{message.status ?? "completed"}</span>
+                        )}
+                      </div>
+                      <div className="v2-parts">
+                        {message.parts.map((part) => (
+                          <div key={part.id} className={`v2-part v2-part-${part.kind} ${part.toolState ?? part.status ?? ""}`}>
+                            {part.kind === "text" && <pre className="v2-text">{part.text}</pre>}
+                            {part.kind === "reasoning" && <details className="v2-reasoning"><summary>Reasoning</summary><pre>{part.text}</pre></details>}
+                            {part.kind === "tool" && (
+                              <div className={`v2-tool-card ${part.toolState ?? "pending"}`}>
+                                <div className="v2-tool-header">
+                                  <span className="v2-tool-dot" />
+                                  <strong>{part.toolName ?? "tool"}</strong>
+                                  <span className="v2-tool-state">{part.toolState ?? part.status ?? "pending"}</span>
+                                </div>
+                                {part.input && <details className="v2-tool-detail"><summary>Input</summary><pre>{part.input}</pre></details>}
+                                {part.output && <details className="v2-tool-detail" open={part.toolState !== "completed"}><summary>Output</summary><pre>{part.output}</pre></details>}
+                                {part.error && <div className="v2-tool-error"><pre>{part.error}</pre></div>}
+                              </div>
+                            )}
+                            {(part.kind === "status" || part.kind === "step") && <div className="v2-status-part">{part.text ?? part.status}</div>}
+                            {part.kind === "error" && <div className="v2-error-part"><pre>{part.error ?? part.text}</pre></div>}
+                            {(part.kind === "file" || part.kind === "patch") && <div className="v2-file-part"><strong>{part.kind}</strong>{part.text && <pre>{part.text}</pre>}</div>}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </article>
+                ))}
+                {(v2SessionState?.pendingPermissions?.length || v2SessionState?.pendingQuestions?.length) ? (
+                  <div className="v2-interactions">
+                    {v2SessionState?.pendingPermissions?.map((perm) => (
+                      <div key={perm.id} className="v2-interaction-card permission">
+                        <div className="v2-interaction-title">Permission required</div>
+                        <div className="v2-interaction-body">
+                          <strong>{perm.action}</strong>
+                          {perm.message && <p>{perm.message}</p>}
+                          {perm.resources?.length > 0 && <pre>{perm.resources.join("\n")}</pre>}
+                        </div>
+                        <div className="v2-interaction-actions">
+                          <button className="secondary-button" onClick={() => project && session && void window.opencode.v2ReplyPermission(project.name, session.id, perm.id, "reject", sandbox).then(() => window.opencode.v2GetSnapshot(project.name, session.id, sandbox)).then((snap) => setV2Snapshots((c)=>{const k=`${project.name}::${session.id}`;return {...c,[k]:mergeV2Snapshot(c[k],snap)};})).catch((e)=>setV2Error(String(e)))}>Reject</button>
+                          <button className="secondary-button" onClick={() => project && session && void window.opencode.v2ReplyPermission(project.name, session.id, perm.id, "once", sandbox).then(() => window.opencode.v2GetSnapshot(project.name, session.id, sandbox)).then((snap) => setV2Snapshots((c)=>{const k=`${project.name}::${session.id}`;return {...c,[k]:mergeV2Snapshot(c[k],snap)};})).catch((e)=>setV2Error(String(e)))}>Allow once</button>
+                          <button className="primary-button" onClick={() => project && session && void window.opencode.v2ReplyPermission(project.name, session.id, perm.id, "always", sandbox).then(() => window.opencode.v2GetSnapshot(project.name, session.id, sandbox)).then((snap) => setV2Snapshots((c)=>{const k=`${project.name}::${session.id}`;return {...c,[k]:mergeV2Snapshot(c[k],snap)};})).catch((e)=>setV2Error(String(e)))}>Always allow</button>
+                        </div>
+                      </div>
+                    ))}
+                    {v2SessionState?.pendingQuestions?.map((q) => (
+                      <div key={q.id} className="v2-interaction-card question">
+                        <div className="v2-interaction-title">Question / form</div>
+                        <div className="v2-interaction-body">
+                          <strong>{q.title ?? "Question"}</strong>
+                          <div className="v2-question-fields">
+                            {(Array.isArray(q.fields) ? q.fields : []).map((field: any, index: number) => (
+                              <div key={field?.key ?? index} className="v2-question-field">
+                                <span>{field?.title ?? field?.key ?? "field"}</span>
+                                {field?.type && <em>{field.type}</em>}
+                                {Array.isArray(field?.options) && field.options.length > 0 && (
+                                  <span className="v2-question-options">
+                                    {field.options.map((option: any) => option?.value ?? option?.label ?? String(option)).join(" · ")}
+                                  </span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                        <textarea
+                          className="v2-question-input"
+                          placeholder='Answer as JSON (e.g. {"field":"value"}) or plain text'
+                          value={v2QuestionDrafts[q.id] ?? ""}
+                          onChange={(e) => setV2QuestionDrafts((c) => ({ ...c, [q.id]: e.target.value }))}
+                        />
+                        <div className="v2-interaction-actions">
+                          <button className="primary-button" onClick={() => {
+                            if (!project || !session) return;
+                            const raw = v2QuestionDrafts[q.id] ?? "";
+                            const fields = Array.isArray(q.fields) ? q.fields : [];
+                            const first = fields[0] && typeof fields[0] === "object" ? (fields[0] as Record<string, unknown>) : null;
+                            const key = first && typeof first.key === "string" ? first.key : undefined;
+                            const fieldType = first && typeof first.type === "string" ? first.type : undefined;
+                            let parsedAnswer: unknown;
+                            let hasParsedAnswer = false;
+                            try { parsedAnswer = JSON.parse(raw); hasParsedAnswer = true; } catch { /* plain text */ }
+                            // The API expects a map of field keys to typed values (`Form.Answer`).
+                            let value: unknown = hasParsedAnswer ? parsedAnswer : raw;
+                            if (!hasParsedAnswer && (fieldType === "number" || fieldType === "integer")) {
+                              const numeric = Number(raw);
+                              if (Number.isFinite(numeric)) value = numeric;
+                            } else if (!hasParsedAnswer && fieldType === "boolean") {
+                              value = /^(true|1|yes|y)$/i.test(raw.trim());
+                            }
+                            const answer = parsedAnswer && typeof parsedAnswer === "object" && !Array.isArray(parsedAnswer)
+                              ? parsedAnswer
+                              : { [key ?? "answer"]: value };
+                            void window.opencode.v2ReplyQuestion(project.name, session.id, q.id, answer, sandbox)
+                              .then(() => window.opencode.v2GetSnapshot(project.name, session.id, sandbox))
+                              .then((snap) => setV2Snapshots((c)=>{const k=`${project.name}::${session.id}`;return {...c,[k]:mergeV2Snapshot(c[k],snap)};}))
+                              .catch((e)=>setV2Error(String(e)));
+                          }}>Submit answer</button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+                {v2SessionState?.status && v2SessionState.status !== "idle" && v2SessionState.status !== "completed" && (
+                  <div className={`v2-session-status ${v2SessionState.status}`}>
+                    {(v2SessionState.status === "running" || v2SessionState.status === "starting" || v2SessionState.status === "waiting") && <LoaderCircle className="spin" size={12} />}
+                    {" "}Session: {v2SessionState.status}{v2SessionState.error ? ` — ${v2SessionState.error}` : ""}
+                  </div>
+                )}
+                {v2SessionState?.model && (
+                  <div className="v2-session-model" title={v2SessionState.model.variant ? `variant: ${v2SessionState.model.variant}` : undefined}>
+                    Model: {v2SessionState.model.providerID}/{v2SessionState.model.id}
+                    {v2SessionState.model.variant && v2SessionState.model.variant !== "default" ? ` · ${v2SessionState.model.variant}` : ""}
+                  </div>
+                )}
+                {v2Error && <p className="v2-error-line">{v2Error}</p>}
+              </div>
+            )
+          ) : !activeMessages.length ? (
             <div className="chat-empty">
               <div className="chat-empty-icon"><Terminal size={23} /></div>
               <span className="eyebrow">{t("readyWhenYouAre")}</span>
@@ -1664,7 +1887,7 @@ export default function App() {
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Escape" && running) void stop();
+                if (event.key === "Escape" && (chatVersion === "v2" ? v2RunActive : running)) void stop();
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
                   void send();
@@ -1687,8 +1910,13 @@ export default function App() {
                 }} />
                 <span>Shift</span><span>+</span><kbd>Enter</kbd><span>{t("forNewLine")}</span><kbd>Enter</kbd><span>{t("toSend")}</span>
               </div>
-              <button className={`send-button ${running ? "stop" : ""}`} onClick={running ? stop : send} disabled={!running && (!draft.trim() || !state.gitBashInstalled)} title={running ? t("stopEscape") : t("sendPrompt")}>
-                {running ? <Square size={15} fill="currentColor" /> : <Send size={16} />}
+              <button
+                className={`send-button ${(chatVersion === "v2" ? v2RunActive : running) ? "stop" : ""}`}
+                onClick={(chatVersion === "v2" ? v2RunActive : running) ? stop : send}
+                disabled={(chatVersion === "v2" ? v2RunActive : running) ? false : (!draft.trim() || !state.gitBashInstalled)}
+                title={(chatVersion === "v2" ? v2RunActive : running) ? t("stopEscape") : t("sendPrompt")}
+              >
+                {(chatVersion === "v2" ? v2RunActive : running) ? <Square size={15} fill="currentColor" /> : <Send size={16} />}
               </button>
             </div>
           </div>

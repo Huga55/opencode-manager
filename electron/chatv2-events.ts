@@ -1,0 +1,1059 @@
+import type {
+  ChatV2Event,
+  ChatV2Message,
+  ChatV2MessageKind,
+  ChatV2MessageStatus,
+  ChatV2ModelRef,
+  ChatV2Part,
+  ChatV2PermissionRequest,
+  ChatV2QuestionRequest,
+  ChatV2RunStatus,
+  ChatV2SessionState,
+} from "../src/types";
+
+/**
+ * Chat v2 event adapter.
+ *
+ * Single place where real OpenCode v2 events (`/api/event` SSE payloads and history
+ * `Session.Message.Info` records) are normalized into the Chat v2 model.
+ *
+ * The adapter also keeps the live part/message accumulator used for streaming updates so
+ * emitted `part-upsert` events always carry the full current value and are idempotent:
+ * re-delivery of an event can only produce the same state.
+ */
+
+export type Json = Record<string, unknown>;
+
+export function asObj(value: unknown): Json | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Json) : null;
+}
+/** Normalize an OpenCode `Model.Ref` (`{providerID,id,variant}`). */
+export function mapModelRef(value: unknown): ChatV2ModelRef | undefined {
+  const obj = asObj(value);
+  if (!obj) return undefined;
+  const providerID = str(obj.providerID);
+  const id = str(obj.id);
+  if (!providerID || !id) return undefined;
+  const variant = str(obj.variant);
+  return { providerID, id, ...(variant ? { variant } : {}) };
+}
+export function str(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+export function num(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+export function arr(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+export function short(value: unknown, max = 4000): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  if (!text) return undefined;
+  return text.length > max ? `${text.slice(0, max)}\n…(truncated)…` : text;
+}
+
+/** OpenCode tool results are `Tool.Content[]` (`{type:"text",text}` or `{type:"file",uri,...}`). */
+export function toolContentText(value: unknown): string | undefined {
+  const items = arr(value);
+  if (!items.length) return undefined;
+  const pieces: string[] = [];
+  for (const item of items) {
+    const content = asObj(item);
+    if (!content) continue;
+    const kind = str(content.type);
+    if (kind === "text") {
+      const text = str(content.text);
+      if (text) pieces.push(text);
+    } else if (kind === "file") {
+      const name = str(content.name) ?? str(content.uri) ?? "file";
+      pieces.push(`[file] ${name}`);
+    }
+  }
+  return short(pieces.join("\n"));
+}
+
+function roleForType(type: string): ChatV2MessageKind | null {
+  if (type === "user") return "user";
+  if (type === "assistant") return "assistant";
+  if (type === "system" || type === "synthetic" || type === "skill") return "system";
+  if (type === "shell" || type === "tool") return "tool";
+  return null;
+}
+
+/**
+ * Normalize one `Session.Message.Info` record (history) into a Chat v2 message.
+ * Used both for history snapshots and for `session.message.content.updated`.
+ */
+export function mapMessageInfo(
+  info: Json,
+  opts?: { sessionId?: string; onUnhandled?: (kind: string) => void },
+): ChatV2Message | null {
+  const id = str(info.id);
+  const type = str(info.type);
+  if (!id || !type) return null;
+  const role = roleForType(type);
+
+  // Marker messages that belong to the session control plane, not to the visible timeline.
+  // (`model-switched` / `agent-switched` are the real OpenCode v2 type strings.)
+  if (type === "idle" || type === "agent-selected" || type === "agent.selected" || type === "agent-switched"
+    || type === "model-selected" || type === "model.selected" || type === "model-switched"
+    || type === "location-switched" || type === "location.switched") {
+    return null;
+  }
+  if (!role) {
+    opts?.onUnhandled?.(`message.${type}`);
+    return null;
+  }
+
+  const sessionId = str(info.sessionID) ?? opts?.sessionId ?? "";
+  const createdAt = num(asObj(info.time)?.created);
+  const completedAt = num(asObj(info.time)?.completed);
+  const parts: ChatV2Part[] = [];
+
+  if (type === "user") {
+    const text = str(info.text);
+    if (text) parts.push({ id: `${id}:text:0`, messageId: id, sessionId, kind: "text", text, createdAt });
+    for (const [index, file] of arr(info.files).entries()) {
+      const attachment = asObj(file);
+      if (!attachment) continue;
+      const meta = asObj(attachment.metadata);
+      const name = str(attachment.name) ?? str(attachment.filename) ?? str(meta?.name) ?? `file ${index + 1}`;
+      parts.push({ id: `${id}:file:${index}`, messageId: id, sessionId, kind: "file", text: name, createdAt });
+    }
+  } else if (type === "assistant") {
+    let textCount = 0;
+    let reasoningCount = 0;
+    for (let index = 0; index < arr(info.content).length; index++) {
+      const part = asObj(arr(info.content)[index]);
+      if (!part) continue;
+      const partType = str(part.type);
+      if (partType === "text") {
+        parts.push({ id: `${id}:text:${textCount++}`, messageId: id, sessionId, kind: "text", text: str(part.text) ?? "", createdAt });
+      } else if (partType === "reasoning") {
+        parts.push({ id: `${id}:reasoning:${reasoningCount++}`, messageId: id, sessionId, kind: "reasoning", text: str(part.text) ?? "", createdAt });
+      } else if (partType === "tool") {
+        const state = asObj(part.state) ?? {};
+        const rawStatus = str(state.status);
+        const toolState: NonNullable<ChatV2Part["toolState"]> =
+          rawStatus === "completed" ? "completed" : rawStatus === "error" ? "error" : rawStatus === "running" ? "running" : "pending";
+        parts.push({
+          id: str(part.id) ?? `${id}:tool:${index}`,
+          messageId: id,
+          sessionId,
+          kind: "tool",
+          toolName: str(part.name) ?? "tool",
+          toolState,
+          input: short(state.input),
+          output: toolContentText(state.content) ?? short(state.content ?? state.output),
+          error: str(asObj(state.error)?.message) ?? short(state.error) ?? (toolState === "error" ? toolContentText(state.content) : undefined),
+          status: toolState,
+          metadata: asObj(state.metadata) ? { ...(asObj(state.metadata) as Json) } : undefined,
+          createdAt: num(asObj(part.time)?.created) ?? createdAt,
+          updatedAt: num(asObj(part.time)?.completed) ?? num(asObj(part.time)?.ran),
+        });
+      } else {
+        opts?.onUnhandled?.(`part.${partType ?? "unknown"}`);
+      }
+    }
+    const error = asObj(info.error);
+    if (error) {
+      parts.push({ id: `${id}:error`, messageId: id, sessionId, kind: "error", error: str(error.message) ?? short(error), status: "error", createdAt: completedAt });
+    }
+    const snapshot = asObj(info.snapshot);
+    for (const [index, file] of arr(snapshot?.files).entries()) {
+      const path = typeof file === "string" ? file : str(asObj(file)?.path);
+      if (!path) continue;
+      parts.push({ id: `${id}:patch:${path}`, messageId: id, sessionId, kind: "patch", text: path, createdAt: completedAt });
+    }
+  } else if (type === "system" || type === "synthetic" || type === "skill") {
+    const text = str(info.text);
+    if (text) parts.push({ id: `${id}:text:0`, messageId: id, sessionId, kind: "text", text, createdAt });
+  } else if (type === "shell") {
+    const command = str(info.command);
+    if (command) {
+      parts.push({
+        id: `${id}:shell`, messageId: id, sessionId, kind: "tool", toolName: "shell", input: command,
+        output: short(str(asObj(info.output)?.output)), status: str(info.status), toolState: str(info.status) === "exited" ? "completed" : "running",
+        createdAt, updatedAt: num(asObj(info.time)?.completed),
+      });
+    }
+  } else if (type === "compaction") {
+    const summary = str(info.summary) ?? "";
+    parts.push({ id: `${id}:status`, messageId: id, sessionId, kind: "status", status: str(info.status) ?? "compaction", text: summary ? `Compaction: ${summary}` : "Compaction", createdAt });
+  }
+
+  const status: ChatV2MessageStatus = role === "assistant"
+    ? (completedAt ? "completed" : "streaming")
+    : type === "compaction" && str(info.status) === "failed" ? "error" : "completed";
+
+  return { id, sessionId, role, status, createdAt, updatedAt: completedAt ?? num(asObj(info.time)?.streamed) ?? createdAt, parts };
+}
+
+export type AdapterOptions = {
+  emit: (event: ChatV2Event) => void;
+  log?: (message: string) => void;
+  /** Called when OpenCode announces a fresh SSE stream (`server.connected`). */
+  onServerConnected?: () => void;
+  /** Injectable clock (tests). */
+  now?: () => number;
+};
+
+type ShellRef = { sessionKey: string; sessionId: string; callId?: string; command?: string; cwd?: string; pid?: number };
+
+/** Drop `undefined` fields so a partial update never erases a known value. */
+function definedFields<T extends object>(value: T): Partial<T> {
+  return Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined)) as Partial<T>;
+}
+
+const TERMINAL_STATUSES: ChatV2RunStatus[] = ["completed", "failed", "cancelled"];
+
+const MESSAGE_STATUS_RANK: Record<ChatV2MessageStatus, number> = {
+  pending: 0,
+  streaming: 1,
+  completed: 2,
+  error: 3,
+  cancelled: 3,
+};
+
+/** Message status only moves forward: a late/duplicate event must not downgrade a finished row. */
+export function preferredStatus(existing: ChatV2MessageStatus | undefined, incoming: ChatV2MessageStatus | undefined): ChatV2MessageStatus | undefined {
+  if (!existing) return incoming;
+  if (!incoming) return existing;
+  return MESSAGE_STATUS_RANK[incoming] >= MESSAGE_STATUS_RANK[existing] ? incoming : existing;
+}
+
+export class V2EventAdapter {
+  private states = new Map<string, ChatV2SessionState>();
+  private parts = new Map<string, ChatV2Part>();
+  private messages = new Map<string, ChatV2Message>();
+  /** Locally echoed user messages that are not confirmed by OpenCode history yet. */
+  private localEcho = new Map<string, ChatV2Message>();
+  /** Sessions with an `execution.started` that has not reached a terminal execution event yet. */
+  private executing = new Set<string>();
+  private seenEvents = new Set<string>();
+  private unhandled = new Set<string>();
+  private shells = new Map<string, ShellRef>();
+
+  constructor(private opts: AdapterOptions) {}
+
+  private now(): number {
+    return this.opts.now?.() ?? Date.now();
+  }
+
+  private log(message: string) {
+    this.opts.log?.(message);
+  }
+
+  private logUnhandled(kind: string, sessionId?: string) {
+    if (this.unhandled.has(kind)) return;
+    this.unhandled.add(kind);
+    this.log(`unhandled type=${kind} sessionId=${sessionId ?? "-"}`);
+  }
+
+  sessionKey(projectName: string, sessionId: string): string {
+    return `${projectName}::${sessionId}`;
+  }
+
+  private partKey(projectName: string, sessionId: string, partId: string): string {
+    return `${this.sessionKey(projectName, sessionId)}::${partId}`;
+  }
+
+  private emit(event: ChatV2Event) {
+    this.opts.emit(event);
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Session state
+  // ---------------------------------------------------------------------------------------
+
+  state(projectName: string, sessionId: string): ChatV2SessionState {
+    const key = this.sessionKey(projectName, sessionId);
+    let state = this.states.get(key);
+    if (!state) {
+      state = { sessionId, status: "idle", pendingPermissions: [], pendingQuestions: [] };
+      this.states.set(key, state);
+    }
+    return state;
+  }
+
+  stateSnapshot(projectName: string, sessionId: string): ChatV2SessionState {
+    const state = this.state(projectName, sessionId);
+    return {
+      ...state,
+      pendingPermissions: [...state.pendingPermissions],
+      pendingQuestions: [...state.pendingQuestions],
+    };
+  }
+
+  /**
+   * Single status update path. Emits a full `session` event so the renderer can derive the
+   * input/stop button state from the store instead of guessing from individual events.
+   */
+  setStatus(projectName: string, sessionId: string, status: ChatV2RunStatus, error?: string): void {
+    const state = this.state(projectName, sessionId);
+    let next = status;
+    // While OpenCode is waiting for a human, an execution event must not make the UI look done.
+    if ((next === "completed" || next === "idle") && (state.pendingPermissions.length || state.pendingQuestions.length)) {
+      next = "needs-input";
+    }
+    const nextError = error !== undefined ? error : (next === "failed" ? state.error : undefined);
+    if (state.status === next && state.error === nextError) return;
+    state.status = next;
+    state.error = nextError;
+    this.finalizeMessages(projectName, sessionId, next);
+    this.emit({ type: "session", projectName, sessionId, state: this.stateSnapshot(projectName, sessionId) });
+  }
+
+  /**
+   * Streaming/tool events imply activity, but a replayed event from an already finished turn must
+   * not resurrect `running` (that is exactly how the status used to get stuck). Promotion is
+   * allowed from non-terminal states, and from any state while OpenCode has an execution open.
+   */
+  private markRunning(projectName: string, sessionId: string): void {
+    const status = this.state(projectName, sessionId).status;
+    const executing = this.executing.has(this.sessionKey(projectName, sessionId));
+    if (executing || status === "starting" || status === "idle" || status === "waiting" || status === "stale") {
+      this.setStatus(projectName, sessionId, "running");
+    }
+  }
+
+  /** Mark in-flight assistant messages as finished when the execution reaches a terminal state. */
+  private finalizeMessages(projectName: string, sessionId: string, status: ChatV2RunStatus): void {
+    if (!TERMINAL_STATUSES.includes(status)) return;
+    const finalStatus: ChatV2MessageStatus = status === "completed" ? "completed" : status === "failed" ? "error" : "cancelled";
+    for (const message of [...this.messages.values()]) {
+      if (message.sessionId !== sessionId || message.role !== "assistant" || message.status !== "streaming") continue;
+      this.updateMessage(projectName, { ...message, status: finalStatus });
+    }
+  }
+
+  setTitle(projectName: string, sessionId: string, title?: string, updatedAt?: number) {
+    const state = this.state(projectName, sessionId);
+    if (title) state.title = title;
+    if (updatedAt) state.updatedAt = updatedAt;
+  }
+
+  setActiveMessage(projectName: string, sessionId: string, messageId?: string) {
+    this.state(projectName, sessionId).activeMessageId = messageId;
+  }
+
+  /** Mirror the model the session is actually configured with (TUI model indicator). */
+  setModel(projectName: string, sessionId: string, model: ChatV2ModelRef | undefined, emit = true) {
+    const state = this.state(projectName, sessionId);
+    if (!model) return;
+    if (state.model?.providerID === model.providerID && state.model?.id === model.id && state.model?.variant === model.variant) return;
+    state.model = model;
+    if (emit) this.emit({ type: "session", projectName, sessionId, state: this.stateSnapshot(projectName, sessionId) });
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Messages and parts
+  // ---------------------------------------------------------------------------------------
+
+  /**
+   * Seed the live accumulator from an authoritative history snapshot.
+   *
+   * History can lag the SSE stream (a message that is still streaming may be persisted without its
+   * newest text). Live parts are therefore overlaid on top of the history rows instead of being
+   * discarded, so a mid-run snapshot/resync can never make streamed text disappear. Returns the
+   * reconciled message list, which is what the snapshot event must carry.
+   */
+  seedSnapshot(projectName: string, sessionId: string, messages: ChatV2Message[]): ChatV2Message[] {
+    const sessionKey = this.sessionKey(projectName, sessionId);
+    const live = new Map<string, ChatV2Message>();
+    for (const message of this.messages.values()) if (message.sessionId === sessionId) live.set(message.id, message);
+    // The accumulator keeps parts separately from the message rows, so collect them first.
+    const liveParts = new Map<string, ChatV2Part[]>();
+    for (const part of this.parts.values()) {
+      if (part.sessionId !== sessionId) continue;
+      const list = liveParts.get(part.messageId) ?? [];
+      list.push(part);
+      liveParts.set(part.messageId, list);
+    }
+    for (const key of [...this.parts.keys()]) {
+      if (key.startsWith(`${sessionKey}::`)) this.parts.delete(key);
+    }
+    for (const key of [...this.messages.keys()]) {
+      if (this.messages.get(key)?.sessionId === sessionId) this.messages.delete(key);
+    }
+
+    const reconciled: ChatV2Message[] = [];
+    const merge = (message: ChatV2Message): ChatV2Message => {
+      const prior = live.get(message.id);
+      const streamed = liveParts.get(message.id);
+      if (!prior && !streamed?.length) return message;
+      const parts = message.parts.map((part) => ({ ...part, sessionId, messageId: message.id }));
+      for (const part of streamed ?? []) {
+        const index = parts.findIndex((item) => item.id === part.id);
+        if (index < 0) parts.push({ ...part, sessionId, messageId: message.id });
+        else parts[index] = { ...parts[index], ...definedFields(part), sessionId, messageId: message.id };
+      }
+      return {
+        ...message,
+        ...definedFields(prior ?? {}),
+        status: preferredStatus(prior?.status, message.status),
+        parts,
+      };
+    };
+
+    for (const incoming of messages) {
+      const merged = merge(incoming);
+      // History confirms this row; it no longer needs to be carried as a local echo.
+      this.localEcho.delete(merged.id);
+      reconciled.push(merged);
+      this.messages.set(merged.id, merged);
+      for (const part of merged.parts) {
+        this.parts.set(this.partKey(projectName, sessionId, part.id), { ...part, sessionId, messageId: merged.id });
+      }
+    }
+    // Keep rows that only the live stream knows about (just-sent message, in-flight assistant).
+    for (const message of live.values()) {
+      if (reconciled.some((item) => item.id === message.id)) continue;
+      const awaitedByHistory = this.localEcho.has(message.id);
+      if (!awaitedByHistory && message.status !== "pending" && message.status !== "streaming") continue;
+      const parts = liveParts.get(message.id) ?? message.parts;
+      const kept = { ...message, parts: parts.length ? parts : message.parts };
+      reconciled.push(kept);
+      this.messages.set(kept.id, kept);
+      for (const part of kept.parts) {
+        this.parts.set(this.partKey(projectName, sessionId, part.id), { ...part, sessionId, messageId: kept.id });
+      }
+    }
+    return reconciled;
+  }
+
+  /** Messages echoed locally that authoritative history has not confirmed yet. */
+  localMessages(projectName: string, sessionId: string): ChatV2Message[] {
+    return [...this.localEcho.values()].filter((message) => message.sessionId === sessionId);
+  }
+
+  /** Optimistic user message with the real client-generated OpenCode message ID. */
+  addLocalUserMessage(projectName: string, sessionId: string, message: ChatV2Message) {
+    this.messages.set(message.id, message);
+    this.localEcho.set(message.id, message);
+    this.emit({ type: "message-upsert", projectName, sessionId, message });
+  }
+
+  confirmLocalUserMessage(projectName: string, sessionId: string, messageId: string, status: ChatV2MessageStatus, message?: ChatV2Message) {
+    // The row stays in `localEcho` until history reports it (see `seedSnapshot`): a snapshot
+    // taken right after delivery must still contain it.
+    const existing = this.messages.get(messageId);
+    const base = message ?? existing;
+    if (!base) return;
+    const merged = existing
+      ? { ...existing, ...base, parts: base.parts.length ? base.parts : existing.parts }
+      : base;
+    this.updateMessage(projectName, { ...merged, sessionId, status: preferredStatus(existing?.status, status) });
+  }
+
+  dropLocalUserMessage(projectName: string, sessionId: string, messageId: string) {
+    this.localEcho.delete(messageId);
+    if (this.messages.delete(messageId)) {
+      this.emit({ type: "message-remove", projectName, sessionId, messageId });
+    }
+  }
+
+  private updateMessage(projectName: string, message: ChatV2Message) {
+    const existing = this.messages.get(message.id);
+    const next = existing ? { ...message, status: preferredStatus(existing.status, message.status) } : message;
+    this.messages.set(next.id, next);
+    this.emit({ type: "message-upsert", projectName, sessionId: next.sessionId, message: next });
+  }
+
+  /** Ensure a message row exists so parts have a parent (OpenCode emits parts before history). */
+  private ensureMessage(
+    projectName: string,
+    sessionId: string,
+    messageId: string,
+    role: ChatV2MessageKind,
+    status: ChatV2MessageStatus = "streaming",
+  ): ChatV2Message {
+    const existing = this.messages.get(messageId);
+    if (existing) {
+      const nextStatus = preferredStatus(existing.status, status) ?? status;
+      if (existing.status === nextStatus) return existing;
+      const next = { ...existing, status: nextStatus };
+      this.messages.set(messageId, next);
+      this.emit({ type: "message-upsert", projectName, sessionId, message: next });
+      return next;
+    }
+    const created: ChatV2Message = { id: messageId, sessionId, role, status, parts: [], createdAt: this.now() };
+    this.messages.set(messageId, created);
+    this.emit({ type: "message-upsert", projectName, sessionId, message: created });
+    return created;
+  }
+
+  private upsertPart(projectName: string, sessionId: string, messageId: string, patch: Omit<ChatV2Part, "sessionId" | "messageId"> & { sessionId?: string; messageId?: string }): ChatV2Part {
+    const key = this.partKey(projectName, sessionId, patch.id);
+    const existing = this.parts.get(key);
+    const base: ChatV2Part = existing ?? {
+      id: patch.id,
+      messageId,
+      sessionId,
+      kind: patch.kind,
+    };
+    const defined: Record<string, unknown> = {};
+    for (const [field, value] of Object.entries(patch)) {
+      if (value !== undefined) defined[field] = value;
+    }
+    const next: ChatV2Part = {
+      ...base,
+      ...defined,
+      id: patch.id,
+      messageId,
+      sessionId,
+      kind: patch.kind,
+      updatedAt: this.now(),
+    };
+    this.parts.set(key, next);
+    this.emit({ type: "part-upsert", projectName, sessionId, messageId, part: next });
+    return next;
+  }
+
+  /** Append a streaming delta to a text-ish field and emit the accumulated value. */
+  private appendPart(
+    projectName: string,
+    sessionId: string,
+    messageId: string,
+    id: string,
+    kind: ChatV2Part["kind"],
+    field: "text" | "input",
+    delta: string,
+    extra?: Partial<ChatV2Part>,
+  ): ChatV2Part {
+    const key = this.partKey(projectName, sessionId, id);
+    const existing = this.parts.get(key);
+    const value = `${existing?.[field] ?? ""}${delta}`;
+    return this.upsertPart(projectName, sessionId, messageId, { ...extra, id, kind, [field]: value } as Omit<ChatV2Part, "sessionId">);
+  }
+
+  /**
+   * Replace a streaming field with the authoritative final value from OpenCode.
+   * When the terminal event carries no value, the accumulated text is kept (and only the status
+   * changes) instead of blanking what the user can already see.
+   */
+  private replacePart(
+    projectName: string,
+    sessionId: string,
+    messageId: string,
+    id: string,
+    kind: ChatV2Part["kind"],
+    field: "text" | "input",
+    value: string | undefined,
+    extra?: Partial<ChatV2Part>,
+  ): ChatV2Part {
+    const patch: Record<string, unknown> = { ...extra, id, kind };
+    if (value !== undefined) patch[field] = value;
+    return this.upsertPart(projectName, sessionId, messageId, patch as Omit<ChatV2Part, "sessionId">);
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Raw event dispatch
+  // ---------------------------------------------------------------------------------------
+
+  /**
+   * Handle one parsed SSE event. Duplicate event IDs are dropped (OpenCode replays durable
+   * events across reconnects) and every applied event is session-scoped.
+   */
+  handleRaw(projectName: string, parsed: unknown): void {
+    const obj = asObj(parsed);
+    if (!obj) return;
+    const type = str(obj.type);
+    if (!type) return;
+
+    const id = str(obj.id);
+    if (id) {
+      if (this.seenEvents.has(id)) return;
+      this.seenEvents.add(id);
+      if (this.seenEvents.size > 20000) {
+        // Bound memory without losing recent replay protection.
+        let drop = this.seenEvents.size - 15000;
+        for (const value of this.seenEvents) {
+          if (drop-- <= 0) break;
+          this.seenEvents.delete(value);
+        }
+      }
+    }
+
+    const payload = asObj(obj.data) ?? obj;
+    const sessionId = str(payload.sessionID)
+      ?? str(asObj(payload.form)?.sessionID)
+      ?? str(asObj(asObj(payload.info)?.metadata)?.sessionID);
+
+    if (type === "server.connected") {
+      this.opts.onServerConnected?.();
+      return;
+    }
+    // `shell.exited` carries no session id at all (only `{id, exit, status}`), so it must be
+    // resolved through the shell registry before the session guard below.
+    if (type === "shell.exited") {
+      const shellId = str(payload.id);
+      const shell = shellId ? this.shells.get(shellId) : undefined;
+      if (shell?.callId) {
+        const status = str(payload.status) ?? "exited";
+        this.upsertPart(projectName, shell.sessionId, shell.callId, {
+          id: shell.callId,
+          kind: "tool",
+          toolState: status === "exited" ? "completed" : "error",
+          status,
+          metadata: { shellID: shellId, exit: num(payload.exit), command: shell.command, cwd: shell.cwd, pid: shell.pid },
+        });
+      }
+      return;
+    }
+    if (!sessionId) {
+      // Global server events (config/provider/model/...) carry no session; nothing to mirror.
+      return;
+    }
+
+    if (type === "session.created" || type === "session.renamed" || type === "session.updated") {
+      const info = asObj(payload.info);
+      const title = str(payload.title) ?? str(info?.title);
+      const updatedAt = num(payload.time) ?? num(asObj(info?.time)?.updated);
+      this.setTitle(projectName, sessionId, title, updatedAt);
+      this.setModel(projectName, sessionId, mapModelRef(info?.model), false);
+      this.emit({ type: "session", projectName, sessionId, state: this.stateSnapshot(projectName, sessionId) });
+      return;
+    }
+    // The TUI also switches the model per session; mirror it so the UI never shows a stale one.
+    if (type === "session.model.selected") {
+      this.setModel(projectName, sessionId, mapModelRef(payload.model) ?? mapModelRef(asObj(payload.info)?.model));
+      return;
+    }
+
+    // ---- Execution lifecycle -------------------------------------------------------------
+    if (type === "session.execution.started") {
+      this.executing.add(this.sessionKey(projectName, sessionId));
+      this.setStatus(projectName, sessionId, "running");
+      return;
+    }
+    if (type === "session.execution.succeeded") {
+      this.executing.delete(this.sessionKey(projectName, sessionId));
+      this.setStatus(projectName, sessionId, "completed");
+      return;
+    }
+    if (type === "session.execution.failed") {
+      this.executing.delete(this.sessionKey(projectName, sessionId));
+      const message = str(asObj(payload.error)?.message) ?? str(payload.error) ?? "Execution failed";
+      this.setStatus(projectName, sessionId, "failed", message);
+      return;
+    }
+    if (type === "session.execution.interrupted") {
+      this.executing.delete(this.sessionKey(projectName, sessionId));
+      this.setStatus(projectName, sessionId, "cancelled");
+      return;
+    }
+    // Present in some OpenCode builds as the terminal signal for a session turn. Ignored while
+    // an execution is still marked active, so a spurious mid-turn idle cannot end the run.
+    if (type === "session.idle") {
+      if (!this.executing.has(this.sessionKey(projectName, sessionId))) {
+        this.setStatus(projectName, sessionId, "completed");
+      }
+      return;
+    }
+    if (type === "session.retry.scheduled") {
+      this.setStatus(projectName, sessionId, "waiting");
+      return;
+    }
+    if (type === "session.step.failed") {
+      const messageId = str(payload.assistantMessageID);
+      const message = str(asObj(payload.error)?.message) ?? short(payload.error) ?? "Step failed";
+      if (messageId) {
+        this.ensureMessage(projectName, sessionId, messageId, "assistant");
+        this.upsertPart(projectName, sessionId, messageId, {
+          id: `${messageId}:error`,
+          kind: "error",
+          error: message,
+          status: "error",
+        });
+      }
+      return;
+    }
+
+    // ---- User inbox ----------------------------------------------------------------------
+    if (type === "session.inbox.enqueued") {
+      const inboxId = str(payload.inboxID);
+      const item = asObj(payload.item);
+      if (inboxId && item && str(item.type) === "user") {
+        const itemPayload = asObj(item.payload);
+        const text = str(itemPayload?.text) ?? "";
+        const createdAt = num(asObj(payload.time)?.created) ?? this.now();
+        const message: ChatV2Message = {
+          id: inboxId,
+          sessionId,
+          role: "user",
+          createdAt,
+          updatedAt: createdAt,
+          status: "pending",
+          parts: [{ id: `${inboxId}:text:0`, messageId: inboxId, sessionId, kind: "text", text, createdAt }],
+        };
+        this.updateMessage(projectName, message);
+      }
+      return;
+    }
+    if (type === "session.inbox.delivered") {
+      const inboxId = str(payload.inboxID);
+      if (inboxId) this.confirmLocalUserMessage(projectName, sessionId, inboxId, "completed");
+      return;
+    }
+    if (type === "session.inbox.cancelled") {
+      const inboxId = str(payload.inboxID);
+      if (inboxId) this.confirmLocalUserMessage(projectName, sessionId, inboxId, "cancelled");
+      return;
+    }
+    if (type === "session.inbox.delivery.changed") return;
+
+    // ---- Streaming text / reasoning ------------------------------------------------------
+    if (type === "session.text.started" || type === "session.text.delta" || type === "session.text.ended") {
+      const messageId = str(payload.assistantMessageID);
+      if (!messageId) return;
+      const ordinal = num(payload.ordinal) ?? 0;
+      const partId = `${messageId}:text:${ordinal}`;
+      this.setActiveMessage(projectName, sessionId, messageId);
+      this.ensureMessage(projectName, sessionId, messageId, "assistant");
+      if (type === "session.text.started") {
+        this.upsertPart(projectName, sessionId, messageId, { id: partId, kind: "text", text: "", status: "streaming" });
+        this.markRunning(projectName, sessionId);
+      } else if (type === "session.text.delta") {
+        this.appendPart(projectName, sessionId, messageId, partId, "text", "text", str(payload.delta) ?? "", { status: "streaming" });
+        this.markRunning(projectName, sessionId);
+      } else {
+        this.replacePart(projectName, sessionId, messageId, partId, "text", "text", str(payload.text), { status: "completed" });
+      }
+      return;
+    }
+    if (type === "session.reasoning.started" || type === "session.reasoning.delta" || type === "session.reasoning.ended") {
+      const messageId = str(payload.assistantMessageID);
+      if (!messageId) return;
+      const ordinal = num(payload.ordinal) ?? 0;
+      const partId = `${messageId}:reasoning:${ordinal}`;
+      this.ensureMessage(projectName, sessionId, messageId, "assistant");
+      if (type === "session.reasoning.started") {
+        this.upsertPart(projectName, sessionId, messageId, { id: partId, kind: "reasoning", text: "", status: "streaming" });
+      } else if (type === "session.reasoning.delta") {
+        this.appendPart(projectName, sessionId, messageId, partId, "reasoning", "text", str(payload.delta) ?? "", { status: "streaming" });
+      } else {
+        this.replacePart(projectName, sessionId, messageId, partId, "reasoning", "text", str(payload.text), { status: "completed" });
+      }
+      return;
+    }
+
+    // ---- Tools ----------------------------------------------------------------------------
+    if (type === "session.tool.input.started") {
+      const messageId = str(payload.assistantMessageID);
+      const callId = str(payload.id);
+      if (!messageId || !callId) return;
+      this.ensureMessage(projectName, sessionId, messageId, "assistant");
+      this.upsertPart(projectName, sessionId, messageId, {
+        id: callId,
+        kind: "tool",
+        toolName: str(payload.name) ?? "tool",
+        toolState: "pending",
+        status: "pending",
+        input: "",
+        createdAt: this.now(),
+      });
+      this.markRunning(projectName, sessionId);
+      return;
+    }
+    if (type === "session.tool.input.delta") {
+      const messageId = str(payload.assistantMessageID);
+      const callId = str(payload.id);
+      if (!messageId || !callId) return;
+      this.appendPart(projectName, sessionId, messageId, callId, "tool", "input", str(payload.delta) ?? "", {
+        toolState: "pending",
+        status: "pending",
+      });
+      return;
+    }
+    if (type === "session.tool.input.ended") {
+      const messageId = str(payload.assistantMessageID);
+      const callId = str(payload.id);
+      if (!messageId || !callId) return;
+      this.replacePart(projectName, sessionId, messageId, callId, "tool", "input", str(payload.text), {
+        toolState: "pending",
+        status: "pending",
+      });
+      return;
+    }
+    if (type === "session.tool.called") {
+      const messageId = str(payload.assistantMessageID);
+      const callId = str(payload.id);
+      if (!messageId || !callId) return;
+      this.ensureMessage(projectName, sessionId, messageId, "assistant");
+      // Prefer the streamed `input` JSON (identical to what OpenCode received); only format the
+      // structured value when the input stream was not captured.
+      const streamed = this.parts.get(this.partKey(projectName, sessionId, callId))?.input;
+      const input = streamed ? undefined : (payload.input === undefined ? undefined : short(payload.input));
+      this.upsertPart(projectName, sessionId, messageId, {
+        id: callId,
+        kind: "tool",
+        ...(input !== undefined ? { input } : {}),
+        toolState: "running",
+        status: "running",
+      });
+      this.markRunning(projectName, sessionId);
+      return;
+    }
+    if (type === "session.tool.progress") {
+      const messageId = str(payload.assistantMessageID);
+      const callId = str(payload.id);
+      if (!messageId || !callId) return;
+      const metadata = asObj(payload.metadata);
+      const shellId = str(metadata?.shellID);
+      const shell = shellId ? this.shells.get(shellId) : undefined;
+      this.upsertPart(projectName, sessionId, messageId, {
+        id: callId,
+        kind: "tool",
+        toolState: "running",
+        status: "running",
+        metadata: {
+          ...(shell ? { shellID: shellId, command: shell.command, cwd: shell.cwd, pid: shell.pid } : {}),
+          ...(metadata ?? {}),
+        },
+      });
+      return;
+    }
+    if (type === "session.tool.success" || type === "session.tool.failed") {
+      const messageId = str(payload.assistantMessageID);
+      const callId = str(payload.id) ?? str(payload.callID);
+      if (!messageId || !callId) return;
+      const ok = type === "session.tool.success";
+      const metadata = asObj(payload.metadata);
+      const output = toolContentText(payload.content) ?? short(payload.content);
+      this.upsertPart(projectName, sessionId, messageId, {
+        id: callId,
+        kind: "tool",
+        toolState: ok ? "completed" : "error",
+        status: ok ? "completed" : "error",
+        ...(output !== undefined ? { output } : {}),
+        error: ok ? undefined : (str(asObj(payload.error)?.message) ?? short(payload.error)),
+        metadata: metadata ? { ...metadata } : undefined,
+      });
+      return;
+    }
+    if (type === "session.tool.durable") {
+      const messageId = str(payload.assistantMessageID);
+      const callId = str(payload.id);
+      if (!messageId || !callId) return;
+      this.upsertPart(projectName, sessionId, messageId, {
+        id: callId,
+        kind: "tool",
+        metadata: { ...(this.parts.get(this.partKey(projectName, sessionId, callId))?.metadata ?? {}), ...(asObj(payload.data) ?? {}) },
+      });
+      return;
+    }
+
+    // ---- Shell (bash tool execution details) ---------------------------------------------
+    if (type === "shell.created" || type === "session.shell.started") {
+      const info = asObj(payload.info) ?? asObj(payload.shell) ?? payload;
+      const shellId = str(info.id);
+      const metadata = asObj(info.metadata);
+      const callId = str(metadata?.callID);
+      if (shellId) {
+        this.shells.set(shellId, {
+          sessionKey: this.sessionKey(projectName, sessionId),
+          sessionId,
+          callId,
+          command: str(info.command),
+          cwd: str(info.cwd),
+          pid: num(info.pid),
+        });
+        if (callId) {
+          this.upsertPart(projectName, sessionId, callId, {
+            id: callId,
+            kind: "tool",
+            toolState: "running",
+            status: "running",
+            metadata: { shellID: shellId, command: str(info.command), cwd: str(info.cwd), pid: num(info.pid) },
+          });
+        }
+      }
+      return;
+    }
+    if (type === "shell.exited" || type === "session.shell.ended") {
+      const info = asObj(payload.shell) ?? payload;
+      const shellId = str(info.id) ?? str(payload.id);
+      const shell = shellId ? this.shells.get(shellId) : undefined;
+      if (!shell?.callId) return;
+      const exit = num(payload.exit) ?? num(info.exit);
+      const output = str(asObj(payload.output)?.output) ?? str(asObj(info.output)?.output);
+      this.upsertPart(projectName, sessionId, shell.callId, {
+        id: shell.callId,
+        kind: "tool",
+        toolState: "completed",
+        status: "completed",
+        ...(output !== undefined ? { output: short(output) } : {}),
+        metadata: { shellID: shellId, exit, command: shell.command, cwd: shell.cwd, pid: shell.pid },
+      });
+      return;
+    }
+
+    // ---- Steps / message updates ----------------------------------------------------------
+    if (type === "session.step.started" || type === "session.step.first-token" || type === "session.step.streamed" || type === "session.step.ended") {
+      const messageId = str(payload.assistantMessageID);
+      if (!messageId) return;
+      this.ensureMessage(projectName, sessionId, messageId, "assistant");
+      // A step ending does not end the assistant message or the run: the same message can span
+      // several steps. Files touched by the step are surfaced as patch parts (paths only —
+      // OpenCode does not provide a diff here, so none is invented).
+      if (type === "session.step.ended") {
+        for (const file of arr(payload.files)) {
+          const filePath = typeof file === "string" ? file : str(asObj(file)?.path);
+          if (!filePath) continue;
+          this.upsertPart(projectName, sessionId, messageId, {
+            id: `${messageId}:patch:${filePath}`,
+            kind: "patch",
+            text: filePath,
+            status: "completed",
+          });
+        }
+      }
+      return;
+    }
+    if (type === "session.message.content.updated") {
+      const messageId = str(payload.messageID);
+      if (!messageId) return;
+      const message = mapMessageInfo(
+        { id: messageId, type: "assistant", sessionID: sessionId, content: payload.content, time: { created: this.messages.get(messageId)?.createdAt } },
+        { sessionId, onUnhandled: (kind) => this.logUnhandled(kind, sessionId) },
+      );
+      if (!message) return;
+      const stored = this.messages.get(messageId);
+      if (stored?.status === "streaming") message.status = "streaming";
+      this.updateMessage(projectName, message);
+      return;
+    }
+
+    // ---- Permissions ----------------------------------------------------------------------
+    if (type === "permission.asked") {
+      const request: ChatV2PermissionRequest = {
+        id: str(payload.id) ?? str(obj.id) ?? "",
+        sessionId,
+        action: str(payload.action) ?? "permission",
+        resources: arr(payload.resources).map(String),
+        message: str(payload.message),
+        metadata: asObj(payload.metadata) ?? undefined,
+      };
+      if (!request.id) return;
+      const state = this.state(projectName, sessionId);
+      if (!state.pendingPermissions.some((item) => item.id === request.id)) state.pendingPermissions.push(request);
+      state.status = "needs-input";
+      this.emit({ type: "permission", projectName, sessionId, request });
+      this.emit({ type: "session", projectName, sessionId, state: this.stateSnapshot(projectName, sessionId) });
+      return;
+    }
+    if (type === "permission.replied" || type === "permission.rejected") {
+      const requestId = str(payload.requestID) ?? str(payload.id) ?? str(obj.id);
+      if (!requestId) return;
+      this.resolvePermission(projectName, sessionId, requestId);
+      return;
+    }
+
+    // ---- Forms / questions ----------------------------------------------------------------
+    if (type === "form.created") {
+      const form = asObj(payload.form) ?? payload;
+      const request: ChatV2QuestionRequest = {
+        id: str(form.id) ?? "",
+        sessionID: sessionId,
+        title: str(form.title) ?? "Question",
+        fields: form.fields,
+        metadata: asObj(form.metadata) ?? undefined,
+      };
+      if (!request.id) return;
+      const state = this.state(projectName, sessionId);
+      if (!state.pendingQuestions.some((item) => item.id === request.id)) state.pendingQuestions.push(request);
+      state.status = "needs-input";
+      this.emit({ type: "question", projectName, sessionId, request });
+      this.emit({ type: "session", projectName, sessionId, state: this.stateSnapshot(projectName, sessionId) });
+      return;
+    }
+    if (type === "form.replied" || type === "form.cancelled" || type === "form.canceled") {
+      const form = asObj(payload.form) ?? payload;
+      const questionId = str(form.id) ?? str(payload.id);
+      if (questionId) this.resolveQuestion(projectName, sessionId, questionId);
+      return;
+    }
+
+    // ---- Compaction -----------------------------------------------------------------------
+    if (type === "session.compaction.started" || type === "session.compaction.ended" || type === "session.compaction.failed") {
+      const messageId = str(payload.inputID) ?? str(payload.assistantMessageID);
+      if (!messageId) return;
+      this.ensureMessage(projectName, sessionId, messageId, "assistant");
+      const text = type === "session.compaction.started" ? "Compacting conversation…"
+        : type === "session.compaction.failed" ? `Compaction failed${str(payload.error) ? `: ${str(payload.error)}` : ""}`
+          : "Conversation compacted";
+      this.upsertPart(projectName, sessionId, messageId, {
+        id: `${messageId}:compaction`,
+        kind: "status",
+        text,
+        status: type === "session.compaction.started" ? "running" : type === "session.compaction.failed" ? "error" : "completed",
+      });
+      return;
+    }
+    if (type === "session.compaction.delta") return;
+
+    // Event types that are deliberately not mirrored into the timeline (control plane only).
+    if (type === "session.instructions.updated" || type === "session.usage.updated" || type === "session.viewed"
+      || type === "session.synthetic" || type === "session.skill.activated" || type === "session.deleted"
+      || type === "session.forked" || type === "session.archived" || type === "session.unarchived"
+      || type === "session.moved" || type === "session.agent.selected"
+      || type === "session.metadata.updated" || type === "session.permissions" || type === "session.revert.staged"
+      || type === "session.revert.cleared" || type === "session.revert.committed" || type === "session.usage.recorded"
+      || type === "session.inbox.delivery.changed") {
+      return;
+    }
+
+    this.logUnhandled(`event.${type}`, sessionId);
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Resolution helpers shared by live events and IPC replies
+  // ---------------------------------------------------------------------------------------
+
+  resolvePermission(projectName: string, sessionId: string, requestId: string) {
+    const state = this.state(projectName, sessionId);
+    state.pendingPermissions = state.pendingPermissions.filter((item) => item.id !== requestId);
+    if (!state.pendingPermissions.length && !state.pendingQuestions.length && state.status === "needs-input") {
+      state.status = "running";
+    }
+    this.emit({ type: "permission-resolved", projectName, sessionId, requestId });
+    this.emit({ type: "session", projectName, sessionId, state: this.stateSnapshot(projectName, sessionId) });
+  }
+
+  resolveQuestion(projectName: string, sessionId: string, questionId: string) {
+    const state = this.state(projectName, sessionId);
+    state.pendingQuestions = state.pendingQuestions.filter((item) => item.id !== questionId);
+    if (!state.pendingPermissions.length && !state.pendingQuestions.length && state.status === "needs-input") {
+      state.status = "running";
+    }
+    this.emit({ type: "question-resolved", projectName, sessionId, requestId: questionId });
+    this.emit({ type: "session", projectName, sessionId, state: this.stateSnapshot(projectName, sessionId) });
+  }
+
+  replacePendingQuestions(projectName: string, sessionId: string, questions: ChatV2QuestionRequest[]) {
+    this.state(projectName, sessionId).pendingQuestions = questions;
+  }
+
+  replacePendingPermissions(projectName: string, sessionId: string, permissions: ChatV2PermissionRequest[]) {
+    this.state(projectName, sessionId).pendingPermissions = permissions;
+  }
+
+  markConnectionLost(projectName: string, sessionId: string, reason: string) {
+    const state = this.state(projectName, sessionId);
+    state.status = "stale";
+    state.error = reason;
+    this.emit({ type: "session", projectName, sessionId, state: this.stateSnapshot(projectName, sessionId) });
+  }
+
+  /** Forget per-session bookkeeping when a session is closed/reset. */
+  resetSession(projectName: string, sessionId: string) {
+    const sessionKey = this.sessionKey(projectName, sessionId);
+    for (const [key, part] of this.parts) if (key.startsWith(`${sessionKey}::`)) this.parts.delete(key);
+    for (const [key, message] of this.messages) if (message.sessionId === sessionId) this.messages.delete(key);
+    for (const [key, message] of this.localEcho) if (message.sessionId === sessionId) this.localEcho.delete(key);
+    this.executing.delete(sessionKey);
+    this.states.delete(sessionKey);
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "module": "CommonJS",
+    "moduleResolution": "Node",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "rootDir": "..",
+    "outDir": "../node_modules/.cache/chatv2-tests",
+    "types": ["node"],
+    "typeRoots": ["../node_modules/@types"]
+  },
+  "include": [
+    "../src/chatV2Store.ts",
+    "../src/types.ts",
+    "../electron/chatv2-events.ts",
+    "../electron/chatv2.ts",
+    "../electron/shell-env.ts",
+    "./**/*.test.ts"
+  ]
+}
