@@ -316,6 +316,7 @@ ipcMain.handle("sync:stop", () => getHost().stopSync());
 ipcMain.handle("sync:revoke-device", (_event, deviceId: string) => getHost().revokeDevice(deviceId));
 ipcMain.handle("sync:set-device-prompt-permission", (_event, deviceId: string, allowed: boolean) =>
   getHost().setDevicePromptPermission(deviceId, allowed));
+ipcMain.handle("sync:test-notification", (_event, deviceId: string) => getHost().sendTestNotification(deviceId));
 
 ipcMain.handle("app:get-state", async () => {
   const state = await loadState();

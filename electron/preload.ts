@@ -73,6 +73,7 @@ contextBridge.exposeInMainWorld("opencode", {
   revokeSyncDevice: (deviceId: string) => ipcRenderer.invoke("sync:revoke-device", deviceId),
   setSyncDevicePromptPermission: (deviceId: string, allowed: boolean) =>
     ipcRenderer.invoke("sync:set-device-prompt-permission", deviceId, allowed),
+  testSyncNotification: (deviceId: string) => ipcRenderer.invoke("sync:test-notification", deviceId),
   onSyncStatus: (callback: (status: SyncStatus) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, status: SyncStatus) => callback(status);
     ipcRenderer.on("sync:status", listener);

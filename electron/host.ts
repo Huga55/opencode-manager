@@ -558,6 +558,10 @@ export class OpenCodeHost extends EventEmitter {
     return this.requireSyncServer().setDevicePromptPermission(deviceId, allowed);
   }
 
+  sendTestNotification(deviceId: string): boolean {
+    return this.requireSyncServer().sendTestNotification(deviceId);
+  }
+
   /** Publish the current session snapshot to paired devices. */
   async publishSyncSnapshot(): Promise<void> {
     try {

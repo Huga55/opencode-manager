@@ -236,6 +236,7 @@ export type OpenCodeBridge = {
   stopSync: () => Promise<SyncStatus>;
   revokeSyncDevice: (deviceId: string) => Promise<SyncStatus>;
   setSyncDevicePromptPermission: (deviceId: string, allowed: boolean) => Promise<SyncStatus>;
+  testSyncNotification: (deviceId: string) => Promise<boolean>;
   onSyncStatus: (callback: (status: SyncStatus) => void) => () => void;
   checkForUpdates: () => Promise<{ version: string }>;
   installUpdate: () => Promise<void>;

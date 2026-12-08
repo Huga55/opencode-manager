@@ -4,6 +4,7 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  Bell,
   ChevronDown,
   ChevronRight,
   FilePlus2,
@@ -160,6 +161,7 @@ export default function App() {
   const [syncAddress, setSyncAddress] = useState("");
   const [syncQr, setSyncQr] = useState("");
   const [syncClock, setSyncClock] = useState(Date.now());
+  const [syncTestMessage, setSyncTestMessage] = useState<string | null>(null);
   const chatScroll = useRef<HTMLDivElement>(null);
   const stickToChatBottom = useRef(true);
   const chatScrollAnimation = useRef<number | null>(null);
@@ -529,6 +531,18 @@ export default function App() {
     void runSyncAction(() => window.opencode.setSyncDevicePromptPermission(device.id, false));
   };
 
+  const testSyncNotification = async (device: SyncStatus["devices"][number]) => {
+    setError("");
+    setSyncTestMessage(null);
+    try {
+      const sent = await window.opencode.testSyncNotification(device.id);
+      if (!sent) throw new Error(t("testNotificationOffline"));
+      setSyncTestMessage(t("testNotificationSent", { device: device.name }));
+    } catch (reason) {
+      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+    }
+  };
+
   const confirmDevicePromptPermission = () => {
     if (!pendingPromptPermission) return;
     const device = pendingPromptPermission;
@@ -538,6 +552,7 @@ export default function App() {
 
   const openSyncDialog = async () => {
     setSyncDialog(true);
+    setSyncTestMessage(null);
     try {
       const current = await window.opencode.getSyncStatus();
       setSyncInfo(current);
@@ -1240,6 +1255,15 @@ export default function App() {
                     <span className="switch"><span /></span>
                     {t(device.canSendPrompts ? "mobilePromptsAllowed" : "mobilePromptsBlocked")}
                   </button>
+                  <button
+                    type="button"
+                    className="sync-test-notification-button"
+                    onClick={() => void testSyncNotification(device)}
+                    disabled={!device.connected}
+                    title={t("testNotificationHint")}
+                  >
+                    <Bell size={11} /> {t("testNotification")}
+                  </button>
                   <button className="sync-revoke-button" onClick={() => void runSyncAction(() => window.opencode.revokeSyncDevice(device.id))}>
                     {t("revokeDevice")}
                   </button>
@@ -1248,6 +1272,7 @@ export default function App() {
             ))
             : <p className="sync-empty-devices">{t("noPairedDevices")}</p>}
         </div>
+        {syncTestMessage && <p className="sync-test-message">{syncTestMessage}</p>}
         </section>
       </div>
       {pendingPromptPermission && (

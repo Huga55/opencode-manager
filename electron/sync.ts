@@ -336,6 +336,22 @@ export class DesktopSyncServer {
       this.sendSnapshot(socket, this.devices.get(deviceId))));
   }
 
+  /** Queues a real sync event so the phone exercises its normal notification path. */
+  sendTestNotification(deviceId: string): boolean {
+    const socket = this.connected.get(deviceId);
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    socket.send(JSON.stringify({
+      type: "event",
+      projectName: "OpenCode Manager",
+      sessionId: `notification-test-${deviceId}`,
+      sessionTitle: "OpenCode Pulse",
+      status: "completed",
+      testNotification: true,
+      sentAt: Date.now(),
+    }));
+    return true;
+  }
+
   private async startServer(): Promise<void> {
     const { cert, privateKey } = await this.loadCertificate();
     this.certificateFingerprint = createHash("sha256")

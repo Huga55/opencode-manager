@@ -393,6 +393,10 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: #8
 .sync-permission-toggle.enabled .switch span { transform: translateX(10px); background: #e7ffbd; }
 .sync-revoke-button { padding: 5px 7px; border: 1px solid #49312f; border-radius: 5px; color: #d99a91; background: #211918; font-size: 9px; cursor: pointer; }
 .sync-revoke-button:hover { border-color: #70413c; color: #f0b0a8; background: #30201f; }
+.sync-test-notification-button { display: inline-flex; align-items: center; gap: 4px; padding: 5px 7px; border: 1px solid #3c4b2f; border-radius: 5px; color: #c7dd9d; background: #1a2016; font-size: 9px; cursor: pointer; }
+.sync-test-notification-button:hover:not(:disabled) { border-color: #5f7a43; color: #e2f5bd; background: #222b1b; }
+.sync-test-notification-button:disabled { color: #666c75; border-color: #34383f; background: #191b1f; cursor: not-allowed; }
+.sync-test-message { margin: 10px 2px 0; color: #b9d38f; font-size: 10px; }
 .permission-backdrop { z-index: 25; }
 .sync-empty-devices { margin: 0; color: #737a84; font-size: 10px; }
 .secondary-button { padding: 8px 11px; border: 1px solid #353940; border-radius: 7px; color: #a4aab4; background: #1b1e23; font-size: 10px; cursor: pointer; }
