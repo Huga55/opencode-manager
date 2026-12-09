@@ -212,6 +212,17 @@ test("forms (questions) behave like permissions", () => {
   assert.equal(answered?.type === "session" ? answered.state.pendingQuestions.length : -1, 0);
 });
 
+test("a finished turn clears a stale form instead of keeping a 404 card", () => {
+  const { send, events } = createAdapter();
+  send("form.created", { form: { id: "form_stale", title: "Old question", fields: [{ key: "path" }] } });
+  send("session.execution.started", {});
+  send("session.execution.succeeded", {});
+  const state = events.filter((event) => event.type === "session").at(-1);
+  assert.equal(state?.type === "session" ? state.state.pendingQuestions.length : -1, 0);
+  assert.equal(state?.type === "session" ? state.state.status : "", "completed");
+  assert.ok(events.some((event) => event.type === "question-resolved" && event.requestId === "form_stale"));
+});
+
 test("optimistic user message is echoed immediately and removed when the server rejects it", () => {
   const { adapter, events } = createAdapter();
   adapter.addLocalUserMessage(PROJECT, SESSION, {

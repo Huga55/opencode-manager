@@ -1161,9 +1161,15 @@ export class ChatV2Manager extends EventEmitter {
           questions.push({ id, sessionID: sessionId, title: str(form.title) ?? "Question", fields: form.fields, metadata: asObj(form.metadata) ?? undefined });
         }
         const stateKey = `${projectName}::${sessionId}`;
-        const reconciled = reconcilePending(this.adapter.state(projectName, sessionId).pendingQuestions, questions, this.emptyFormStreak.get(stateKey) ?? 0);
+        const previousQuestions = this.adapter.state(projectName, sessionId).pendingQuestions;
+        const reconciled = reconcilePending(previousQuestions, questions, this.emptyFormStreak.get(stateKey) ?? 0);
         this.emptyFormStreak.set(stateKey, reconciled.emptyStreak);
         this.adapter.replacePendingQuestions(projectName, sessionId, reconciled.items);
+        for (const previous of previousQuestions) {
+          if (!reconciled.items.some((item) => item.id === previous.id)) {
+            this.adapter.resolveQuestion(projectName, sessionId, previous.id);
+          }
+        }
       }
     } catch { /* endpoint shape may vary; keep the visible card */ }
     // best-effort refresh of pending permissions
@@ -1180,9 +1186,15 @@ export class ChatV2Manager extends EventEmitter {
           permissions.push({ id, sessionId, action: str(permission.action) ?? "permission", resources: arr(permission.resources).map(String), message: str(permission.message), metadata: asObj(permission.metadata) ?? undefined });
         }
         const stateKey = `${projectName}::${sessionId}`;
-        const reconciled = reconcilePending(this.adapter.state(projectName, sessionId).pendingPermissions, permissions, this.emptyPermissionStreak.get(stateKey) ?? 0);
+        const previousPermissions = this.adapter.state(projectName, sessionId).pendingPermissions;
+        const reconciled = reconcilePending(previousPermissions, permissions, this.emptyPermissionStreak.get(stateKey) ?? 0);
         this.emptyPermissionStreak.set(stateKey, reconciled.emptyStreak);
         this.adapter.replacePendingPermissions(projectName, sessionId, reconciled.items);
+        for (const previous of previousPermissions) {
+          if (!reconciled.items.some((item) => item.id === previous.id)) {
+            this.adapter.resolvePermission(projectName, sessionId, previous.id);
+          }
+        }
       }
     } catch { /* keep the visible card */ }
 
@@ -1573,6 +1585,11 @@ export class ChatV2Manager extends EventEmitter {
         headers: this.authHeaders(server, { "content-type": "application/json" }),
         body: JSON.stringify({ decision: reply }),
       }, 10000);
+      if (res.status === 404 && /permission.*not found/i.test(bodyText)) {
+        this.adapter.resolvePermission(projectName, sessionId, requestId);
+        this.log(`permission reply already resolved mode=${mode} requestId=${requestId}`);
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 300)}` : ""}`);
       this.adapter.resolvePermission(projectName, sessionId, requestId);
       this.log(`permission reply ok mode=${mode} requestId=${requestId}`);
@@ -1593,6 +1610,11 @@ export class ChatV2Manager extends EventEmitter {
         headers: this.authHeaders(server, { "content-type": "application/json" }),
         body: JSON.stringify({ answer }),
       }, 15000);
+      if (res.status === 404 && /form.*not found/i.test(bodyText)) {
+        this.adapter.resolveQuestion(projectName, sessionId, questionId);
+        this.log(`question reply already resolved mode=${mode} questionId=${questionId}`);
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 300)}` : ""}`);
       this.adapter.resolveQuestion(projectName, sessionId, questionId);
       this.log(`question reply ok mode=${mode} questionId=${questionId}`);

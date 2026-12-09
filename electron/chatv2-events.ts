@@ -296,6 +296,17 @@ export class V2EventAdapter {
   setStatus(projectName: string, sessionId: string, status: ChatV2RunStatus, error?: string): void {
     const state = this.state(projectName, sessionId);
     let next = status;
+    // A completed turn cannot still be waiting for a form. OpenCode can omit the form.replied
+    // event, and keeping the old card made the UI try to answer a 404 form forever. Permissions
+    // stay in needs-input until explicitly answered (some OpenCode builds finish the execution
+    // while the permission prompt is still live).
+    if ((next === "completed" || next === "failed" || next === "cancelled") && state.pendingQuestions.length) {
+      const staleQuestions = state.pendingQuestions;
+      state.pendingQuestions = [];
+      for (const question of staleQuestions) {
+        this.emit({ type: "question-resolved", projectName, sessionId, requestId: question.id });
+      }
+    }
     // While OpenCode is waiting for a human, an execution event must not make the UI look done.
     if ((next === "completed" || next === "idle") && (state.pendingPermissions.length || state.pendingQuestions.length)) {
       next = "needs-input";
