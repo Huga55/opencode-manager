@@ -82,6 +82,8 @@ export class ChatV2Manager extends EventEmitter {
   /** Consecutive authoritative empty lists, so one transient empty response cannot hide a card. */
   private emptyFormStreak = new Map<string, number>();
   private emptyPermissionStreak = new Map<string, number>();
+  private interactionRechecks = new Map<string, ReturnType<typeof setTimeout>>();
+  private pendingInteractionWatch = new Map<string, ReturnType<typeof setTimeout>>();
   private adapter: V2EventAdapter;
   private shellEnv: ShellEnvResolver;
   private cache?: ChatV2Cache;
@@ -94,7 +96,12 @@ export class ChatV2Manager extends EventEmitter {
   }) {
     super();
     this.adapter = new V2EventAdapter({
-      emit: (event) => this.emit("event", event),
+      emit: (event) => {
+        this.emit("event", event);
+        if (event.type === "question" || event.type === "permission") {
+          this.watchPendingInteractions(event.projectName, event.sessionId);
+        }
+      },
       log: (message) => this.log(message),
       now: opts.now,
     });
@@ -750,6 +757,10 @@ export class ChatV2Manager extends EventEmitter {
     this.historyLoaded.clear();
     this.emptyFormStreak.clear();
     this.emptyPermissionStreak.clear();
+    for (const timer of this.interactionRechecks.values()) clearTimeout(timer);
+    this.interactionRechecks.clear();
+    for (const timer of this.pendingInteractionWatch.values()) clearTimeout(timer);
+    this.pendingInteractionWatch.clear();
     for (const mapKey of [...this.appliedModels.keys()]) {
       if (mapKey.startsWith(`${key}::`)) this.appliedModels.delete(mapKey);
     }
@@ -1147,56 +1158,13 @@ export class ChatV2Manager extends EventEmitter {
       this.adapter.setModel(projectName, sessionId, mapModelRef(sessionInfo.model), false);
     }
 
-    // best-effort refresh of pending questions
-    try {
-      const { res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(sessionId)}/form`, { method: "GET", headers: this.authHeaders(server) }, 10000);
-      if (res.ok) {
-        const items = Array.isArray(json) ? json : arr(asObj(json)?.data);
-        const questions: ChatV2QuestionRequest[] = [];
-        for (const item of items) {
-          const form = asObj(item);
-          if (!form) continue;
-          const id = str(form.id);
-          if (!id) continue;
-          questions.push({ id, sessionID: sessionId, title: str(form.title) ?? "Question", fields: form.fields, metadata: asObj(form.metadata) ?? undefined });
-        }
-        const stateKey = `${projectName}::${sessionId}`;
-        const previousQuestions = this.adapter.state(projectName, sessionId).pendingQuestions;
-        const reconciled = reconcilePending(previousQuestions, questions, this.emptyFormStreak.get(stateKey) ?? 0);
-        this.emptyFormStreak.set(stateKey, reconciled.emptyStreak);
-        this.adapter.replacePendingQuestions(projectName, sessionId, reconciled.items);
-        for (const previous of previousQuestions) {
-          if (!reconciled.items.some((item) => item.id === previous.id)) {
-            this.adapter.resolveQuestion(projectName, sessionId, previous.id);
-          }
-        }
-      }
-    } catch { /* endpoint shape may vary; keep the visible card */ }
-    // best-effort refresh of pending permissions
-    try {
-      const { res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(sessionId)}/permission`, { method: "GET", headers: this.authHeaders(server) }, 10000);
-      if (res.ok) {
-        const items = Array.isArray(json) ? json : arr(asObj(json)?.data);
-        const permissions: ChatV2PermissionRequest[] = [];
-        for (const item of items) {
-          const permission = asObj(item);
-          if (!permission) continue;
-          const id = str(permission.id);
-          if (!id) continue;
-          permissions.push({ id, sessionId, action: str(permission.action) ?? "permission", resources: arr(permission.resources).map(String), message: str(permission.message), metadata: asObj(permission.metadata) ?? undefined });
-        }
-        const stateKey = `${projectName}::${sessionId}`;
-        const previousPermissions = this.adapter.state(projectName, sessionId).pendingPermissions;
-        const reconciled = reconcilePending(previousPermissions, permissions, this.emptyPermissionStreak.get(stateKey) ?? 0);
-        this.emptyPermissionStreak.set(stateKey, reconciled.emptyStreak);
-        this.adapter.replacePendingPermissions(projectName, sessionId, reconciled.items);
-        for (const previous of previousPermissions) {
-          if (!reconciled.items.some((item) => item.id === previous.id)) {
-            this.adapter.resolvePermission(projectName, sessionId, previous.id);
-          }
-        }
-      }
-    } catch { /* keep the visible card */ }
+    if (await this.refreshPendingInteractions(server, projectName, sessionId)) {
+      this.scheduleInteractionRecheck(server, projectName, sessionId);
+    }
+    const pendingAfterRefresh = this.adapter.state(projectName, sessionId);
+    if (pendingAfterRefresh.pendingQuestions.length || pendingAfterRefresh.pendingPermissions.length) {
+      this.watchPendingInteractions(projectName, sessionId);
+    }
 
     // Derive the run status from authoritative server state, never from "an assistant message
     // exists". `/api/session/active` is the live signal; `outcome` is the terminal outcome.
@@ -1562,6 +1530,106 @@ export class ChatV2Manager extends EventEmitter {
       }
     }
     return [...models].sort();
+  }
+
+  /**
+   * Reconcile visible forms/permissions with the server. Returns true when an empty response
+   * needs one confirmation re-check; the second empty response clears the stale card.
+   */
+  private async refreshPendingInteractions(server: ServerHandle, projectName: string, sessionId: string): Promise<boolean> {
+    let needsRecheck = false;
+    const stateKey = `${projectName}::${sessionId}`;
+    try {
+      const { res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(sessionId)}/form`, { method: "GET", headers: this.authHeaders(server) }, 10000);
+      if (res.ok) {
+        const items = Array.isArray(json) ? json : arr(asObj(json)?.data);
+        const questions: ChatV2QuestionRequest[] = [];
+        for (const item of items) {
+          const form = asObj(item);
+          if (!form) continue;
+          const id = str(form.id);
+          if (!id) continue;
+          questions.push({ id, sessionID: sessionId, title: str(form.title) ?? "Question", fields: form.fields, metadata: asObj(form.metadata) ?? undefined });
+        }
+        const previousQuestions = this.adapter.state(projectName, sessionId).pendingQuestions;
+        const reconciled = reconcilePending(previousQuestions, questions, this.emptyFormStreak.get(stateKey) ?? 0);
+        this.emptyFormStreak.set(stateKey, reconciled.emptyStreak);
+        this.adapter.replacePendingQuestions(projectName, sessionId, reconciled.items);
+        for (const previous of previousQuestions) {
+          if (!reconciled.items.some((item) => item.id === previous.id)) {
+            this.adapter.resolveQuestion(projectName, sessionId, previous.id);
+          }
+        }
+        if (questions.length === 0 && previousQuestions.length > 0 && reconciled.items.length > 0) needsRecheck = true;
+      }
+    } catch { /* endpoint shape may vary; keep the visible card */ }
+    try {
+      const { res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(sessionId)}/permission`, { method: "GET", headers: this.authHeaders(server) }, 10000);
+      if (res.ok) {
+        const items = Array.isArray(json) ? json : arr(asObj(json)?.data);
+        const permissions: ChatV2PermissionRequest[] = [];
+        for (const item of items) {
+          const permission = asObj(item);
+          if (!permission) continue;
+          const id = str(permission.id);
+          if (!id) continue;
+          permissions.push({ id, sessionId, action: str(permission.action) ?? "permission", resources: arr(permission.resources).map(String), message: str(permission.message), metadata: asObj(permission.metadata) ?? undefined });
+        }
+        const previousPermissions = this.adapter.state(projectName, sessionId).pendingPermissions;
+        const reconciled = reconcilePending(previousPermissions, permissions, this.emptyPermissionStreak.get(stateKey) ?? 0);
+        this.emptyPermissionStreak.set(stateKey, reconciled.emptyStreak);
+        this.adapter.replacePendingPermissions(projectName, sessionId, reconciled.items);
+        for (const previous of previousPermissions) {
+          if (!reconciled.items.some((item) => item.id === previous.id)) {
+            this.adapter.resolvePermission(projectName, sessionId, previous.id);
+          }
+        }
+        if (permissions.length === 0 && previousPermissions.length > 0 && reconciled.items.length > 0) needsRecheck = true;
+      }
+    } catch { /* keep the visible card */ }
+    return needsRecheck;
+  }
+
+  private scheduleInteractionRecheck(server: ServerHandle, projectName: string, sessionId: string): void {
+    const key = `${projectName}::${sessionId}`;
+    if (this.interactionRechecks.has(key)) return;
+    const timer = setTimeout(() => {
+      this.interactionRechecks.delete(key);
+      void this.refreshPendingInteractions(server, projectName, sessionId)
+        .catch((error: unknown) => this.log(`interaction recheck failed sessionId=${sessionId}: ${this.errMsg(error)}`));
+    }, 1500);
+    this.interactionRechecks.set(key, timer);
+  }
+
+  /** While a form/permission is visible, periodically confirm it still exists on the server. */
+  private watchPendingInteractions(projectName: string, sessionId: string): void {
+    const key = `${projectName}::${sessionId}`;
+    if (this.pendingInteractionWatch.has(key)) return;
+    const tick = async () => {
+      const state = this.adapter.state(projectName, sessionId);
+      if (!state.pendingQuestions.length && !state.pendingPermissions.length) {
+        this.pendingInteractionWatch.delete(key);
+        return;
+      }
+      const server = [...this.servers.values()].find((handle) => handle.sessions.has(sessionId));
+      if (!server) {
+        this.pendingInteractionWatch.delete(key);
+        return;
+      }
+      try {
+        const needsRecheck = await this.refreshPendingInteractions(server, projectName, sessionId);
+        if (needsRecheck) this.scheduleInteractionRecheck(server, projectName, sessionId);
+      } catch (error) {
+        this.log(`interaction watch failed sessionId=${sessionId}: ${this.errMsg(error)}`);
+      }
+      const next = this.adapter.state(projectName, sessionId);
+      if (next.pendingQuestions.length || next.pendingPermissions.length) {
+        this.pendingInteractionWatch.set(key, setTimeout(() => { void tick(); }, 15_000));
+      } else {
+        this.pendingInteractionWatch.delete(key);
+      }
+    };
+    this.pendingInteractionWatch.set(key, setTimeout(() => { void tick(); }, 5_000));
   }
 
   /** Authoritative check whether OpenCode still has work running for this session. */
