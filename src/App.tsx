@@ -196,13 +196,27 @@ export default function App() {
   useEffect(() => {
     if (!project || !session) return;
     let cancelled = false;
+    let timedOut = false;
     setV2Loading(true);
     setV2Error("");
+    const timeout = window.setTimeout(() => {
+      if (cancelled) return;
+      timedOut = true;
+      setV2Loading(false);
+      setV2Error(t("sessionLoadTimeout"));
+    }, 45_000);
     void window.opencode.v2GetSnapshot(project.name, session.id, sandbox)
-      .then((snap) => { if (!cancelled) setV2Snapshots((cur) => ({ ...cur, [chatV2Key(project.name, session.id)]: mergeV2Snapshot(cur[chatV2Key(project.name, session.id)], snap) })); })
+      .then((snap) => {
+        if (cancelled) return;
+        if (timedOut) setV2Error("");
+        setV2Snapshots((cur) => ({ ...cur, [chatV2Key(project.name, session.id)]: mergeV2Snapshot(cur[chatV2Key(project.name, session.id)], snap) }));
+      })
       .catch((reason: unknown) => { if (!cancelled) setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language)); })
-      .finally(() => { if (!cancelled) setV2Loading(false); });
-    return () => { cancelled = true; };
+      .finally(() => {
+        window.clearTimeout(timeout);
+        if (!cancelled && !timedOut) setV2Loading(false);
+      });
+    return () => { cancelled = true; window.clearTimeout(timeout); };
   }, [project?.name, session?.id, sandbox, language]);
   const diagnosticSuffix = (value?: string) => value ? `\n${localizeProbeDiagnostic(value, language)}` : "";
   const markSessionRead = useCallback((projectName: string, sessionId: string) => {

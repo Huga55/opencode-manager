@@ -87,6 +87,8 @@ export type SyncSnapshot = {
       seenAt?: number;
       /** False while remote history is still warming; the phone must keep its current messages. */
       historyReady?: boolean;
+      /** Set when the last history warm attempt failed, so the phone can stop the spinner. */
+      historyError?: string;
       /** Current Chat v2 run status (running/completed/failed/cancelled/...). */
       status?: string;
       model?: { providerID: string; id: string; variant?: string };

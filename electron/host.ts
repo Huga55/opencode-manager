@@ -107,7 +107,8 @@ export class OpenCodeHost extends EventEmitter {
   private chatV2?: ChatV2Manager;
   private syncServer?: DesktopSyncServer;
   private readonly pendingPrompts = new Set<string>();
-  private readonly warmingSessions = new Set<string>();
+  private readonly warmingSessions = new Map<string, number>();
+  private readonly syncHistoryErrors = new Map<string, string>();
   private syncPublishTimer?: ReturnType<typeof setTimeout>;
   private syncPublishChain: Promise<void> = Promise.resolve();
   private shuttingDown = false;
@@ -209,6 +210,8 @@ export class OpenCodeHost extends EventEmitter {
     await this.deleteV2Session(projectName, sessionId, state.sandbox);
     project.sessions.splice(sessionIndex, 1);
     this.sessionTitles.delete(`${projectName}::${sessionId}`);
+    this.syncHistoryErrors.delete(this.syncHistoryKey(projectName, sessionId, false));
+    this.syncHistoryErrors.delete(this.syncHistoryKey(projectName, sessionId, true));
     if (project.activeSessionId === sessionId) {
       project.activeSessionId = project.sessions[0]?.id ?? "";
     }
@@ -364,6 +367,7 @@ export class OpenCodeHost extends EventEmitter {
     pendingQuestions?: SyncQuestion[];
     pendingPermissions?: SyncPermission[];
     historyReady?: boolean;
+    historyError?: string;
   }> {
     const sandbox = state.sandbox;
     const ocId = sessionV2Id(session, sandbox);
@@ -385,30 +389,42 @@ export class OpenCodeHost extends EventEmitter {
     // Do not block the phone snapshot on starting an OpenCode server or loading remote history.
     // Return the metadata immediately and warm the history in the background; the phone gets a
     // follow-up snapshot as soon as the warm load finishes.
+    const historyKey = this.syncHistoryKey(projectName, session.id, state.sandbox);
     this.warmV2Session(projectName, session, state);
-    return { messages: [], historyReady: false };
+    const startedWarming = this.warmingSessions.get(historyKey);
+    const stuck = startedWarming !== undefined && Date.now() - startedWarming > 60_000;
+    const historyError = this.syncHistoryErrors.get(historyKey)
+      ?? (stuck ? "History loading timed out after 60 seconds." : undefined);
+    return { messages: [], historyReady: historyError !== undefined, ...(historyError ? { historyError } : {}) };
+  }
+
+  private syncHistoryKey(projectName: string, sessionId: string, sandbox: boolean): string {
+    return `${sandbox ? "sandbox" : "local"}::${projectName}::${sessionId}`;
   }
 
   private warmV2Session(projectName: string, session: StoredSession, state: AppState): void {
     const sandbox = state.sandbox;
     const ocId = sessionV2Id(session, sandbox);
     if (!ocId) return;
-    const key = `${sandbox ? "sandbox" : "local"}::${projectName}::${session.id}`;
+    const key = this.syncHistoryKey(projectName, session.id, sandbox);
     if (this.warmingSessions.has(key)) return;
-    this.warmingSessions.add(key);
+    this.warmingSessions.set(key, Date.now());
     const cwd = projectPath(state.workspacePath, projectName);
     const startedAt = Date.now();
     void this.getChatV2()
       .getSnapshot(projectName, cwd, sandbox ? sandboxExecutable(state) : null, ocId)
       .then((snapshot) => {
+        this.syncHistoryErrors.delete(key);
         this.logLine(`[sync] v2 history warmed project=${projectName} session=${session.id} messages=${snapshot.messages.length} ms=${Date.now() - startedAt}`);
-        this.scheduleSyncPublish();
       })
       .catch((error: unknown) => {
-        this.logLine(`[sync] v2 history warm failed project=${projectName} session=${session.id}: ${error instanceof Error ? error.message : String(error)}`);
+        const message = error instanceof Error ? error.message : String(error);
+        this.syncHistoryErrors.set(key, message);
+        this.logLine(`[sync] v2 history warm failed project=${projectName} session=${session.id}: ${message}`);
       })
       .finally(() => {
         this.warmingSessions.delete(key);
+        this.scheduleSyncPublish();
       });
   }
 
@@ -439,6 +455,7 @@ export class OpenCodeHost extends EventEmitter {
           ...(sync.pendingQuestions?.length ? { pendingQuestions: sync.pendingQuestions } : {}),
           ...(sync.pendingPermissions?.length ? { pendingPermissions: sync.pendingPermissions } : {}),
           ...(sync.historyReady === false ? { historyReady: false } : {}),
+          ...(sync.historyError ? { historyError: sync.historyError } : {}),
           messages: sync.messages,
         });
       }
