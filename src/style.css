@@ -388,6 +388,7 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: #8
 .sync-device-name { min-width: 0; flex: 1; overflow: hidden; color: #c6cbd2; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .sync-device-status { font-size: 9px; white-space: nowrap; }
 .sync-device-status > span { width: 6px; height: 6px; }
+.sync-device-address { color: #7f8792; font-family: var(--mono); font-size: 8px; white-space: nowrap; }
 .sync-device-actions { display: flex; align-items: center; gap: 8px; }
 .sync-permission-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 4px 5px; border: 0; border-radius: 5px; color: #858b96; background: transparent; font-size: 9px; white-space: nowrap; cursor: pointer; }
 .sync-permission-toggle:hover { color: #d7dbe1; background: #202329; }

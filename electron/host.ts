@@ -391,10 +391,7 @@ export class OpenCodeHost extends EventEmitter {
     // follow-up snapshot as soon as the warm load finishes.
     const historyKey = this.syncHistoryKey(projectName, session.id, state.sandbox);
     this.warmV2Session(projectName, session, state);
-    const startedWarming = this.warmingSessions.get(historyKey);
-    const stuck = startedWarming !== undefined && Date.now() - startedWarming > 60_000;
-    const historyError = this.syncHistoryErrors.get(historyKey)
-      ?? (stuck ? "History loading timed out after 60 seconds." : undefined);
+    const historyError = this.syncHistoryErrors.get(historyKey);
     return { messages: [], historyReady: historyError !== undefined, ...(historyError ? { historyError } : {}) };
   }
 

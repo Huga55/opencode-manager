@@ -55,6 +55,7 @@ export type SyncDevice = {
   connected: boolean;
   lastSeenAt: number;
   canSendPrompts: boolean;
+  lastAddress?: string;
 };
 export type SyncStatus = {
   enabled: boolean;

@@ -131,6 +131,7 @@ export default function App() {
   const [v2Snapshots, setV2Snapshots] = useState<Record<string, import("./types").ChatV2Snapshot>>({});
   const [v2Busy, setV2Busy] = useState(false);
   const [v2Loading, setV2Loading] = useState(false);
+  const [v2SlowLoading, setV2SlowLoading] = useState(false);
   const [v2Error, setV2Error] = useState("");
   const [v2QuestionDrafts, setV2QuestionDrafts] = useState<Record<string, string>>({});
   const [expandedV2Activities, setExpandedV2Activities] = useState<Set<string>>(new Set());
@@ -196,27 +197,28 @@ export default function App() {
   useEffect(() => {
     if (!project || !session) return;
     let cancelled = false;
-    let timedOut = false;
     setV2Loading(true);
+    setV2SlowLoading(false);
     setV2Error("");
-    const timeout = window.setTimeout(() => {
-      if (cancelled) return;
-      timedOut = true;
-      setV2Loading(false);
-      setV2Error(t("sessionLoadTimeout"));
-    }, 45_000);
+    // Long histories are legitimate. Never abort the request by a UI timer; just tell the user
+    // that it is taking longer than usual.
+    const slowTimer = window.setTimeout(() => {
+      if (!cancelled) setV2SlowLoading(true);
+    }, 20_000);
     void window.opencode.v2GetSnapshot(project.name, session.id, sandbox)
       .then((snap) => {
         if (cancelled) return;
-        if (timedOut) setV2Error("");
         setV2Snapshots((cur) => ({ ...cur, [chatV2Key(project.name, session.id)]: mergeV2Snapshot(cur[chatV2Key(project.name, session.id)], snap) }));
       })
       .catch((reason: unknown) => { if (!cancelled) setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language)); })
       .finally(() => {
-        window.clearTimeout(timeout);
-        if (!cancelled && !timedOut) setV2Loading(false);
+        window.clearTimeout(slowTimer);
+        if (!cancelled) {
+          setV2SlowLoading(false);
+          setV2Loading(false);
+        }
       });
-    return () => { cancelled = true; window.clearTimeout(timeout); };
+    return () => { cancelled = true; window.clearTimeout(slowTimer); };
   }, [project?.name, session?.id, sandbox, language]);
   const diagnosticSuffix = (value?: string) => value ? `\n${localizeProbeDiagnostic(value, language)}` : "";
   const markSessionRead = useCallback((projectName: string, sessionId: string) => {
@@ -1377,6 +1379,7 @@ export default function App() {
                   <span className={`sync-device-status ${device.connected ? "connected" : ""}`}>
                     <span />{t(device.connected ? "deviceOnline" : "deviceOffline")}
                   </span>
+                  {device.lastAddress && <span className="sync-device-address">{t("connectedVia", { address: device.lastAddress })}</span>}
                 </div>
                 <div className="sync-device-actions">
                   <button
@@ -1752,7 +1755,7 @@ export default function App() {
                 <div className="prompt-suggestion" onClick={() => setDraft(t("promptSuggestion"))}>
                   <span>↳</span> {t("promptSuggestion")}
                 </div>
-                {v2Loading && <p className="v2-status-line"><LoaderCircle className="spin" size={13} /> {t("loadingSession")}</p>}
+                {v2Loading && <p className="v2-status-line"><LoaderCircle className="spin" size={13} /> {t(v2SlowLoading ? "loadingSessionSlow" : "loadingSession")}</p>}
                 {v2Error && <p className="v2-error-line">{v2Error}</p>}
               </div>
             ) : (
@@ -1970,7 +1973,7 @@ export default function App() {
                 <span className="composer-command-hint">{t("chatCommandsHint")}</span>
               </div>
               <div className="composer-actions">
-                {v2Loading && !v2RunActive && <span className="composer-status">{t("loadingSession")}</span>}
+                {v2Loading && !v2RunActive && <span className="composer-status">{t(v2SlowLoading ? "loadingSessionSlow" : "loadingSession")}</span>}
                 <button
                   className={`send-button ${v2RunActive ? "stop" : ""}`}
                   onClick={v2RunActive ? stop : send}

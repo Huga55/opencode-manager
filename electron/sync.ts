@@ -21,6 +21,8 @@ export type SyncDeviceSnapshot = {
   connected: boolean;
   lastSeenAt: number;
   canSendPrompts: boolean;
+  /** Desktop address the phone used for its latest connection (LAN or Tailscale). */
+  lastAddress?: string;
 };
 
 export type SyncStatus = {
@@ -119,6 +121,7 @@ type StoredDevice = {
   pairedAt: number;
   lastSeenAt: number;
   canSendPrompts?: boolean;
+  lastAddress?: string;
 };
 
 type PairRequest = { code?: unknown; deviceName?: unknown };
@@ -156,16 +159,23 @@ function isTailscaleIPv4(address: string): boolean {
   return parts.length === 4 && parts.every(Number.isFinite) && parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
 }
 
+const VIRTUAL_INTERFACE = /(vEthernet|Hyper-V|VirtualBox|VMware|WSL|Loopback|docker|br-|veth|TAP|TUN|Tailscale)/i;
+
 function getLanAddresses(): string[] {
-  const addresses = new Set<string>();
-  for (const entries of Object.values(os.networkInterfaces())) {
-    for (const entry of entries ?? []) {
-      if (entry.family === "IPv4" && !entry.internal && !entry.address.startsWith("169.254.") && !isTailscaleIPv4(entry.address)) {
-        addresses.add(entry.address);
+  const collect = (skipVirtual: boolean): Set<string> => {
+    const addresses = new Set<string>();
+    for (const [name, entries] of Object.entries(os.networkInterfaces())) {
+      if (skipVirtual && VIRTUAL_INTERFACE.test(name)) continue;
+      for (const entry of entries ?? []) {
+        if (entry.family === "IPv4" && !entry.internal && !entry.address.startsWith("169.254.") && !isTailscaleIPv4(entry.address)) {
+          addresses.add(entry.address);
+        }
       }
     }
-  }
-  return [...addresses].sort();
+    return addresses;
+  };
+  const preferred = collect(true);
+  return [...(preferred.size ? preferred : collect(false))].sort();
 }
 
 function getRemoteAddresses(): string[] {
@@ -264,13 +274,14 @@ export class DesktopSyncServer {
       certificateFingerprint: this.certificateFingerprint,
       pairingCode: this.pairingExpiresAt && this.pairingExpiresAt > Date.now() ? this.pairingCode : null,
       pairingExpiresAt: this.pairingExpiresAt && this.pairingExpiresAt > Date.now() ? this.pairingExpiresAt : null,
-      devices: [...this.devices.values()].map(({ id, name, pairedAt, lastSeenAt, canSendPrompts }) => ({
+      devices: [...this.devices.values()].map(({ id, name, pairedAt, lastSeenAt, canSendPrompts, lastAddress }) => ({
         id,
         name,
         pairedAt,
         lastSeenAt,
         connected: this.connected.get(id)?.readyState === WebSocket.OPEN,
         canSendPrompts: canSendPrompts === true,
+        ...(lastAddress ? { lastAddress } : {}),
       })),
     };
   }
@@ -449,6 +460,11 @@ export class DesktopSyncServer {
       if (!this.server?.listening) {
         socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         return;
+      }
+      const usedAddress = (request.headers.host ?? "").replace(/:\d+$/, "");
+      if (usedAddress && device.lastAddress !== usedAddress) {
+        device.lastAddress = usedAddress;
+        void this.persistDevices().catch(() => undefined);
       }
       webSockets.handleUpgrade(request, socket, head, (client) => {
         this.connected.get(device.id)?.close(4000, "Connection replaced");
