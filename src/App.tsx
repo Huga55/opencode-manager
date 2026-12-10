@@ -363,9 +363,11 @@ export default function App() {
       return;
     }
     let active = true;
+    const hosts = [syncAddress, ...(syncInfo.remoteAddresses ?? [])].filter(Boolean);
     const payload = JSON.stringify({
       version: 1,
       host: syncAddress,
+      hosts,
       port: syncInfo.port,
       code: syncInfo.pairingCode,
       fingerprint: syncInfo.certificateFingerprint,
@@ -740,7 +742,7 @@ export default function App() {
       openAuthDialog();
       return;
     }
-    if (!project || !session || !prompt.trim() || v2Busy || v2Loading) return;
+    if (!project || !session || !prompt.trim() || v2Busy) return;
     if (!environment?.opencode) {
       setError(t("installOpenCodeRestart"));
       return;
@@ -1338,6 +1340,11 @@ export default function App() {
                   {syncInfo.addresses.map((address) => <option key={address} value={address}>{address}:{syncInfo.port}</option>)}
                 </select>
                 : <code>{syncAddress ? `${syncAddress}:${syncInfo.port}` : t("syncNoNetwork")}</code>}
+              {syncInfo.remoteAddresses.length > 0 && <>
+                <div className="sync-field-label">{t("syncRemoteAddresses")}</div>
+                <code>{syncInfo.remoteAddresses.map((address) => `${address}:${syncInfo.port}`).join("  ·  ")}</code>
+                <p>{t("syncRemoteHint")}</p>
+              </>}
               <div className="sync-field-label">{t("syncCertificateFingerprint")}</div>
               <code className="sync-fingerprint">{syncInfo.certificateFingerprint.match(/.{1,4}/g)?.join(" ")}</code>
               <p>{t("syncScanQr")}</p>
@@ -1948,14 +1955,17 @@ export default function App() {
                 <span>Shift</span><span>+</span><kbd>Enter</kbd><span>{t("forNewLine")}</span><kbd>Enter</kbd><span>{t("toSend")}</span>
                 <span className="composer-command-hint">{t("chatCommandsHint")}</span>
               </div>
-              <button
-                className={`send-button ${v2RunActive ? "stop" : ""}`}
-                onClick={v2RunActive ? stop : send}
-                disabled={v2RunActive ? false : (!draft.trim() || !state.gitBashInstalled || v2Loading)}
-                title={v2RunActive ? t("stopEscape") : v2Loading ? t("loadingSession") : t("sendPrompt")}
-              >
-                {v2RunActive ? <Square size={15} fill="currentColor" /> : v2Loading ? <LoaderCircle className="spin" size={15} /> : <Send size={16} />}
-              </button>
+              <div className="composer-actions">
+                {v2Loading && !v2RunActive && <span className="composer-status">{t("loadingSession")}</span>}
+                <button
+                  className={`send-button ${v2RunActive ? "stop" : ""}`}
+                  onClick={v2RunActive ? stop : send}
+                  disabled={v2RunActive ? false : (!draft.trim() || !state.gitBashInstalled)}
+                  title={v2RunActive ? t("stopEscape") : t("sendPrompt")}
+                >
+                  {v2RunActive ? <Square size={15} fill="currentColor" /> : <Send size={16} />}
+                </button>
+              </div>
             </div>
           </div>
           <div className="composer-caption">{t("reviewGeneratedChanges")}</div>

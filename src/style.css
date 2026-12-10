@@ -272,6 +272,8 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .composer textarea::placeholder { color: #727985; }
 .composer textarea:disabled { opacity: .5; }
 .composer-footer { display: flex; align-items: center; justify-content: space-between; }
+.composer-actions { display: flex; align-items: center; gap: 8px; }
+.composer-status { color: #8e949e; font-size: 9px; white-space: nowrap; }
 .composer-hints { display: flex; align-items: center; gap: 5px; color: #737a84; font-size: 9px; }
 .composer-command-hint { margin-left: 10px; color: #8e949e; font-family: var(--mono); font-size: 8px; letter-spacing: .3px; white-space: nowrap; }
 .attach-button { display: flex; align-items: center; padding: 5px; margin-right: 5px; border: 0; border-radius: 5px; color: #838b96; background: transparent; cursor: pointer; }

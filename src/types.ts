@@ -60,6 +60,7 @@ export type SyncStatus = {
   enabled: boolean;
   port: number;
   addresses: string[];
+  remoteAddresses: string[];
   certificateFingerprint: string;
   pairingCode: string | null;
   pairingExpiresAt: number | null;

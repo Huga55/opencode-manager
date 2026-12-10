@@ -27,6 +27,8 @@ export type SyncStatus = {
   enabled: boolean;
   port: number;
   addresses: string[];
+  /** Tailscale/private-overlay addresses that work outside the home LAN. */
+  remoteAddresses: string[];
   certificateFingerprint: string;
   pairingCode: string | null;
   pairingExpiresAt: number | null;
@@ -147,13 +149,29 @@ export type SyncCommand =
 const MAX_PROMPT_BYTES = 24 * 1024;
 const REQUEST_ID_PATTERN = /^[0-9a-f-]{36}$/i;
 
+function isTailscaleIPv4(address: string): boolean {
+  const parts = address.split(".").map(Number);
+  return parts.length === 4 && parts.every(Number.isFinite) && parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
+}
+
 function getLanAddresses(): string[] {
   const addresses = new Set<string>();
   for (const entries of Object.values(os.networkInterfaces())) {
     for (const entry of entries ?? []) {
-      if (entry.family === "IPv4" && !entry.internal && !entry.address.startsWith("169.254.")) {
+      if (entry.family === "IPv4" && !entry.internal && !entry.address.startsWith("169.254.") && !isTailscaleIPv4(entry.address)) {
         addresses.add(entry.address);
       }
+    }
+  }
+  return [...addresses].sort();
+}
+
+function getRemoteAddresses(): string[] {
+  const addresses = new Set<string>();
+  for (const entries of Object.values(os.networkInterfaces())) {
+    for (const entry of entries ?? []) {
+      if (entry.internal) continue;
+      if (entry.family === "IPv4" && isTailscaleIPv4(entry.address)) addresses.add(entry.address);
     }
   }
   return [...addresses].sort();
@@ -240,6 +258,7 @@ export class DesktopSyncServer {
       enabled: Boolean(this.server?.listening),
       port: PORT,
       addresses: getLanAddresses(),
+      remoteAddresses: getRemoteAddresses(),
       certificateFingerprint: this.certificateFingerprint,
       pairingCode: this.pairingExpiresAt && this.pairingExpiresAt > Date.now() ? this.pairingCode : null,
       pairingExpiresAt: this.pairingExpiresAt && this.pairingExpiresAt > Date.now() ? this.pairingExpiresAt : null,
