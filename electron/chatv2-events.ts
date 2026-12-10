@@ -416,7 +416,7 @@ export class V2EventAdapter {
    * discarded, so a mid-run snapshot/resync can never make streamed text disappear. Returns the
    * reconciled message list, which is what the snapshot event must carry.
    */
-  seedSnapshot(projectName: string, sessionId: string, messages: ChatV2Message[]): ChatV2Message[] {
+  seedSnapshot(projectName: string, sessionId: string, messages: ChatV2Message[], preserveMissing = false): ChatV2Message[] {
     const sessionKey = this.sessionKey(projectName, sessionId);
     const live = new Map<string, ChatV2Message>();
     for (const message of this.messages.values()) if (message.sessionId === sessionId) live.set(message.id, message);
@@ -480,7 +480,7 @@ export class V2EventAdapter {
     for (const message of live.values()) {
       if (reconciled.some((item) => item.id === message.id)) continue;
       const awaitedByHistory = this.localEcho.has(message.id);
-      if (!awaitedByHistory && message.status !== "pending" && message.status !== "streaming") continue;
+      if (!preserveMissing && !awaitedByHistory && message.status !== "pending" && message.status !== "streaming") continue;
       const parts = liveParts.get(message.id) ?? message.parts;
       const kept = { ...message, parts: parts.length ? parts : message.parts };
       reconciled.push(kept);

@@ -1184,8 +1184,11 @@ export class ChatV2Manager extends EventEmitter {
     const outcome = str(sessionInfo?.outcome);
     const hasPending = state.pendingPermissions.length > 0 || state.pendingQuestions.length > 0;
     const running = active ? active.has(sessionId) : (busyAt !== undefined && (idleAt === undefined || busyAt > idleAt));
-    const reconciled = this.adapter.seedSnapshot(projectName, sessionId, messages);
-    if (historyOk) this.historyLoaded.add(`${projectName}::${sessionId}`);
+    // A partial/failed history fetch must never erase messages already shown from the cache or
+    // live stream. Only a complete history replaces the timeline authoritatively.
+    const historyAuthoritative = historyOk && historyComplete;
+    const reconciled = this.adapter.seedSnapshot(projectName, sessionId, messages, !historyAuthoritative);
+    if (historyAuthoritative) this.historyLoaded.add(`${projectName}::${sessionId}`);
     const hasStreaming = reconciled.some((message) => message.role === "assistant" && message.status === "streaming");
     let status: ChatV2RunStatus;
     if (running) status = "running";

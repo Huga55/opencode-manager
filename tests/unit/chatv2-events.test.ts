@@ -223,6 +223,21 @@ test("a finished turn clears a stale form instead of keeping a 404 card", () => 
   assert.ok(events.some((event) => event.type === "question-resolved" && event.requestId === "form_stale"));
 });
 
+test("an incomplete history snapshot keeps completed messages already shown", () => {
+  const { adapter } = createAdapter();
+  const message = {
+    id: "msg_keep",
+    sessionId: SESSION,
+    role: "assistant" as const,
+    status: "completed" as const,
+    createdAt: 100,
+    parts: [{ id: "msg_keep:text", messageId: "msg_keep", sessionId: SESSION, kind: "text" as const, text: "keep me", status: "completed" }],
+  };
+  adapter.seedSnapshot(PROJECT, SESSION, [message]);
+  assert.equal(adapter.seedSnapshot(PROJECT, SESSION, [], true).length, 1);
+  assert.equal(adapter.seedSnapshot(PROJECT, SESSION, [], false).length, 0);
+});
+
 test("optimistic user message is echoed immediately and removed when the server rejects it", () => {
   const { adapter, events } = createAdapter();
   adapter.addLocalUserMessage(PROJECT, SESSION, {
