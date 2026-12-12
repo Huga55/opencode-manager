@@ -487,9 +487,16 @@ export class DesktopSyncServer {
       });
     });
     await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
+      const onError = (error: NodeJS.ErrnoException) => {
+        if (error.code === "EADDRINUSE") {
+          reject(new Error(`Port ${PORT} is already in use. Another OpenCode Manager instance is probably still running — close it and try again.`));
+          return;
+        }
+        reject(error);
+      };
+      server.once("error", onError);
       server.listen(PORT, "0.0.0.0", () => {
-        server.removeListener("error", reject);
+        server.removeListener("error", onError);
         resolve();
       });
     });

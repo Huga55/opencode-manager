@@ -230,7 +230,18 @@ async function shutdownAll(): Promise<void> {
   await host?.shutdown();
 }
 
+// A second instance would try to bind the sync port again and break sharing for both windows.
+const singleInstance = app.requestSingleInstanceLock();
+if (!singleInstance) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    showMainWindow();
+  });
+}
+
 app.whenReady().then(async () => {
+  if (!singleInstance) return;
   host = new OpenCodeHost({
     userDataPath: app.getPath("userData"),
     gitBashPath,
