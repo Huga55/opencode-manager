@@ -177,10 +177,11 @@ export class ChatV2Manager extends EventEmitter {
   }
 
   /** Run an arbitrary command inside the given sandbox via `sbx exec` (same VM as the server). */
-  private sandboxExecCommand(server: { sandboxExe: string | null; sandboxName?: string }, inner: string): string {
+  private sandboxExecCommand(server: { sandboxExe: string | null; sandboxName?: string }, inner: string, withStdin = false): string {
     if (!server.sandboxExe) throw new Error("Missing sandbox command for sandbox transport.");
     if (!server.sandboxName) throw new Error("Missing sandbox name for sandbox transport.");
-    return `${this.sandboxExeCommand(server.sandboxExe)} exec ${this.shellQuote(server.sandboxName)} bash -lc ${this.shellQuote(inner)}`;
+    const exec = withStdin ? "exec -i" : "exec";
+    return `${this.sandboxExeCommand(server.sandboxExe)} ${exec} ${this.shellQuote(server.sandboxName)} bash -lc ${this.shellQuote(inner)}`;
   }
 
   /**
@@ -498,24 +499,31 @@ export class ChatV2Manager extends EventEmitter {
     const headers = (init?.headers as Record<string, string> | undefined) ?? {};
     const body = typeof init?.body === "string" ? init.body : undefined;
     // Build a curl command executed INSIDE the managed sandbox so it can reach 127.0.0.1 there.
-    const curlArgs: string[] = ["curl", "-sS", "-i", "--max-time", "5", "-X", method];
+    const curlArgs: string[] = ["curl", "-sS", "-i", "--max-time", String(Math.max(5, Math.ceil(timeoutMs / 1000))), "-X", method];
     for (const [key, value] of Object.entries(headers)) {
       curlArgs.push("-H", `${key}: ${value}`);
     }
     if (body !== undefined) {
-      curlArgs.push("--data-binary", body);
+      // Keep request bodies out of the Windows/sandbox command line. Large prompts and JSON with
+      // quotes used to be truncated or mangled, which OpenCode reported as "Expected a valid JSON
+      // body". The body is streamed to `sbx exec -i` over stdin instead.
+      curlArgs.push("--data-binary", "@-");
     }
     curlArgs.push(url);
     const curl = curlArgs.map((argument) => this.shellQuote(argument)).join(" ");
     // Wrap output in markers so any `sbx exec` banner/progress text can't be mistaken for the
     // HTTP response. The exit code of curl is preserved.
     const inner = `printf '\\n__CHATV2_HTTP_BEGIN__\\n'; ${curl}; __chatv2_code=$?; printf '\\n__CHATV2_HTTP_END__\\n'; exit $__chatv2_code`;
-    const command = this.sandboxExecCommand(server, inner);
+    const command = this.sandboxExecCommand(server, inner, body !== undefined);
     const safeCmd = command.replace(/(Authorization:\s*Basic\s+)[A-Za-z0-9+/=]+/gi, "$1[redacted]");
     this.log(`sandbox http ${method} ${url} cmd=${safeCmd}`);
     const launch = await this.shellEnv.launch(command, true);
     const output = await new Promise<string>((resolve, reject) => {
       const child = spawn(this.opts.gitBashPath!, launch.args, { cwd: server.cwd, env: launch.env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+      if (body !== undefined) {
+        child.stdin.write(body);
+        child.stdin.end();
+      }
       let buf = "";
       let err = "";
       const timer = setTimeout(() => {
