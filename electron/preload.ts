@@ -30,6 +30,10 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("file:write", project, path, content),
   deleteFile: (project: string, path: string) =>
     ipcRenderer.invoke("file:delete", project, path),
+  transferFile: (project: string, source: string, destinationDirectory: string, move: boolean) =>
+    ipcRenderer.invoke("file:transfer", project, source, destinationDirectory, move),
+  pasteClipboard: (project: string, destinationDirectory: string) =>
+    ipcRenderer.invoke("file:paste-clipboard", project, destinationDirectory),
   addDroppedFiles: (project: string, files: ImportedFile[], directory: string) =>
     ipcRenderer.invoke("file:add-dropped", project, files, directory),
   droppedFilePaths: (files: File[]) => files.map((file) => webUtils.getPathForFile(file)),
@@ -78,6 +82,7 @@ contextBridge.exposeInMainWorld("opencode", {
   setSyncDevicePromptPermission: (deviceId: string, allowed: boolean) =>
     ipcRenderer.invoke("sync:set-device-prompt-permission", deviceId, allowed),
   testSyncNotification: (deviceId: string) => ipcRenderer.invoke("sync:test-notification", deviceId),
+  allowSyncFirewall: () => ipcRenderer.invoke("sync:allow-firewall"),
   onSyncStatus: (callback: (status: SyncStatus) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, status: SyncStatus) => callback(status);
     ipcRenderer.on("sync:status", listener);

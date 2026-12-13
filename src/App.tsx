@@ -153,6 +153,8 @@ export default function App() {
   const [expandedDirectories, setExpandedDirectories] = useState<Record<string, boolean>>({});
   const [directoryEntries, setDirectoryEntries] = useState<Record<string, FileEntry[]>>({});
   const [loadingDirectories, setLoadingDirectories] = useState<Record<string, boolean>>({});
+  const [fileContext, setFileContext] = useState<{ x: number; y: number; entry: FileEntry | null; directory: string } | null>(null);
+  const [fileClipboard, setFileClipboard] = useState<{ mode: "copy" | "cut"; project: string; path: string } | null>(null);
   const [dropActive, setDropActive] = useState(false);
   const [dropTargetDirectory, setDropTargetDirectory] = useState<string | null>(null);
   const [pendingPromptPermission, setPendingPromptPermission] = useState<SyncStatus["devices"][number] | null>(null);
@@ -166,6 +168,8 @@ export default function App() {
   const [syncQr, setSyncQr] = useState("");
   const [syncClock, setSyncClock] = useState(Date.now());
   const [syncTestMessage, setSyncTestMessage] = useState<string | null>(null);
+  const directoryEntriesRef = useRef(directoryEntries);
+  useEffect(() => { directoryEntriesRef.current = directoryEntries; }, [directoryEntries]);
   const chatScroll = useRef<HTMLDivElement>(null);
   const stickToChatBottom = useRef(true);
   const chatScrollAnimation = useRef<number | null>(null);
@@ -338,6 +342,13 @@ export default function App() {
   }, [unreadSessions]);
 
   useEffect(() => {
+    if (!fileContext) return;
+    const close = () => setFileContext(null);
+    window.addEventListener("mousedown", close);
+    return () => window.removeEventListener("mousedown", close);
+  }, [fileContext]);
+
+  useEffect(() => {
     const handleFocus = () => {
       if (view === "chat" && project?.name && session?.id) {
         markSessionRead(project.name, session.id);
@@ -404,6 +415,46 @@ export default function App() {
       setSelectedProject(null);
     }
   }, [selectedProject]);
+
+  const refreshFileTree = useCallback(async () => {
+    if (!selectedProject) return;
+    await refresh();
+    const prefix = `${selectedProject}::`;
+    const loaded = Object.keys(directoryEntriesRef.current).filter((key) => key.startsWith(prefix));
+    await Promise.all(loaded.map(async (key) => {
+      const directory = key.slice(prefix.length);
+      try {
+        const entries = await window.opencode.listDirectory(selectedProject, directory);
+        setDirectoryEntries((current) => ({ ...current, [key]: entries }));
+      } catch {
+        setDirectoryEntries((current) => {
+          if (!(key in current)) return current;
+          const next = { ...current };
+          delete next[key];
+          return next;
+        });
+        setExpandedDirectories((current) => {
+          if (!(key in current)) return current;
+          const next = { ...current };
+          delete next[key];
+          return next;
+        });
+      }
+    }));
+  }, [refresh, selectedProject]);
+
+  useEffect(() => {
+    if (!selectedProject) return;
+    const reload = () => {
+      if (document.visibilityState === "visible") void refreshFileTree();
+    };
+    const timer = window.setInterval(reload, 5_000);
+    window.addEventListener("focus", reload);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", reload);
+    };
+  }, [refreshFileTree, selectedProject]);
 
   useEffect(() => {
     void window.opencode.getState().then((fresh) => {
@@ -906,6 +957,19 @@ export default function App() {
     });
   };
 
+  const pasteIntoDirectory = async (directory: string) => {
+    if (!project) return;
+    await runAction(async () => {
+      if (fileClipboard && fileClipboard.project === project.name) {
+        await window.opencode.transferFile(project.name, fileClipboard.path, directory, fileClipboard.mode === "cut");
+        if (fileClipboard.mode === "cut") setFileClipboard(null);
+      } else {
+        await window.opencode.pasteClipboard(project.name, directory);
+      }
+      await refreshFileTree();
+    });
+  };
+
   const submitNameDialog = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const name = nameDraft.trim();
@@ -1324,6 +1388,16 @@ export default function App() {
           {syncInfo?.enabled
             ? <button className="secondary-button" onClick={() => void runSyncAction(() => window.opencode.stopSync())}>{t("stopSharing")}</button>
             : <button className="primary-button" onClick={() => void runSyncAction(() => window.opencode.startSync())}>{t("startSharing")}</button>}
+          <button
+            className="secondary-button"
+            onClick={() => void runAction(async () => {
+              const result = await window.opencode.allowSyncFirewall();
+              if (!result.ok) throw new Error(result.error ?? "Firewall setup failed.");
+              setStatus(t("firewallRuleAdded"));
+            })}
+          >
+            {t("allowFirewall")}
+          </button>
         </div>
         {syncInfo?.enabled && (
           <div className="sync-content">
@@ -1561,6 +1635,16 @@ export default function App() {
             void importDrop(event.dataTransfer, entry.path);
           } : undefined}
           onClick={() => entry.directory ? void toggleDirectory(entry) : void openEntry(entry)}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            setFileContext({
+              x: event.clientX,
+              y: event.clientY,
+              entry,
+              directory: entry.directory ? entry.path : entry.path.split("/").slice(0, -1).join("/"),
+            });
+          }}
           className={`file-row ${entry.directory ? "file-directory" : ""} ${openFile?.path === entry.path ? "selected" : ""} ${dropTargetDirectory === entry.path ? "drop-target" : ""}`}
         >
           {entry.directory
@@ -1573,16 +1657,7 @@ export default function App() {
             : <span className={`file-icon ${entry.name.endsWith(".md") ? "markdown" : ""}`}>{entry.name.split(".").pop()?.slice(0, 3).toUpperCase()}</span>}
           <span className="file-tree-name">{entry.name}</span>
         </button>
-        {entry.directory && (
-          <div className="file-tree-actions">
-            <button type="button" className="plain-button" title={t("createFile")} aria-label={`${t("createFile")}: ${entry.path}`} onClick={() => createFile(entry.path)}>
-              <FilePlus2 size={12} />
-            </button>
-            <button type="button" className="plain-button" title={t("createFolder")} aria-label={`${t("createFolder")}: ${entry.path}`} onClick={() => createFolder(entry.path)}>
-              <FolderPlus size={12} />
-            </button>
-          </div>
-        )}
+
         {entry.directory && isExpanded && (
           <div className="file-tree-children" role="group">
             {isLoading
@@ -1686,7 +1761,14 @@ export default function App() {
             <button className="plain-button" onClick={() => createFolder()} title={t("createFolder")}><FolderPlus size={15} /></button>
           </div>
         </div>
-        <button className="file-root" onClick={() => setExpandedFiles(!expandedFiles)}>
+        <button
+          className="file-root"
+          onClick={() => setExpandedFiles(!expandedFiles)}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            setFileContext({ x: event.clientX, y: event.clientY, entry: null, directory: "" });
+          }}
+        >
           {expandedFiles ? <ChevronDown size={14} /> : <ChevronRight size={14} />}<Folder size={15} />{project.name}
         </button>
         {expandedFiles && <div className="file-list">
@@ -2020,6 +2102,38 @@ export default function App() {
       {syncDialogContent}
       {authDialogContent}
       {deleteDialogContent}
+      {fileContext && (
+        <div
+          className="file-context-menu"
+          style={{ left: fileContext.x, top: fileContext.y }}
+          onMouseDown={(event) => event.stopPropagation()}
+        >
+          {(!fileContext.entry || fileContext.entry.directory) && <>
+            <button type="button" onClick={() => { setFileContext(null); createFile(fileContext.directory); }}>{t("newFile")}</button>
+            <button type="button" onClick={() => { setFileContext(null); createFolder(fileContext.directory); }}>{t("createFolder")}</button>
+            <button type="button" onClick={() => { setFileContext(null); void pasteIntoDirectory(fileContext.directory); }}>
+              {fileClipboard ? t("pasteFile") : t("pasteClipboard")}
+            </button>
+          </>}
+          {fileContext.entry && <>
+            <button type="button" onClick={() => {
+              setFileClipboard({ mode: "copy", project: project.name, path: fileContext.entry!.path });
+              setFileContext(null);
+            }}>{t("copyFile")}</button>
+            <button type="button" onClick={() => {
+              setFileClipboard({ mode: "cut", project: project.name, path: fileContext.entry!.path });
+              setFileContext(null);
+            }}>{t("cutFile")}</button>
+            {!fileContext.entry.directory && (
+              <button type="button" className="danger" onClick={() => {
+                const path = fileContext.entry!.path;
+                setFileContext(null);
+                setDeleteDialog({ kind: "file", path });
+              }}>{t("delete")}</button>
+            )}
+          </>}
+        </div>
+      )}
       {status && <div className="toast status-toast">{status}{updateReady && <button className="restart-update" onClick={() => void installUpdate()}>{t("restartUpdate")}</button>}<button onClick={() => setStatus("")}><X size={14} /></button></div>}
       {error && <div className="toast error-toast">{error}<button onClick={() => setError("")}><X size={14} /></button></div>}
     </div>

@@ -1,8 +1,8 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, shell, Tray } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, shell, Tray } from "electron";
 import { autoUpdater } from "electron-updater";
 import { spawn, type ChildProcess } from "node:child_process";
 import { constants, existsSync } from "node:fs";
-import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { copyFile, cp, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { SyncStatus } from "./sync";
 import type { V2Event } from "./chatv2";
@@ -332,6 +332,26 @@ ipcMain.handle("sync:set-device-prompt-permission", (_event, deviceId: string, a
   getHost().setDevicePromptPermission(deviceId, allowed));
 ipcMain.handle("sync:test-notification", (_event, deviceId: string) => getHost().sendTestNotification(deviceId));
 
+ipcMain.handle("sync:allow-firewall", async (): Promise<{ ok: boolean; error?: string }> => {
+  if (process.platform !== "win32") return { ok: false, error: "Windows Firewall is only available on Windows." };
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "Remove-NetFirewallRule -DisplayName 'OpenCode Manager Sync' -ErrorAction SilentlyContinue",
+    "New-NetFirewallRule -DisplayName 'OpenCode Manager Sync' -Direction Inbound -Protocol TCP -LocalPort 47621 -Action Allow -Profile Any -RemoteAddress LocalSubnet,100.64.0.0/10 | Out-Null",
+  ].join("; ");
+  const encode = (value: string) => Buffer.from(value, "utf16le").toString("base64");
+  const outer = `Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile','-EncodedCommand','${encode(script)}'`;
+  return await new Promise((resolve) => {
+    const child = spawn("powershell.exe", ["-NoProfile", "-EncodedCommand", encode(outer)], { windowsHide: true });
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+    child.once("error", (error) => resolve({ ok: false, error: error.message }));
+    child.once("close", (code) => resolve(code === 0
+      ? { ok: true }
+      : { ok: false, error: stderr.trim() || `Firewall setup was cancelled or failed (exit code ${code ?? "unknown"}).` }));
+  });
+});
+
 ipcMain.handle("app:get-state", async () => {
   const state = await loadState();
   if (state.workspacePath) {
@@ -500,11 +520,16 @@ ipcMain.handle("file:read", async (_event, projectName: string, relative: string
   const location = safeFilePath(root, relative);
   const info = await stat(location);
   if (!info.isFile()) throw new Error("This item is not a file.");
-  const supported = new Set([".txt", ".md", ".mdx", ".markdown", ".json", ".yaml", ".yml", ".toml", ".xml", ".csv", ".log", ".ini", ".js", ".ts", ".tsx", ".jsx", ".css", ".html", ".py", ".sh", ".sql"]);
-  if (!supported.has(path.extname(location).toLowerCase())) {
-    return { editable: false, content: "" };
+  const buffer = await readFile(location);
+  // Any text-like file is editable, regardless of extension. Reject binaries by a NUL byte or
+  // a cluster of control characters in the first block.
+  let controlBytes = 0;
+  for (const byte of buffer.subarray(0, Math.min(buffer.length, 8192))) {
+    if (byte === 0) return { editable: false, content: "" };
+    if (byte < 7 || (byte > 13 && byte < 32)) controlBytes += 1;
   }
-  return { editable: true, content: await readFile(location, "utf8") };
+  if (controlBytes > 4) return { editable: false, content: "" };
+  return { editable: true, content: buffer.toString("utf8") };
 });
 
 ipcMain.handle("file:write", async (_event, projectName: string, relative: string, content: string) => {
@@ -528,6 +553,86 @@ ipcMain.handle("file:delete", async (_event, projectName: string, relative: stri
   }
   if (!info.isFile()) throw new Error("This item is not a file.");
   await unlink(location);
+});
+
+ipcMain.handle("file:transfer", async (_event, projectName: string, source: string, destinationDirectory: string, move: boolean) => {
+  const state = await loadState();
+  if (!state.projects.some((project) => project.name === projectName)) throw new Error("Project not found.");
+  const root = projectPath(state.workspacePath, projectName);
+  const sourcePath = safeFilePath(root, source);
+  const destinationPath = safeFilePath(root, destinationDirectory);
+  const [rootRealPath, sourceRealPath, destinationRealPath] = await Promise.all([
+    realpath(root),
+    realpath(sourcePath),
+    realpath(destinationPath),
+  ]);
+  assertInsideProject(rootRealPath, sourceRealPath);
+  assertInsideProject(rootRealPath, destinationRealPath);
+  const destinationInfo = await stat(destinationRealPath);
+  if (!destinationInfo.isDirectory()) throw new Error("Destination is not a folder.");
+  const sourceInfo = await lstat(sourceRealPath);
+  if (sourceInfo.isSymbolicLink()) throw new Error("Cannot move or copy symbolic links.");
+  if (sourceInfo.isDirectory()) {
+    const relative = path.relative(sourceRealPath, destinationRealPath);
+    if (!relative || (!relative.startsWith("..") && !path.isAbsolute(relative))) {
+      throw new Error("Cannot move or copy a folder into itself.");
+    }
+  }
+  const target = path.join(destinationRealPath, path.basename(sourceRealPath));
+  if (existsSync(target)) throw new Error("An item with the same name already exists in the destination folder.");
+  if (move) await rename(sourceRealPath, target);
+  else await cp(sourceRealPath, target, { recursive: sourceInfo.isDirectory(), errorOnExist: true, force: false });
+  return {
+    name: path.basename(target),
+    path: path.relative(rootRealPath, target).split(path.sep).join("/"),
+    directory: sourceInfo.isDirectory(),
+  } satisfies FileEntry;
+});
+
+ipcMain.handle("file:paste-clipboard", async (_event, projectName: string, destinationDirectory: string) => {
+  const state = await loadState();
+  if (!state.projects.some((project) => project.name === projectName)) throw new Error("Project not found.");
+  const root = projectPath(state.workspacePath, projectName);
+  const destination = safeFilePath(root, destinationDirectory);
+  const [rootRealPath, destinationRealPath] = await Promise.all([realpath(root), realpath(destination)]);
+  assertInsideProject(rootRealPath, destinationRealPath);
+  const info = await stat(destinationRealPath);
+  if (!info.isDirectory()) throw new Error("Destination is not a folder.");
+
+  let data: Buffer | undefined;
+  let extension = ".png";
+  const items = await clipboard.read();
+  for (const item of items) {
+    const imageType = item.types.find((type) => type.startsWith("image/"));
+    if (!imageType) continue;
+    const blob = await item.getType(imageType);
+    if (blob instanceof Blob) {
+      data = Buffer.from(await blob.arrayBuffer());
+      extension = imageType === "image/jpeg" ? ".jpg" : imageType === "image/webp" ? ".webp" : ".png";
+      break;
+    }
+  }
+  if (!data) {
+    const text = await clipboard.readText();
+    if (!text) throw new Error("Clipboard has no image or text to paste.");
+    data = Buffer.from(text, "utf8");
+    extension = ".txt";
+  }
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  let name = `pasted-${stamp}${extension}`;
+  let target = path.join(destinationRealPath, name);
+  let counter = 2;
+  while (existsSync(target)) {
+    name = `pasted-${stamp}-${counter}${extension}`;
+    target = path.join(destinationRealPath, name);
+    counter += 1;
+  }
+  await writeFile(target, data, { flag: "wx" });
+  return {
+    name,
+    path: path.relative(rootRealPath, target).split(path.sep).join("/"),
+    directory: false,
+  } satisfies FileEntry;
 });
 
 ipcMain.handle(

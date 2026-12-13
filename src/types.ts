@@ -216,6 +216,8 @@ export type OpenCodeBridge = {
   readFile: (project: string, path: string) => Promise<{ editable: boolean; content: string }>;
   writeFile: (project: string, path: string, content: string) => Promise<void>;
   deleteFile: (project: string, path: string) => Promise<void>;
+  transferFile: (project: string, source: string, destinationDirectory: string, move: boolean) => Promise<FileEntry>;
+  pasteClipboard: (project: string, destinationDirectory: string) => Promise<FileEntry>;
   addDroppedFiles: (project: string, files: ImportedFile[], directory: string) => Promise<FileEntry[]>;
   droppedFilePaths: (files: File[]) => string[];
   getModels: (project: string) => Promise<string[]>;
@@ -241,6 +243,7 @@ export type OpenCodeBridge = {
   revokeSyncDevice: (deviceId: string) => Promise<SyncStatus>;
   setSyncDevicePromptPermission: (deviceId: string, allowed: boolean) => Promise<SyncStatus>;
   testSyncNotification: (deviceId: string) => Promise<boolean>;
+  allowSyncFirewall: () => Promise<{ ok: boolean; error?: string }>;
   onSyncStatus: (callback: (status: SyncStatus) => void) => () => void;
   onSessionRead: (callback: (payload: { projectName: string; sessionId: string; seenAt: number }) => void) => () => void;
   checkForUpdates: () => Promise<{ version: string }>;
