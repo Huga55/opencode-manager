@@ -1,7 +1,8 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, shell, Tray } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, protocol, shell, Tray } from "electron";
 import { autoUpdater } from "electron-updater";
 import { spawn, type ChildProcess } from "node:child_process";
-import { constants, existsSync } from "node:fs";
+import { constants, createReadStream, existsSync } from "node:fs";
+import { Readable } from "node:stream";
 import { copyFile, cp, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { SyncStatus } from "./sync";
@@ -23,6 +24,39 @@ import {
 declare const __UPDATE_REPOSITORY__: string;
 
 type FileEntry = { name: string; path: string; directory: boolean };
+
+protocol.registerSchemesAsPrivileged([{
+  scheme: "ocfile",
+  privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
+}]);
+
+const MEDIA_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".bmp": "image/bmp",
+  ".svg": "image/svg+xml",
+  ".avif": "image/avif",
+  ".ico": "image/x-icon",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".ogv": "video/ogg",
+  ".mov": "video/quicktime",
+  ".m4v": "video/mp4",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".flac": "audio/flac",
+  ".opus": "audio/ogg",
+};
+
+function mediaMime(filePath: string): string {
+  return MEDIA_MIME[path.extname(filePath).toLowerCase()] ?? "application/octet-stream";
+}
 
 const gitBashCandidates = [
   process.env.PROGRAMFILES && path.join(process.env.PROGRAMFILES, "Git", "bin", "bash.exe"),
@@ -247,6 +281,49 @@ app.whenReady().then(async () => {
     gitBashPath,
     log: (message) => console.log(message),
   });
+  protocol.handle("ocfile", async (request) => {
+    try {
+      const url = new URL(request.url);
+      const projectName = url.searchParams.get("project") ?? "";
+      const relative = url.searchParams.get("path") ?? "";
+      const state = await loadState();
+      if (!state.projects.some((project) => project.name === projectName)) return new Response("Not found", { status: 404 });
+      const root = projectPath(state.workspacePath, projectName);
+      const file = safeFilePath(root, relative);
+      const [rootRealPath, fileRealPath] = await Promise.all([realpath(root), realpath(file)]);
+      assertInsideProject(rootRealPath, fileRealPath);
+      const info = await stat(fileRealPath);
+      if (!info.isFile()) return new Response("Not found", { status: 404 });
+      const mime = mediaMime(fileRealPath);
+      const size = info.size;
+      const range = request.headers.get("range");
+      if (range) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+        if (!match) return new Response("Invalid range", { status: 416, headers: { "content-range": `bytes */${size}` } });
+        const start = match[1] ? Number(match[1]) : 0;
+        const end = Math.min(match[2] ? Number(match[2]) : size - 1, size - 1);
+        if (!Number.isFinite(start) || start > end || start >= size) {
+          return new Response("Invalid range", { status: 416, headers: { "content-range": `bytes */${size}` } });
+        }
+        const stream = Readable.toWeb(createReadStream(fileRealPath, { start, end })) as unknown as ReadableStream;
+        return new Response(stream, {
+          status: 206,
+          headers: {
+            "content-type": mime,
+            "content-length": String(end - start + 1),
+            "content-range": `bytes ${start}-${end}/${size}`,
+            "accept-ranges": "bytes",
+          },
+        });
+      }
+      const stream = Readable.toWeb(createReadStream(fileRealPath)) as unknown as ReadableStream;
+      return new Response(stream, {
+        headers: { "content-type": mime, "content-length": String(size), "accept-ranges": "bytes" },
+      });
+    } catch {
+      return new Response("Not found", { status: 404 });
+    }
+  });
   host.on("v2-event", (event: V2Event) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("opencode:v2:event", event);
     // Desktop notification when a run finishes while the window is hidden or unfocused.
@@ -268,6 +345,7 @@ app.whenReady().then(async () => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("session:read", payload);
   });
   const { syncError } = await host.initialize();
+  Menu.setApplicationMenu(null);
   createWindow();
   createTray();
   if (syncError && mainWindow) {
@@ -301,6 +379,7 @@ app.whenReady().then(async () => {
       url: `https://github.com/${repository[0]}/${repository[1]}/releases/latest/download`,
     });
     autoUpdater.autoDownload = false;
+    autoUpdater.autoInstallOnAppQuit = true;
   }
 });
 
@@ -331,6 +410,31 @@ ipcMain.handle("sync:revoke-device", (_event, deviceId: string) => getHost().rev
 ipcMain.handle("sync:set-device-prompt-permission", (_event, deviceId: string, allowed: boolean) =>
   getHost().setDevicePromptPermission(deviceId, allowed));
 ipcMain.handle("sync:test-notification", (_event, deviceId: string) => getHost().sendTestNotification(deviceId));
+
+ipcMain.handle("voice:start-dictation", async (): Promise<{ ok: boolean; error?: string }> => {
+  if (process.platform !== "win32") return { ok: false, error: "Desktop voice input uses Windows voice typing (Win+H)." };
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "$sig = '[DllImport(\"user32.dll\")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);'",
+    "$k = Add-Type -MemberDefinition $sig -Name Keyboard -Namespace Win32 -PassThru",
+    "$k::keybd_event(0x5B,0,0,[UIntPtr]::Zero)",
+    "Start-Sleep -Milliseconds 40",
+    "$k::keybd_event(0x48,0,0,[UIntPtr]::Zero)",
+    "Start-Sleep -Milliseconds 40",
+    "$k::keybd_event(0x48,0,2,[UIntPtr]::Zero)",
+    "$k::keybd_event(0x5B,0,2,[UIntPtr]::Zero)",
+  ].join("; ");
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
+  return await new Promise((resolve) => {
+    const child = spawn("powershell.exe", ["-NoProfile", "-EncodedCommand", encoded], { windowsHide: true });
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+    child.once("error", (error) => resolve({ ok: false, error: error.message }));
+    child.once("close", (code) => resolve(code === 0
+      ? { ok: true }
+      : { ok: false, error: stderr.trim() || `Windows voice typing could not be started (exit code ${code ?? "unknown"}).` }));
+  });
+});
 
 ipcMain.handle("sync:allow-firewall", async (): Promise<{ ok: boolean; error?: string }> => {
   if (process.platform !== "win32") return { ok: false, error: "Windows Firewall is only available on Windows." };
@@ -589,6 +693,36 @@ ipcMain.handle("file:transfer", async (_event, projectName: string, source: stri
   } satisfies FileEntry;
 });
 
+ipcMain.handle("clipboard:write-text", async (_event, text: string) => {
+  await clipboard.writeText(String(text));
+  return true;
+});
+
+ipcMain.handle("file:rename", async (_event, projectName: string, source: string, newName: string) => {
+  const state = await loadState();
+  if (!state.projects.some((project) => project.name === projectName)) throw new Error("Project not found.");
+  const root = projectPath(state.workspacePath, projectName);
+  const sourcePath = safeFilePath(root, source);
+  const trimmed = newName.trim();
+  if (!trimmed || trimmed === "." || trimmed === ".." || /[<>:"/\\|?*\x00-\x1f]/.test(trimmed)) {
+    throw new Error("Enter a valid file name.");
+  }
+  const [rootRealPath, sourceRealPath] = await Promise.all([realpath(root), realpath(sourcePath)]);
+  assertInsideProject(rootRealPath, sourceRealPath);
+  const parentRealPath = await realpath(path.dirname(sourceRealPath));
+  const target = path.join(parentRealPath, trimmed);
+  assertInsideProject(rootRealPath, target);
+  if (existsSync(target)) throw new Error("An item with this name already exists.");
+  const info = await lstat(sourceRealPath);
+  if (info.isSymbolicLink()) throw new Error("Cannot rename symbolic links.");
+  await rename(sourceRealPath, target);
+  return {
+    name: trimmed,
+    path: path.relative(rootRealPath, target).split(path.sep).join("/"),
+    directory: info.isDirectory(),
+  } satisfies FileEntry;
+});
+
 ipcMain.handle("file:paste-clipboard", async (_event, projectName: string, destinationDirectory: string) => {
   const state = await loadState();
   if (!state.projects.some((project) => project.name === projectName)) throw new Error("Project not found.");
@@ -812,7 +946,7 @@ ipcMain.handle("app:check-updates", async () => {
   return { version: result?.updateInfo.version ?? app.getVersion() };
 });
 
-ipcMain.handle("app:install-update", () => autoUpdater.quitAndInstall());
+ipcMain.handle("app:install-update", () => autoUpdater.quitAndInstall(true, true));
 
 
 

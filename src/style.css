@@ -525,3 +525,7 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: #8
 .file-context-menu button:hover { background: #222b1b; color: #efffdd; }
 .file-context-menu button.danger { color: #e7a198; }
 .file-context-menu button.danger:hover { background: #30201f; color: #f0b0a8; }
+.media-panel { max-width: min(1100px, calc(100vw - 40px)); }
+.media-view { flex: 1; min-height: 0; display: grid; place-items: center; overflow: auto; padding: 18px; background: #0b0d10; }
+.media-view img, .media-view video { max-width: 100%; max-height: calc(100vh - 150px); border-radius: 8px; background: #000; }
+.media-view audio { width: min(620px, 100%); }

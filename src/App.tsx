@@ -16,6 +16,7 @@ import {
   LoaderCircle,
   MessageSquarePlus,
   MessageSquareText,
+  Mic,
   Paperclip,
   Pencil,
   Plus,
@@ -39,6 +40,16 @@ import { ModelPicker } from "./modelPicker";
 import QRCode from "qrcode";
 
 type OpenFile = { path: string; content: string; editable: boolean; dirty: boolean };
+type MediaKind = "image" | "video" | "audio";
+type OpenMedia = { path: string; url: string; kind: MediaKind };
+const MEDIA_EXTENSIONS: Record<string, MediaKind> = {
+  png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", bmp: "image", svg: "image", avif: "image", ico: "image",
+  mp4: "video", webm: "video", ogv: "video", mov: "video", m4v: "video",
+  mp3: "audio", wav: "audio", ogg: "audio", m4a: "audio", aac: "audio", flac: "audio", opus: "audio",
+};
+function mediaKind(fileName: string): MediaKind | null {
+  return MEDIA_EXTENSIONS[fileName.split(".").pop()?.toLowerCase() ?? ""] ?? null;
+}
 type DeleteDialog = { kind: "session"; sessionId: string; name: string } | { kind: "file"; path: string };
 const UNREAD_SESSIONS_STORAGE_KEY = "opencode-manager-unread-sessions";
 
@@ -149,12 +160,15 @@ export default function App() {
   const [fileParentDirectory, setFileParentDirectory] = useState("");
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialog | null>(null);
   const [openFile, setOpenFile] = useState<OpenFile | null>(null);
+  const [openMedia, setOpenMedia] = useState<OpenMedia | null>(null);
   const [expandedFiles, setExpandedFiles] = useState(true);
   const [expandedDirectories, setExpandedDirectories] = useState<Record<string, boolean>>({});
   const [directoryEntries, setDirectoryEntries] = useState<Record<string, FileEntry[]>>({});
   const [loadingDirectories, setLoadingDirectories] = useState<Record<string, boolean>>({});
   const [fileContext, setFileContext] = useState<{ x: number; y: number; entry: FileEntry | null; directory: string } | null>(null);
   const [fileClipboard, setFileClipboard] = useState<{ mode: "copy" | "cut"; project: string; path: string } | null>(null);
+  const [fileRename, setFileRename] = useState<{ path: string; name: string; directory: boolean } | null>(null);
+  const [fileRenameDraft, setFileRenameDraft] = useState("");
   const [dropActive, setDropActive] = useState(false);
   const [dropTargetDirectory, setDropTargetDirectory] = useState<string | null>(null);
   const [pendingPromptPermission, setPendingPromptPermission] = useState<SyncStatus["devices"][number] | null>(null);
@@ -836,6 +850,18 @@ export default function App() {
     }
   };
 
+  const startVoiceTyping = () => {
+    if (!project || !session) return;
+    textarea.current?.focus();
+    window.setTimeout(() => {
+      void runAction(async () => {
+        const result = await window.opencode.startVoiceTyping();
+        if (!result.ok) throw new Error(result.error ?? t("voiceTypingFailed"));
+        setStatus(t("voiceTypingStarted"));
+      });
+    }, 80);
+  };
+
   const stop = async () => {
     if (!project || !session) return;
     try { await window.opencode.v2Interrupt(project.name, session.id, sandbox); }
@@ -970,6 +996,30 @@ export default function App() {
     });
   };
 
+  const copyRelativePath = async (path: string) => {
+    await runAction(async () => {
+      await window.opencode.copyText(path);
+      setStatus(t("pathCopied"));
+    });
+  };
+
+  const submitFileRename = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!project || !fileRename) return;
+    const newName = fileRenameDraft.trim();
+    if (!newName) return;
+    const previous = fileRename;
+    await runAction(async () => {
+      const renamed = await window.opencode.renameFile(project.name, previous.path, newName);
+      const parent = previous.path.split("/").slice(0, -1).join("/");
+      const nextPath = parent ? `${parent}/${renamed.name}` : renamed.name;
+      setOpenFile((current) => current?.path === previous.path ? { ...current, path: nextPath } : current);
+      setOpenMedia((current) => current?.path === previous.path ? { ...current, path: nextPath, url: `ocfile://media?project=${encodeURIComponent(project.name)}&path=${encodeURIComponent(nextPath)}` } : current);
+      setFileRename(null);
+      await refreshFileTree();
+    });
+  };
+
   const submitNameDialog = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const name = nameDraft.trim();
@@ -983,6 +1033,20 @@ export default function App() {
 
   const openEntry = async (entry: FileEntry) => {
     if (!project || entry.directory) return;
+    const kind = mediaKind(entry.name);
+    if (kind) {
+      if (openFile?.dirty) {
+        setError(t("saveFileBeforePreview"));
+        return;
+      }
+      setOpenFile(null);
+      setOpenMedia({
+        path: entry.path,
+        kind,
+        url: `ocfile://media?project=${encodeURIComponent(project.name)}&path=${encodeURIComponent(entry.path)}`,
+      });
+      return;
+    }
     await runAction(async () => {
       const content = await window.opencode.readFile(project.name, entry.path);
       setOpenFile({ path: entry.path, ...content, dirty: false });
@@ -1645,7 +1709,7 @@ export default function App() {
               directory: entry.directory ? entry.path : entry.path.split("/").slice(0, -1).join("/"),
             });
           }}
-          className={`file-row ${entry.directory ? "file-directory" : ""} ${openFile?.path === entry.path ? "selected" : ""} ${dropTargetDirectory === entry.path ? "drop-target" : ""}`}
+          className={`file-row ${entry.directory ? "file-directory" : ""} ${openFile?.path === entry.path || openMedia?.path === entry.path ? "selected" : ""} ${dropTargetDirectory === entry.path ? "drop-target" : ""}`}
         >
           {entry.directory
             ? isLoading
@@ -1757,6 +1821,7 @@ export default function App() {
         <div className="panel-title">
           <span>{t("projectFiles")}</span>
           <div className="file-panel-actions">
+            <button className="plain-button" onClick={() => void refreshFileTree()} title={t("refreshFiles")}><RefreshCw size={14} /></button>
             <button className="plain-button" onClick={() => createFile()} title={t("createFile")}><FilePlus2 size={15} /></button>
             <button className="plain-button" onClick={() => createFolder()} title={t("createFolder")}><FolderPlus size={15} /></button>
           </div>
@@ -2056,6 +2121,9 @@ export default function App() {
               </div>
               <div className="composer-actions">
                 {v2Loading && !v2RunActive && <span className="composer-status">{t(v2SlowLoading ? "loadingSessionSlow" : "loadingSession")}</span>}
+                <button type="button" className="icon-button" title={t("voiceInput")} onClick={startVoiceTyping}>
+                  <Mic size={15} />
+                </button>
                 <button
                   className={`send-button ${v2RunActive ? "stop" : ""}`}
                   onClick={v2RunActive ? stop : send}
@@ -2096,6 +2164,23 @@ export default function App() {
           </section>
         </div>
       )}
+      {openMedia && (
+        <div className="editor-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setOpenMedia(null); }}>
+          <section className="editor-panel media-panel" role="dialog" aria-modal="true" aria-label={openMedia.path}>
+            <div className="editor-toolbar">
+              <div className="editor-name"><span className="file-icon">{openMedia.kind.slice(0, 3).toUpperCase()}</span>{openMedia.path}</div>
+              <div className="editor-actions">
+                <button className="plain-button" onClick={() => setOpenMedia(null)} title={t("closeFile")}><X size={16} /></button>
+              </div>
+            </div>
+            <div className="media-view">
+              {openMedia.kind === "image" && <img src={openMedia.url} alt={openMedia.path} />}
+              {openMedia.kind === "video" && <video src={openMedia.url} controls playsInline />}
+              {openMedia.kind === "audio" && <audio src={openMedia.url} controls />}
+            </div>
+          </section>
+        </div>
+      )}
       {dropActive && <div className="drop-catcher"><ArrowDown size={20} /> {t("dropFilesProject")}</div>}
       {nameDialogContent}
       {renameDialogContent}
@@ -2117,6 +2202,17 @@ export default function App() {
           </>}
           {fileContext.entry && <>
             <button type="button" onClick={() => {
+              const path = fileContext.entry!.path;
+              setFileContext(null);
+              void copyRelativePath(path);
+            }}>{t("copyPath")}</button>
+            <button type="button" onClick={() => {
+              const entry = fileContext.entry!;
+              setFileRename({ path: entry.path, name: entry.name, directory: entry.directory });
+              setFileRenameDraft(entry.name);
+              setFileContext(null);
+            }}>{t("renameFile")}</button>
+            <button type="button" onClick={() => {
               setFileClipboard({ mode: "copy", project: project.name, path: fileContext.entry!.path });
               setFileContext(null);
             }}>{t("copyFile")}</button>
@@ -2132,6 +2228,30 @@ export default function App() {
               }}>{t("delete")}</button>
             )}
           </>}
+        </div>
+      )}
+      {fileRename && (
+        <div
+          className="name-dialog-backdrop"
+          onMouseDown={(event) => { if (event.target === event.currentTarget) setFileRename(null); }}
+        >
+          <form className="name-dialog" role="dialog" aria-modal="true" onSubmit={(event) => void submitFileRename(event)}>
+            <h2>{t("renameFile")}</h2>
+            <p>{fileRename.path}</p>
+            <label htmlFor="rename-file-input">{t("fileName")}</label>
+            <input
+              id="rename-file-input"
+              value={fileRenameDraft}
+              maxLength={255}
+              autoFocus
+              onChange={(event) => setFileRenameDraft(event.target.value)}
+              onKeyDown={(event) => { if (event.key === "Escape") setFileRename(null); }}
+            />
+            <div className="name-dialog-actions">
+              <button type="button" className="secondary-button" onClick={() => setFileRename(null)}>{t("cancel")}</button>
+              <button type="submit" className="primary-button" disabled={!fileRenameDraft.trim()}>{t("renameFile")}</button>
+            </div>
+          </form>
         </div>
       )}
       {status && <div className="toast status-toast">{status}{updateReady && <button className="restart-update" onClick={() => void installUpdate()}>{t("restartUpdate")}</button>}<button onClick={() => setStatus("")}><X size={14} /></button></div>}
