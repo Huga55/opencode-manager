@@ -84,6 +84,7 @@ type ServerHandle = {
   sseDropped?: boolean;
   /** Last full history resync, so a flapping SSE stream cannot re-fetch every session repeatedly. */
   lastResyncAt?: number;
+  resyncing?: boolean;
 };
 
 type ApiResult = { res: Response; bodyText: string; json: unknown };
@@ -96,6 +97,7 @@ export class ChatV2Manager extends EventEmitter {
   private lastActivity = new Map<string, number>();
   private idleSweep?: ReturnType<typeof setInterval>;
   private readonly idleTimeoutMs = 20 * 60 * 1000;
+  private snapshotRequests = new Map<string, Promise<ChatV2Snapshot>>();
   private sandboxMemory = "";
   private sandboxCpus = 0;
   /** In-flight server starts, so two concurrent snapshots cannot spawn two servers (and two sandboxes). */
@@ -958,12 +960,24 @@ export class ChatV2Manager extends EventEmitter {
 
   /** Re-fetch authoritative history + state for every session known on this server and emit snapshots. */
   private async resyncServer(server: ServerHandle, projectName: string): Promise<void> {
-    const ids = [...server.sessions];
-    this.log(`sse reconnected; re-syncing ${ids.length} session(s) mode=${server.sandboxExe ? "sandbox" : "local"}`);
-    for (const sessionId of ids) {
-      try {
-        await this.getSnapshot(projectName, server.cwd, server.sandboxExe, sessionId);
-      } catch (error) { this.log(`resync failed sessionId=${sessionId}: ${this.errMsg(error)}`); }
+    if (server.resyncing) return;
+    server.resyncing = true;
+    try {
+      // Only sessions that may have changed while the stream was down need a full fetch.
+      // Re-fetching every idle history was the main source of repeated `sbx exec curl` load.
+      const ids = [...server.sessions].filter((sessionId) => {
+        const state = this.adapter.stateSnapshot(projectName, sessionId);
+        return state.status === "running" || state.status === "starting" || state.status === "waiting" || state.status === "needs-input" ||
+          state.pendingPermissions.length > 0 || state.pendingQuestions.length > 0;
+      });
+      this.log(`sse reconnected; re-syncing ${ids.length} active session(s) mode=${server.sandboxExe ? "sandbox" : "local"}`);
+      for (const sessionId of ids) {
+        try {
+          await this.getSnapshot(projectName, server.cwd, server.sandboxExe, sessionId);
+        } catch (error) { this.log(`resync failed sessionId=${sessionId}: ${this.errMsg(error)}`); }
+      }
+    } finally {
+      server.resyncing = false;
     }
   }
 
@@ -1184,6 +1198,18 @@ export class ChatV2Manager extends EventEmitter {
   }
 
   async getSnapshot(projectName: string, cwd: string, sandboxExe: string | null, sessionId: string): Promise<ChatV2Snapshot> {
+    const key = `${sandboxExe ? "sandbox" : "local"}::${projectName}::${sessionId}`;
+    const existing = this.snapshotRequests.get(key);
+    if (existing) return existing;
+    const task = this.getSnapshotInner(projectName, cwd, sandboxExe, sessionId)
+      .finally(() => {
+        if (this.snapshotRequests.get(key) === task) this.snapshotRequests.delete(key);
+      });
+    this.snapshotRequests.set(key, task);
+    return task;
+  }
+
+  private async getSnapshotInner(projectName: string, cwd: string, sandboxExe: string | null, sessionId: string): Promise<ChatV2Snapshot> {
     const mode = sandboxExe ? "sandbox" : "local";
     const cacheKey = chatV2CacheKey(projectName, mode, sessionId);
 
