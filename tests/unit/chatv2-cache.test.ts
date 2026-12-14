@@ -50,6 +50,27 @@ test("cache round-trips the normalized history", async () => {
   }
 });
 
+test("cache keeps the raw OpenCode transcript for session restore", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "chatv2-cache-"));
+  try {
+    const cache = new ChatV2Cache(dir);
+    const transcript = {
+      info: { id: "ses_cache", projectID: "project", location: { directory: "/work/demo" } },
+      messages: [
+        { id: "m1", type: "user", time: { created: 1000 }, text: "hello" },
+        { id: "m2", type: "assistant", time: { created: 1001 }, content: [{ type: "text", text: "world" }] },
+      ],
+    };
+    await cache.save({ ...entry("demo", [message("m1", "hello")]), transcript });
+    const loaded = await cache.load(chatV2CacheKey("demo", "local", "ses_cache"));
+    assert.equal(loaded?.transcript?.info.id, "ses_cache");
+    assert.equal(loaded?.transcript?.messages.length, 2);
+    assert.deepEqual(loaded?.transcript?.messages[1], transcript.messages[1]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("cache key separates project, mode and opencode session", () => {
   const a = chatV2CacheKey("demo", "local", "ses_1");
   const b = chatV2CacheKey("demo", "sandbox", "ses_1");

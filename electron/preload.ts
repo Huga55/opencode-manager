@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import type { ImportedFile, SyncStatus, TerminalOutput } from "../src/types";
+import type { AppLogLine, ImportedFile, SyncStatus, TerminalOutput } from "../src/types";
 
 contextBridge.exposeInMainWorld("opencode", {
   getState: () => ipcRenderer.invoke("app:get-state"),
@@ -110,5 +110,13 @@ contextBridge.exposeInMainWorld("opencode", {
     const listener = (_event: Electron.IpcRendererEvent, status: string) => callback(status);
     ipcRenderer.on("app:update-status", listener);
     return () => ipcRenderer.removeListener("app:update-status", listener);
+  },
+  getLogs: (limit?: number) => ipcRenderer.invoke("logs:get", limit),
+  clearLogs: () => ipcRenderer.invoke("logs:clear"),
+  openLogsFolder: () => ipcRenderer.invoke("logs:open-folder"),
+  onLogLines: (callback: (lines: AppLogLine[]) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, lines: AppLogLine[]) => callback(lines);
+    ipcRenderer.on("log:lines", listener);
+    return () => ipcRenderer.removeListener("log:lines", listener);
   },
 });

@@ -7,6 +7,7 @@ import {
   Bell,
   ChevronDown,
   ChevronRight,
+  Copy,
   FilePlus2,
   Folder,
   FolderOpen,
@@ -23,6 +24,7 @@ import {
   Plus,
   RefreshCw,
   Save,
+  ScrollText,
   Send,
   Settings2,
   Smartphone,
@@ -31,7 +33,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AppState, ChatV2Snapshot, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, OpenCodeAuthInfo, Project, TerminalOutput, V2RuntimeStatus } from "./types";
+import type { AppLogLine, AppState, ChatV2Snapshot, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, OpenCodeAuthInfo, Project, TerminalOutput, V2RuntimeStatus } from "./types";
 import type { SyncStatus } from "./types";
 import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
 import { applyV2Event, mergeV2Snapshot, v2Key as chatV2Key } from "./chatV2Store";
@@ -188,6 +190,12 @@ export default function App() {
   const [syncTestMessage, setSyncTestMessage] = useState<string | null>(null);
   const [sbxInfo, setSbxInfo] = useState<{ name: string; output: string; error?: string } | null>(null);
   const [sbxInfoLoading, setSbxInfoLoading] = useState(false);
+  const [logsOpen, setLogsOpen] = useState(false);
+  const [logLines, setLogLines] = useState<AppLogLine[]>([]);
+  const [logFilter, setLogFilter] = useState("");
+  const [logFollow, setLogFollow] = useState(true);
+  const [logNotice, setLogNotice] = useState("");
+  const logsScroll = useRef<HTMLDivElement>(null);
   const [sandboxLimitsOpen, setSandboxLimitsOpen] = useState(false);
   const [sandboxMemoryDraft, setSandboxMemoryDraft] = useState("");
   const [sandboxCpusDraft, setSandboxCpusDraft] = useState("0");
@@ -314,6 +322,36 @@ export default function App() {
     });
     return off;
   }, []);
+
+  // Live log panel: load the current tail when opened, then append pushed lines. Lines keep
+  // arriving in batches, so the panel stays responsive even while a snapshot is logging heavily.
+  useEffect(() => {
+    if (!logsOpen) return;
+    let cancelled = false;
+    void window.opencode.getLogs(2_000)
+      .then((lines) => { if (!cancelled) setLogLines(lines); })
+      .catch(() => undefined);
+    const off = window.opencode.onLogLines((incoming) => {
+      if (!incoming.length) return;
+      setLogLines((current) => {
+        const next = [...current, ...incoming];
+        return next.length > 3_000 ? next.slice(-3_000) : next;
+      });
+    });
+    return () => { cancelled = true; off(); };
+  }, [logsOpen]);
+
+  const visibleLogs = useMemo(() => {
+    if (!logFilter.trim()) return logLines;
+    const needle = logFilter.trim().toLowerCase();
+    return logLines.filter((line) => line.text.toLowerCase().includes(needle));
+  }, [logLines, logFilter]);
+
+  useEffect(() => {
+    if (!logsOpen || !logFollow) return;
+    const element = logsScroll.current;
+    if (element) element.scrollTop = element.scrollHeight;
+  }, [logsOpen, logFollow, visibleLogs]);
 
   useEffect(() => {
     const off = window.opencode.onV2Event((event: any) => {
@@ -1950,6 +1988,7 @@ export default function App() {
               <button className="icon-button" title={t("newSession")} onClick={newSession}><MessageSquarePlus size={16} /></button>
             </>}
             <button className="icon-button" title={t("runtimeInfo")} onClick={() => void openSbxInfo()}><Info size={15} /></button>
+            <button className="icon-button" title={t("logs")} onClick={() => setLogsOpen(true)}><ScrollText size={15} /></button>
             <button className="icon-button" title={t("checkOpenCodeAndSbx")} onClick={checkEnvironment}><RefreshCw size={15} /></button>
           </div>
         </div>
@@ -2305,6 +2344,64 @@ export default function App() {
             <div className="runtime-info-body">
               <p>{t("runtimeInfoHint")}</p>
               {sbxInfo.error ? <pre className="runtime-info-error">{sbxInfo.error}</pre> : <pre className="runtime-info-output">{sbxInfo.output || (sbxInfoLoading ? t("loadingFiles") : "")}</pre>}
+            </div>
+          </section>
+        </div>
+      )}
+      {logsOpen && (
+        <div className="editor-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setLogsOpen(false); }}>
+          <section className="editor-panel runtime-info-panel logs-panel" role="dialog" aria-modal="true" aria-label={t("logsTitle")}>
+            <div className="editor-toolbar">
+              <div className="editor-name"><ScrollText size={14} /> {t("logsTitle")}<span className="logs-live"><span /> {t("logsLive")}</span></div>
+              <div className="editor-actions">
+                <button
+                  className={`plain-button${logFollow ? " active" : ""}`}
+                  onClick={() => setLogFollow((value) => !value)}
+                  title={t("logsLive")}
+                ><ArrowDown size={14} /></button>
+                <button className="plain-button" onClick={() => void window.opencode.openLogsFolder()} title={t("logsOpenFolder")}><FolderOpen size={14} /></button>
+                <button
+                  className="plain-button"
+                  onClick={() => {
+                    void window.opencode.copyText(visibleLogs.map((line) => `${new Date(line.at).toISOString()} ${line.text}`).join("\n"))
+                      .then(() => { setLogNotice(t("logsCopied")); window.setTimeout(() => setLogNotice(""), 2_000); })
+                      .catch(() => undefined);
+                  }}
+                  title={t("logsCopy")}
+                ><Copy size={14} /></button>
+                <button
+                  className="plain-button"
+                  onClick={() => { void window.opencode.clearLogs().then(() => setLogLines([])).catch(() => undefined); }}
+                  title={t("logsClear")}
+                ><Trash2 size={14} /></button>
+                <button className="plain-button" onClick={() => setLogsOpen(false)} title={t("closeFile")}><X size={16} /></button>
+              </div>
+            </div>
+            <div className="logs-tools">
+              <input
+                className="logs-filter"
+                value={logFilter}
+                onChange={(event) => setLogFilter(event.target.value)}
+                placeholder={t("logsFilter")}
+                spellCheck={false}
+              />
+              {logNotice && <span className="logs-notice">{logNotice}</span>}
+            </div>
+            <div className="runtime-info-body logs-body">
+              <p>{t("logsHint")}</p>
+              <div ref={logsScroll} className="logs-output">
+                {visibleLogs.length === 0
+                  ? <div className="logs-empty">{t("logsEmpty")}</div>
+                  : visibleLogs.map((line, index) => (
+                    <div
+                      key={`${line.at}:${index}`}
+                      className={`logs-line${/error|failed|stale|reconnect|missing|timeout/i.test(line.text) ? " warn" : ""}`}
+                    >
+                      <span className="logs-time">{new Date(line.at).toLocaleTimeString(undefined, { hour12: false })}</span>
+                      <span className="logs-text">{line.text}</span>
+                    </div>
+                  ))}
+              </div>
             </div>
           </section>
         </div>

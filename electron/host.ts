@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { ChatV2Manager, type V2Event, type V2RuntimeStatus } from "./chatv2";
+import { ChatV2Manager, isMissingSessionMessage, type V2Event, type V2RuntimeStatus } from "./chatv2";
 import { type ChatV2Snapshot } from "../src/types";
 import { DesktopSyncServer, type SyncCommand, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus } from "./sync";
 import { mapV2MessagesToSync, v2RunStatusToSync, V2PartRouter } from "./sync-v2";
@@ -773,7 +773,25 @@ export class OpenCodeHost extends EventEmitter {
       }
     }
     this.rememberV2SessionId(projectName, ocId, session.id);
-    const snap = await mgr.getSnapshot(projectName, cwd, sbx, ocId);
+    let snap: ChatV2Snapshot;
+    try {
+      snap = await mgr.getSnapshot(projectName, cwd, sbx, ocId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!isMissingSessionMessage(message)) throw error;
+      // OpenCode no longer has this session (deleted SBX sandbox / wiped storage) and the transcript
+      // could not be re-imported. Create a fresh OpenCode session behind the SAME local chat, keep
+      // the cached history on screen, and carry the prior conversation over on the next prompt.
+      const lostId = ocId;
+      this.logLine(`[chatv2] snapshot session missing, recreating project=${projectName} localSession=${sessionId} mode=${sandbox ? "sandbox" : "local"} ocSession=${lostId}`);
+      const ensured = await mgr.ensureSession(projectName, cwd, sbx, undefined, session.title !== "New session" ? session.title : undefined, project.model);
+      ocId = ensured.id;
+      setSessionV2Id(session, sandbox, ensured.id);
+      await this.saveState(state);
+      this.rememberV2SessionId(projectName, ensured.id, session.id);
+      await this.injectRestoredContext(projectName, cwd, sessionId, sbx, lostId, ensured.id);
+      snap = await mgr.getSnapshot(projectName, cwd, sbx, ocId);
+    }
     return {
       ...snap,
       sessionId,
@@ -890,11 +908,15 @@ export class OpenCodeHost extends EventEmitter {
         result = await mgr.prompt(projectName, cwd, sbx, ocId!, prompt, messageId, project.model);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        if (!/status=404/.test(message)) throw error;
-        this.logLine(`[chatv2] prompt stale session, recreating project=${projectName} localSession=${sessionId} mode=${mode} ocSession=${ocId}`);
+        // `status=404` covers the prompt/model endpoints; `HTTP 404`/`SessionNotFound` covers the
+        // model switch, whose error text has no status field (the old check missed exactly that).
+        if (!isMissingSessionMessage(message)) throw error;
+        const lostId = ocId!;
+        this.logLine(`[chatv2] prompt stale session, recreating project=${projectName} localSession=${sessionId} mode=${mode} ocSession=${lostId}`);
         mgr.dropPrompt(projectName, ocId!, messageId);
         setSessionV2Id(session, sandbox, "");
         await ensure(undefined);
+        await this.injectRestoredContext(projectName, cwd, sessionId, sbx, lostId, ocId!);
         messageId = mgr.beginPrompt(projectName, ocId!, prompt);
         result = await mgr.prompt(projectName, cwd, sbx, ocId!, prompt, messageId, project.model);
       }
@@ -903,6 +925,29 @@ export class OpenCodeHost extends EventEmitter {
       const message = error instanceof Error ? error.message : String(error);
       this.logLine(`[chatv2] prompt failed project=${projectName} localSession=${sessionId} mode=${mode}: ${message}`);
       throw new Error(`Chat v2 prompt failed (${mode}, project=${projectName}, session=${sessionId}): ${message}`);
+    }
+  }
+
+  /**
+   * Last-resort context carry-over: when a lost OpenCode session can only be recreated (no
+   * transcript import), the cached conversation is injected as a model-visible synthetic message
+   * (`resume:false`), so it is delivered together with the next prompt instead of being dropped.
+   */
+  private async injectRestoredContext(
+    projectName: string,
+    cwd: string,
+    localSessionId: string,
+    sandboxExe: string | null,
+    lostOcSessionId: string,
+    newOcSessionId: string,
+  ): Promise<void> {
+    try {
+      const text = await this.getChatV2().cachedContextText(projectName, sandboxExe ? "sandbox" : "local", lostOcSessionId);
+      if (!text.trim()) return;
+      await this.getChatV2().injectContext(projectName, cwd, sandboxExe, newOcSessionId, text);
+      this.logLine(`[chatv2] restored context injected project=${projectName} localSession=${localSessionId} chars=${text.length}`);
+    } catch (error) {
+      this.logLine(`[chatv2] restored context injection failed project=${projectName} localSession=${localSessionId}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

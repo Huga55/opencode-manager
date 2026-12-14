@@ -18,6 +18,16 @@ const DEFAULT_MAX_BYTES = 50 * 1024 * 1024;
 
 export type ChatV2CacheMode = "local" | "sandbox";
 
+/**
+ * OpenCode's own transcript projection (`Session.Info` + `Session.Message.Info[]`), kept verbatim
+ * so a session that disappeared from OpenCode (deleted sandbox, wiped storage) can be re-imported
+ * with `POST /api/experimental/session/import` and keep the same id, history and context.
+ */
+export type ChatV2Transcript = {
+  info: Record<string, unknown>;
+  messages: unknown[];
+};
+
 export type ChatV2CacheEntry = {
   version: number;
   projectName: string;
@@ -30,6 +40,7 @@ export type ChatV2CacheEntry = {
   messageCount: number;
   lastMessageId?: string;
   messages: ChatV2Message[];
+  transcript?: ChatV2Transcript;
 };
 
 export function chatV2CacheKey(projectName: string, mode: ChatV2CacheMode, sessionId: string): string {
@@ -87,6 +98,11 @@ export class ChatV2Cache {
       if (messages.length !== parsed.messages.length) {
         this.log?.(`cache contained ${parsed.messages.length - messages.length} invalid message(s), dropped`);
       }
+      const transcript = parsed.transcript && typeof parsed.transcript === "object"
+        && parsed.transcript.info && typeof parsed.transcript.info === "object"
+        && Array.isArray(parsed.transcript.messages)
+        ? { info: parsed.transcript.info as Record<string, unknown>, messages: parsed.transcript.messages } as ChatV2Transcript
+        : undefined;
       return {
         version: CHATV2_CACHE_VERSION,
         projectName: parsed.projectName,
@@ -99,6 +115,7 @@ export class ChatV2Cache {
         messageCount: messages.length,
         lastMessageId: messages.at(-1)?.id,
         messages,
+        ...(transcript ? { transcript } : {}),
       };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;

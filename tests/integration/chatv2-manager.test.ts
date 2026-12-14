@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { ChatV2Manager } from "../../electron/chatv2";
@@ -173,6 +173,44 @@ test("cached history is shown first, then replaced by the authoritative snapshot
     assert.equal(snapshots[0].session?.title, "Cached title");
     assert.equal(snapshots.at(-1)?.state.status, authoritative.state.status);
     assert.notEqual(authoritative.state.status, "stale", "the authoritative snapshot must not stay stale");
+  } finally {
+    manager.shutdown();
+    await sleep(500);
+    await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test("a lost session is re-imported from the cached transcript with the same id", { skip: skipReason, timeout: 300_000 }, async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "chatv2-restore-"));
+  const cacheDir = path.join(cwd, "chatv2-cache");
+  const manager = new ChatV2Manager({ gitBashPath: process.env.SHELL || "/bin/bash", cacheDir });
+  try {
+    const created = await manager.ensureSession(PROJECT, cwd, null, undefined, "restore test");
+    const messageId = manager.beginPrompt(PROJECT, created.id, PROMPT_1);
+    await manager.prompt(PROJECT, cwd, null, created.id, PROMPT_1, messageId);
+    const done = await waitFor(manager, cwd, created.id, (snapshot) =>
+      snapshot.state.status === "completed" || snapshot.state.status === "failed" || snapshot.state.status === "cancelled", 180_000);
+    assert.equal(done.state.status, "completed", `turn ended with ${done.state.status}: ${done.state.error ?? ""}`);
+    const before = await manager.getSnapshot(PROJECT, cwd, null, created.id);
+    const usersBefore = before.messages.filter((message) => message.role === "user");
+    assert.equal(usersBefore.length, 1);
+    assert.ok(before.messages.some((message) => message.role === "assistant"), "reply is cached before the loss");
+
+    // Simulate lost OpenCode storage (deleted SBX sandbox / wiped data): delete the session, then
+    // restore the on-disk cache so the transcript is the only surviving copy.
+    const cacheFile = path.join(cacheDir, `${chatV2CacheKey(PROJECT, "local", created.id)}.json`);
+    const cachedRaw = await readFile(cacheFile, "utf8");
+    await manager.deleteSession(PROJECT, cwd, null, created.id);
+    await writeFile(cacheFile, cachedRaw, "utf8");
+
+    // Reusing the same id must re-import the transcript instead of creating a new session.
+    const ensured = await manager.ensureSession(PROJECT, cwd, null, created.id, "restore test");
+    assert.equal(ensured.id, created.id, "the transcript is restored under the original session id");
+
+    const after = await manager.getSnapshot(PROJECT, cwd, null, created.id);
+    const usersAfter = after.messages.filter((message) => message.role === "user");
+    assert.deepEqual(usersAfter.map((message) => message.id), usersBefore.map((message) => message.id), "imported history keeps the original message ids");
+    assert.match(usersAfter.map((message) => message.parts.map((part) => part.text ?? "").join("")).join("\n"), /PONG/);
   } finally {
     manager.shutdown();
     await sleep(500);

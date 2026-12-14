@@ -1,0 +1,59 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { formatTranscriptForReplay, sanitizeTranscriptMessage } from "../../electron/chatv2";
+import type { ChatV2Message } from "../../src/types";
+
+function user(id: string, text: string, createdAt: number): ChatV2Message {
+  return {
+    id,
+    sessionId: "ses_restore",
+    role: "user",
+    status: "completed",
+    createdAt,
+    parts: [{ id: `${id}:text:0`, messageId: id, sessionId: "ses_restore", kind: "text", text, createdAt }],
+  };
+}
+
+function assistant(id: string, text: string, createdAt: number, tool = false): ChatV2Message {
+  const parts: ChatV2Message["parts"] = [{ id: `${id}:text:0`, messageId: id, sessionId: "ses_restore", kind: "text", text, createdAt }];
+  if (tool) parts.push({ id: `${id}:tool:0`, messageId: id, sessionId: "ses_restore", kind: "tool", toolName: "bash", toolState: "completed" });
+  return { id, sessionId: "ses_restore", role: "assistant", status: "completed", createdAt, updatedAt: createdAt + 10, parts };
+}
+
+test("replay text keeps the dialogue and summarizes tool activity", () => {
+  const text = formatTranscriptForReplay([
+    user("m1", "My name is Alex.", 1000),
+    assistant("m2", "Nice to meet you, Alex.", 2000, true),
+    user("m3", "What is my name?", 3000),
+  ]);
+  assert.match(text, /User: My name is Alex\./);
+  assert.match(text, /Assistant: Nice to meet you, Alex\./);
+  assert.match(text, /\[tool bash: completed\]/);
+  assert.match(text, /User: What is my name\?/);
+});
+
+test("replay text keeps the tail of a long conversation within the budget", () => {
+  const messages: ChatV2Message[] = [];
+  for (let index = 0; index < 40; index++) {
+    messages.push(user(`u${index}`, `question ${index} ${"x".repeat(80)}`, index * 1000));
+    messages.push(assistant(`a${index}`, `answer ${index} ${"y".repeat(80)}`, index * 1000 + 500));
+  }
+  const text = formatTranscriptForReplay(messages, 2_000);
+  assert.ok(text.length <= 2_100, `replay text was ${text.length} chars`);
+  assert.match(text, /earlier messages omitted/);
+  assert.match(text, /answer 39/);
+});
+
+test("stored transcripts drop native payloads and cap huge strings", () => {
+  const sanitized = sanitizeTranscriptMessage({
+    id: "m1",
+    type: "assistant",
+    native: { responseId: "secret", itemId: "x" },
+    content: [{ type: "text", text: "ok", native: { itemId: "y" } }],
+    output: "z".repeat(50_000),
+  });
+  assert.equal(sanitized.id, "m1");
+  assert.equal("native" in sanitized, false);
+  assert.deepEqual(sanitized.content, [{ type: "text", text: "ok" }]);
+  assert.ok(typeof sanitized.output === "string" && sanitized.output.length < 50_000);
+});

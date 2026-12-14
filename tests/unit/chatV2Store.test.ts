@@ -180,6 +180,37 @@ test("a cache snapshot cannot overwrite fresher live text (cache-first race)", (
   assert.equal(merged.state.status, "running", "live run status must not regress to stale");
 });
 
+test("an authoritative snapshot clears a stale placeholder even with fewer messages", () => {
+  const cached = apply([{
+    type: "snapshot",
+    projectName: PROJECT,
+    sessionId: SESSION,
+    source: "cache",
+    snapshot: {
+      projectName: PROJECT,
+      sessionId: SESSION,
+      state: { ...emptySessionState(SESSION), status: "stale" },
+      messages: [userMessage("msg_old", "prior conversation", 100)],
+    },
+  }]);
+  assert.equal(cached.state.status, "stale");
+  // A lost session was recreated in OpenCode: the server snapshot is empty, the cached rows stay.
+  const merged = applyV2Event(cached, {
+    type: "snapshot",
+    projectName: PROJECT,
+    sessionId: SESSION,
+    source: "server",
+    snapshot: {
+      projectName: PROJECT,
+      sessionId: SESSION,
+      state: { ...emptySessionState(SESSION), status: "idle" },
+      messages: [],
+    },
+  });
+  assert.equal(merged.state.status, "idle", "refreshing… must not survive an authoritative snapshot");
+  assert.equal(merged.messages[0]?.id, "msg_old", "local history is still shown");
+});
+
 test("a server snapshot stays authoritative and replaces cached/live content", () => {
   const live = apply([
     {

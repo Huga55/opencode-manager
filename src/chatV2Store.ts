@@ -153,7 +153,10 @@ export function mergeV2Snapshot(current: ChatV2Snapshot | undefined, snapshot: C
 
   // Cache snapshots do not contain the turn summary. A snapshot arriving after live completion
   // must not erase the "Agent time" line that the live event already established.
-  const active = liveHasActivity(current);
+  // `stale` is a placeholder ("refreshing…"), never a live run state: an authoritative snapshot
+  // must be able to clear it even when it carries fewer messages (e.g. a session that had to be
+  // recreated in OpenCode, where the local history stays on screen).
+  const active = liveHasActivity(current) && current.state.status !== "stale";
   const currentRunActive = current.state.status === "running" || current.state.status === "starting" || current.state.status === "waiting";
   const lastTurn = snapshot.state.lastTurn ?? (currentRunActive ? undefined : current.state.lastTurn);
   const baseState = active

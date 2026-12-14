@@ -40,6 +40,8 @@ export type TerminalOutput = {
   text: string;
   stream: "command" | "stdout" | "stderr" | "system";
 };
+/** One application log line (live panel + on-disk log file). */
+export type AppLogLine = { at: number; text: string };
 export type AppState = {
   workspacePath: string;
   projects: Project[];
@@ -264,4 +266,8 @@ export type OpenCodeBridge = {
   checkForUpdates: () => Promise<{ version: string }>;
   installUpdate: () => Promise<void>;
   onUpdateStatus: (callback: (status: string) => void) => () => void;
+  getLogs: (limit?: number) => Promise<AppLogLine[]>;
+  clearLogs: () => Promise<void>;
+  openLogsFolder: () => Promise<void>;
+  onLogLines: (callback: (lines: AppLogLine[]) => void) => () => void;
 };

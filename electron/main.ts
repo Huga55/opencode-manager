@@ -7,6 +7,7 @@ import { copyFile, cp, lstat, mkdir, readFile, readdir, realpath, rename, stat, 
 import path from "node:path";
 import type { SyncStatus } from "./sync";
 import { sandboxNameForCwd, type V2Event } from "./chatv2";
+import { LogStore, type AppLogLine } from "./logs";
 import { ShellEnvResolver } from "./shell-env";
 import {
   DEFAULT_MODEL,
@@ -24,6 +25,31 @@ import {
 declare const __UPDATE_REPOSITORY__: string;
 
 type FileEntry = { name: string; path: string; directory: boolean };
+
+/**
+ * Application log: every host/manager line goes to the in-memory tail (live log panel) and to
+ * `userData/logs/opencode-manager.log`, so slow sessions can be diagnosed after the fact too.
+ */
+let logStore: LogStore | undefined;
+let logBatch: AppLogLine[] = [];
+let logBatchTimer: ReturnType<typeof setTimeout> | undefined;
+
+function queueLogLine(line: AppLogLine) {
+  logBatch.push(line);
+  if (logBatchTimer) return;
+  logBatchTimer = setTimeout(() => {
+    logBatchTimer = undefined;
+    const batch = logBatch;
+    logBatch = [];
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("log:lines", batch);
+  }, 120);
+  logBatchTimer.unref?.();
+}
+
+function appLog(message: string) {
+  console.log(message);
+  logStore?.push(message);
+}
 
 protocol.registerSchemesAsPrivileged([{
   scheme: "ocfile",
@@ -276,10 +302,13 @@ if (!singleInstance) {
 
 app.whenReady().then(async () => {
   if (!singleInstance) return;
+  logStore = new LogStore(path.join(app.getPath("userData"), "logs", "opencode-manager.log"));
+  logStore.on("line", (line: AppLogLine) => queueLogLine(line));
+  logStore.push(`[app] OpenCode Manager ${app.getVersion()} starting (electron ${process.versions.electron}, ${process.platform})`);
   host = new OpenCodeHost({
     userDataPath: app.getPath("userData"),
     gitBashPath,
-    log: (message) => console.log(message),
+    log: (message) => appLog(message),
   });
   protocol.handle("ocfile", async (request) => {
     try {
@@ -995,6 +1024,12 @@ ipcMain.handle("app:check-updates", async () => {
 });
 
 ipcMain.handle("app:install-update", () => autoUpdater.quitAndInstall(true, true));
+
+ipcMain.handle("logs:get", (_event, limit?: number) => logStore?.tail(typeof limit === "number" ? limit : undefined) ?? []);
+ipcMain.handle("logs:clear", async () => { await logStore?.clear(); });
+ipcMain.handle("logs:open-folder", () => {
+  if (logStore) shell.showItemInFolder(logStore.path);
+});
 
 
 

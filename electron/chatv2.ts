@@ -65,6 +65,81 @@ export type V2RuntimeStatus = {
   startedAt?: number;
 };
 
+/**
+ * The OpenCode server no longer knows this session id (a deleted SBX sandbox, wiped storage or a
+ * session deleted elsewhere). Callers can recover: the manager re-imports the cached transcript
+ * under the same id, and only falls back to creating a brand-new session when that is impossible.
+ */
+export class V2SessionMissingError extends Error {
+  constructor(readonly sessionId: string, message: string) {
+    super(message);
+    this.name = "V2SessionMissingError";
+  }
+}
+
+export function isV2SessionMissingError(error: unknown): error is V2SessionMissingError {
+  return error instanceof V2SessionMissingError;
+}
+
+/** 404 / SessionNotFound anywhere in a wrapped error message (the model switch has no status field). */
+export function isMissingSessionMessage(message: string): boolean {
+  return /status=404|\bHTTP 404\b|SessionNotFound|Session not found/i.test(message);
+}
+
+function isActiveRunStatus(status: string | undefined): boolean {
+  return status === "running" || status === "starting" || status === "waiting" || status === "needs-input";
+}
+
+/** Upper bound for one string field in a stored transcript (tool output can be huge). */
+const TRANSCRIPT_MAX_STRING = 20_000;
+/** Budget for the replay text used when a transcript cannot be imported. */
+const REPLAY_MAX_CHARS = 24_000;
+
+/** Drop volatile `native` payloads and cap huge strings so a transcript stays cache-sized. */
+export function sanitizeTranscriptMessage(value: unknown): Json {
+  const sanitize = (input: unknown): unknown => {
+    if (typeof input === "string") {
+      return input.length > TRANSCRIPT_MAX_STRING ? `${input.slice(0, TRANSCRIPT_MAX_STRING)}…(truncated)` : input;
+    }
+    if (Array.isArray(input)) return input.map(sanitize);
+    const obj = asObj(input);
+    if (!obj) return input;
+    const out: Json = {};
+    for (const [key, item] of Object.entries(obj)) {
+      if (key === "native") continue;
+      out[key] = sanitize(item);
+    }
+    return out;
+  };
+  return sanitize(value) as Json;
+}
+
+/**
+ * Compact human-readable transcript used as a last resort when the session cannot be re-imported
+ * (older OpenCode server, no cached raw transcript). Text parts are kept verbatim; tool activity
+ * is reduced to one line each, and the tail of the conversation wins when the budget is exceeded.
+ */
+export function formatTranscriptForReplay(messages: ChatV2Message[], maxChars = REPLAY_MAX_CHARS): string {
+  const lines: string[] = [];
+  for (const message of messages) {
+    const texts: string[] = [];
+    const tools: string[] = [];
+    for (const part of message.parts) {
+      if (part.kind === "text" && part.text?.trim()) texts.push(part.text.trim());
+      else if (part.kind === "tool" && part.toolName) tools.push(`[tool ${part.toolName}${part.toolState ? `: ${part.toolState}` : ""}]`);
+    }
+    if (message.role === "user") {
+      if (texts.length) lines.push(`User: ${texts.join("\n")}`);
+    } else if (message.role === "assistant") {
+      if (texts.length) lines.push(`Assistant: ${texts.join("\n")}`);
+      if (tools.length) lines.push(`Assistant actions: ${tools.join(" ")}`);
+    }
+  }
+  let text = lines.join("\n\n");
+  if (text.length > maxChars) text = `…(earlier messages omitted)…\n\n${text.slice(-maxChars)}`;
+  return text;
+}
+
 type ServerHandle = {
   key: string;
   projectName: string;
@@ -85,6 +160,9 @@ type ServerHandle = {
   /** Last full history resync, so a flapping SSE stream cannot re-fetch every session repeatedly. */
   lastResyncAt?: number;
   resyncing?: boolean;
+  /** Delayed retry for a failed resync, so a session cannot stay `stale` forever. */
+  resyncRetry?: ReturnType<typeof setTimeout>;
+  resyncRetries?: number;
 };
 
 type ApiResult = { res: Response; bodyText: string; json: unknown };
@@ -873,6 +951,7 @@ export class ChatV2Manager extends EventEmitter {
     this.interactionRechecks.clear();
     for (const timer of this.pendingInteractionWatch.values()) clearTimeout(timer);
     this.pendingInteractionWatch.clear();
+    if (server.resyncRetry) clearTimeout(server.resyncRetry);
     for (const mapKey of [...this.appliedModels.keys()]) {
       if (mapKey.startsWith(`${key}::`)) this.appliedModels.delete(mapKey);
     }
@@ -953,32 +1032,69 @@ export class ChatV2Manager extends EventEmitter {
   private markSseDropped(server: ServerHandle, projectName: string, reason: string) {
     server.sseDropped = true;
     this.log(`sse lost; reconnecting reason=${reason}`);
+    let marked = 0;
     for (const sessionId of server.sessions) {
+      const state = this.adapter.stateSnapshot(projectName, sessionId);
+      // Only a run that was in flight can have changed while the stream was down. An idle session
+      // keeps its last authoritative status: marking it `stale` used to leave the UI on
+      // "refreshing…" forever, because the reconnect only re-syncs active sessions.
+      if (!isActiveRunStatus(state.status) && !state.pendingPermissions.length && !state.pendingQuestions.length) continue;
       this.adapter.markConnectionLost(projectName, sessionId, "Connection lost. Reconnecting…");
+      marked++;
     }
+    if (marked) this.log(`sse lost; marked ${marked} in-flight session(s) as stale`);
   }
 
-  /** Re-fetch authoritative history + state for every session known on this server and emit snapshots. */
+  /** Re-fetch authoritative history + state for sessions that may have changed while disconnected. */
   private async resyncServer(server: ServerHandle, projectName: string): Promise<void> {
     if (server.resyncing) return;
     server.resyncing = true;
     try {
       // Only sessions that may have changed while the stream was down need a full fetch.
       // Re-fetching every idle history was the main source of repeated `sbx exec curl` load.
+      // The server's active list also catches a run that was started from another client (phone)
+      // while this desktop was disconnected.
+      const active = await this.fetchActiveSessions(server);
       const ids = [...server.sessions].filter((sessionId) => {
         const state = this.adapter.stateSnapshot(projectName, sessionId);
-        return state.status === "running" || state.status === "starting" || state.status === "waiting" || state.status === "needs-input" ||
-          state.pendingPermissions.length > 0 || state.pendingQuestions.length > 0;
+        if (state.status === "stale") return true;
+        if (isActiveRunStatus(state.status)) return true;
+        if (state.pendingPermissions.length > 0 || state.pendingQuestions.length > 0) return true;
+        return active?.has(sessionId) ?? false;
       });
-      this.log(`sse reconnected; re-syncing ${ids.length} active session(s) mode=${server.sandboxExe ? "sandbox" : "local"}`);
+      this.log(`sse reconnected; re-syncing ${ids.length} session(s) mode=${server.sandboxExe ? "sandbox" : "local"}`);
+      let failed = false;
       for (const sessionId of ids) {
         try {
           await this.getSnapshot(projectName, server.cwd, server.sandboxExe, sessionId);
-        } catch (error) { this.log(`resync failed sessionId=${sessionId}: ${this.errMsg(error)}`); }
+        } catch (error) {
+          failed = true;
+          this.log(`resync failed sessionId=${sessionId}: ${this.errMsg(error)}`);
+          // A session that cannot be restored no longer exists here: stop polling it.
+          if (isV2SessionMissingError(error)) server.sessions.delete(sessionId);
+        }
+      }
+      // A failed resync would otherwise leave the session on "refreshing…" until the next SSE
+      // drop, so retry a few times in the background.
+      if (failed && (server.resyncRetries ?? 0) < 3) {
+        server.resyncRetries = (server.resyncRetries ?? 0) + 1;
+        this.scheduleResyncRetry(server, projectName);
+      } else if (!failed) {
+        server.resyncRetries = 0;
       }
     } finally {
       server.resyncing = false;
     }
+  }
+
+  private scheduleResyncRetry(server: ServerHandle, projectName: string): void {
+    if (server.resyncRetry) return;
+    this.log(`resync retry scheduled mode=${server.sandboxExe ? "sandbox" : "local"} attempt=${server.resyncRetries ?? 0}`);
+    server.resyncRetry = setTimeout(() => {
+      server.resyncRetry = undefined;
+      void this.resyncServer(server, projectName);
+    }, 15_000);
+    server.resyncRetry.unref?.();
   }
 
   private async startSseViaSandbox(server: ServerHandle, projectNameHint: string, url: string, signal: AbortSignal): Promise<void> {
@@ -1082,9 +1198,17 @@ export class ChatV2Manager extends EventEmitter {
     await server.ready;
     this.log(`ensureSession start mode=${sandboxExe ? "sandbox" : "local"} url=${server.url} cwd=${cwd} existingId=${existingId ?? "(none)"} model=${model ?? "(server default)"}`);
     if (existingId) {
-      // verify it exists; if not, create new
+      // Verify it exists. A 404 means OpenCode lost it (deleted SBX sandbox, wiped storage): try to
+      // re-import the cached transcript under the SAME id, so the agent keeps its context. Any
+      // other failure is transient (server starting, auth) and must not fork the session.
       try {
-        const { res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(existingId)}`, { method: "GET", headers: this.authHeaders(server) }, 10000);
+        let { res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(existingId)}`, { method: "GET", headers: this.authHeaders(server) }, 10000);
+        if (res.status === 404) {
+          this.log(`existing session missing id=${existingId} url=${server.url}; restoring transcript`);
+          if (await this.restoreSessionInner(server, projectName, existingId)) {
+            ({ res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(existingId)}`, { method: "GET", headers: this.authHeaders(server) }, 10000));
+          }
+        }
         if (res.ok) {
           // Endpoint envelope: { data: Session.Info }.
           const info = asObj(asObj(json)?.data);
@@ -1105,7 +1229,12 @@ export class ChatV2Manager extends EventEmitter {
           this.log(`ensureSession reused existing session id=${existingId} url=${server.url} model=${formatModelRef(applied) ?? formatModelRef(mapModelRef(info?.model)) ?? "(unknown)"}`);
           return { id: existingId, title: str(info?.title) ?? title, model: applied };
         }
+        if (res.status !== 404) {
+          throw new Error(`OpenCode server could not verify session ${existingId} (url=${server.url}): HTTP ${res.status}`);
+        }
         this.log(`existing session not reusable id=${existingId} status=${res.status} url=${server.url}`);
+        // Do not keep polling a session id that no longer exists on this server.
+        server.sessions.delete(existingId);
       } catch (error) {
         throw new Error(`Failed to verify existing OpenCode session on ${server.url} (session ${existingId}): ${this.errMsg(error)}`);
       }
@@ -1163,15 +1292,178 @@ export class ChatV2Manager extends EventEmitter {
         headers: this.authHeaders(server, { "content-type": "application/json" }),
         body: JSON.stringify({ model: ref }),
       }, 15000);
+      if (res.status === 404) {
+        // The model was never the problem: the session itself is gone on this server.
+        throw new V2SessionMissingError(sessionId, `OpenCode has no session ${sessionId} (url=${url}): ${bodyText.slice(0, 300)}`);
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 300)}` : ""}`);
       this.appliedModels.set(cacheKey, label);
       this.adapter.setModel(projectName, sessionId, ref);
       this.log(`session model set sessionId=${sessionId} model=${label}`);
       return ref;
     } catch (error) {
+      if (isV2SessionMissingError(error)) throw error;
       throw new Error(`OpenCode server rejected the selected model '${label}' (session=${sessionId}, url=${url}): ${this.errMsg(error)}`);
     }
   }
+
+  /** Session.Info-shaped metadata for a transcript whose original info is not cached. */
+  private transcriptInfo(
+    sessionId: string,
+    title: string | undefined,
+    model: ChatV2ModelRef | undefined,
+    updatedAt?: number,
+    location?: { directory?: string; projectID?: string },
+  ): Json {
+    const created = updatedAt ?? Date.now();
+    return {
+      id: sessionId,
+      projectID: location?.projectID ?? "restored",
+      cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created, updated: created },
+      ...(title ? { title } : {}),
+      ...(model ? { model } : {}),
+      // `Session.Info.location` is required by the import endpoint.
+      ...(location?.directory ? { location: { directory: location.directory } } : {}),
+    };
+  }
+
+  /** Current server location (its directory inside the VM and the derived project id). */
+  private async readLocation(server: ServerHandle): Promise<{ directory?: string; projectID?: string } | undefined> {
+    try {
+      const { res, json } = await this.apiFetch(server, `${server.url}/api/location`, { method: "GET", headers: this.authHeaders(server) }, 10000);
+      if (!res.ok) return undefined;
+      const data = asObj(asObj(json)?.data);
+      return {
+        ...(str(data?.directory) ? { directory: str(data?.directory) } : {}),
+        ...(str(asObj(data?.project)?.id) ? { projectID: str(asObj(data?.project)?.id) } : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Re-create a lost OpenCode session from the cached transcript, keeping the SAME session id and
+   * the full message history. Returns true when the server now has the session again.
+   */
+  async restoreSession(projectName: string, cwd: string, sandboxExe: string | null, sessionId: string): Promise<boolean> {
+    const server = await this.ensureServer(projectName, cwd, sandboxExe);
+    await server.ready;
+    return this.restoreSessionInner(server, projectName, sessionId);
+  }
+
+  private async restoreSessionInner(server: ServerHandle, projectName: string, sessionId: string): Promise<boolean> {
+    if (!this.cache) return false;
+    const mode = server.sandboxExe ? "sandbox" : "local";
+    const cached = await this.cache.load(chatV2CacheKey(projectName, mode, sessionId)).catch(() => undefined);
+    let transcript: { info: Json; messages: unknown[] } | undefined = cached?.transcript;
+    if (!transcript && cached?.messages.length) {
+      const location = await this.readLocation(server);
+      if (!location?.directory) {
+        this.log(`session restore skipped sessionId=${sessionId} mode=${mode} (server location unavailable; using context replay instead)`);
+        return false;
+      }
+      transcript = {
+        info: this.transcriptInfo(sessionId, cached.title, cached.model, cached.sessionUpdatedAt, location),
+        messages: this.synthesizeTranscriptMessages(cached.messages, cached.model),
+      };
+    }
+    if (!transcript || !transcript.messages.length) {
+      this.log(`session restore skipped sessionId=${sessionId} mode=${mode} (no cached transcript)`);
+      return false;
+    }
+    // The import endpoint validates a full Session.Info; an older cache copy may lack `location`.
+    if (!asObj(transcript.info.location)) {
+      const location = await this.readLocation(server);
+      if (location?.directory) {
+        transcript = {
+          info: {
+            ...transcript.info,
+            ...(location.projectID ? { projectID: location.projectID } : {}),
+            location: { directory: location.directory },
+          },
+          messages: transcript.messages,
+        };
+      }
+    }
+    const url = `${server.url}/api/experimental/session/import`;
+    const postImport = async (payload: { info: Json; messages: unknown[] }) => this.apiFetch(server, url, {
+      method: "POST",
+      headers: this.authHeaders(server, { "content-type": "application/json" }),
+      body: JSON.stringify(payload),
+    }, 45000);
+    try {
+      let { res, bodyText } = await postImport(transcript);
+      if (!res.ok && (res.status === 400 || res.status === 404)) {
+        // The transcript was exported inside an older sandbox whose workspace path no longer
+        // matches this VM. Retry anchored at the current location; the import recomputes projectID.
+        const location = await this.readLocation(server);
+        if (location?.directory) {
+          this.log(`session restore retrying at current location sessionId=${sessionId} directory=${location.directory}`);
+          ({ res, bodyText } = await postImport({
+            info: {
+              ...transcript.info,
+              ...(location.projectID ? { projectID: location.projectID } : {}),
+              location: { directory: location.directory },
+            },
+            messages: transcript.messages,
+          }));
+        }
+      }
+      if (res.ok) {
+        this.appliedModels.delete(`${server.key}::${sessionId}`);
+        this.log(`session restore imported sessionId=${sessionId} mode=${mode} messages=${transcript.messages.length}`);
+        return true;
+      }
+      if (res.status === 409) {
+        // The id (and its messages) already exist; nothing to do.
+        this.log(`session restore skipped sessionId=${sessionId} mode=${mode} (already present)`);
+        return true;
+      }
+      this.log(`session restore failed sessionId=${sessionId} mode=${mode} status=${res.status}: ${bodyText.slice(0, 300)}`);
+    } catch (error) {
+      this.log(`session restore failed sessionId=${sessionId} mode=${mode}: ${this.errMsg(error)}`);
+    }
+    return false;
+  }
+
+  /**
+   * Build OpenCode message records from the normalized cache (caches written before raw
+   * transcripts were stored). The import endpoint validates its payload, so the shape mirrors a
+   * real export: user text, assistant text content (with a model ref) and an idle marker.
+   */
+  private synthesizeTranscriptMessages(messages: ChatV2Message[], model?: ChatV2ModelRef): Json[] {
+    const modelRef = model ?? { providerID: "opencode", id: "default" };
+    const records: Json[] = [];
+    for (const message of messages) {
+      const createdAt = message.createdAt ?? Date.now();
+      if (message.role === "user") {
+        const text = message.parts.filter((part) => part.kind === "text").map((part) => part.text ?? "").join("\n").trim();
+        if (text) records.push({ id: message.id, time: { created: createdAt }, type: "user", text });
+        continue;
+      }
+      if (message.role !== "assistant") continue;
+      const content = message.parts
+        .filter((part) => part.kind === "text" && part.text?.trim())
+        .map((part) => ({ type: "text", text: part.text }));
+      records.push({
+        id: message.id,
+        time: { created: createdAt, ...(message.updatedAt ? { completed: message.updatedAt } : {}) },
+        type: "assistant",
+        agent: "build",
+        model: modelRef,
+        content,
+        finish: "stop",
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      });
+      records.push({ id: `${message.id}_idle`, time: { created: message.updatedAt ?? createdAt }, type: "idle", outcome: "succeeded" });
+    }
+    return records;
+  }
+
 
   /** `/api/session/active` is the only authoritative in-flight signal OpenCode exposes. */
   private async fetchActiveSessions(server: ServerHandle): Promise<Set<string> | null> {
@@ -1190,6 +1482,35 @@ export class ChatV2Manager extends EventEmitter {
     const messages = this.adapter.sessionMessages(sessionId);
     if (!messages.length) return undefined;
     return { messages, state: this.adapter.stateSnapshot(projectName, sessionId) };
+  }
+
+  /**
+   * Compact replay text for a session whose history only survives on disk. Used when the transcript
+   * cannot be imported (older server): the text is injected as a synthetic message so the model
+   * still reads the prior conversation before answering the new prompt.
+   */
+  async cachedContextText(projectName: string, mode: "local" | "sandbox", sessionId: string, maxChars = REPLAY_MAX_CHARS): Promise<string> {
+    const cached = await this.cache?.load(chatV2CacheKey(projectName, mode, sessionId)).catch(() => undefined);
+    const messages = cached?.messages?.length ? cached.messages : this.adapter.sessionMessages(sessionId);
+    return formatTranscriptForReplay(messages, maxChars);
+  }
+
+  /** Add a model-visible message the user did not type (`resume:false` → delivered with the next run). */
+  async injectContext(projectName: string, cwd: string, sandboxExe: string | null, sessionId: string, text: string): Promise<void> {
+    if (!text.trim()) return;
+    const server = await this.ensureServer(projectName, cwd, sandboxExe);
+    await server.ready;
+    const url = `${server.url}/api/session/${encodeURIComponent(sessionId)}/synthetic`;
+    const id = `msg_restored_${createHash("sha1").update(`${projectName}\0${sessionId}\0${text}`).digest("hex").slice(0, 24)}`;
+    const { res, bodyText } = await this.apiFetch(server, url, {
+      method: "POST",
+      headers: this.authHeaders(server, { "content-type": "application/json" }),
+      body: JSON.stringify({ id, text, description: "Restored conversation context", resume: false }),
+    }, 20000);
+    if (!res.ok) {
+      throw new Error(`OpenCode rejected the restored context (status=${res.status})${bodyText ? `: ${bodyText.slice(0, 300)}` : ""}`);
+    }
+    this.log(`session restore injected context sessionId=${sessionId} chars=${text.length}`);
   }
 
   /** True when the adapter holds a full history snapshot for the session (kept fresh by SSE). */
@@ -1250,47 +1571,83 @@ export class ChatV2Manager extends EventEmitter {
     await server.ready;
     server.sessions.add(sessionId);
     this.log(`snapshot start mode=${mode} url=${server.url} sessionId=${sessionId}`);
-
-    // session info
-    let sessionInfo: Json | null = null;
     try {
-      const { res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(sessionId)}`, { method: "GET", headers: this.authHeaders(server) }, 10000);
-      if (res.ok) sessionInfo = asObj(asObj(json)?.data);
-      else this.log(`snapshot session info failed status=${res.status} sessionId=${sessionId}`);
-    } catch (error) { this.log(`snapshot session info error sessionId=${sessionId}: ${this.errMsg(error)}`); }
-
-    // messages (fetch all pages, oldest first)
-    const messages: ChatV2Message[] = [];
-    let cursor: string | undefined;
-    let guard = 0;
-    let historyOk = false;
-    let historyComplete = true;
-    while (guard++ < 20) {
-      const query = new URLSearchParams();
-      query.set("limit", "200");
-      if (!cursor) query.set("order", "asc");
-      if (cursor) query.set("cursor", cursor);
-      try {
-        const { res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(sessionId)}/message?${query.toString()}`, { method: "GET", headers: this.authHeaders(server) }, 15000);
-        if (!res.ok) { historyComplete = false; this.log(`snapshot messages page failed status=${res.status} sessionId=${sessionId}`); break; }
-        historyOk = true;
-        const body = asObj(json);
-        for (const item of arr(body?.data)) {
-          const mapped = mapMessageInfo(asObj(item) ?? {}, { sessionId, onUnhandled: (kind) => this.log(`unhandled type=${kind} sessionId=${sessionId}`) });
-          if (!mapped) continue;
-          mapped.sessionId = sessionId;
-          for (const part of mapped.parts) part.sessionId = sessionId;
-          messages.push(mapped);
-        }
-        const next = str(asObj(body?.cursor)?.next);
-        if (!next) break;
-        cursor = next;
-      } catch (error) {
-        historyComplete = false;
-        this.log(`snapshot messages error sessionId=${sessionId}: ${this.errMsg(error)}`);
-        break;
-      }
+      return await this.fetchSnapshot(server, projectName, sessionId, mode, cacheKey);
+    } catch (error) {
+      if (!isV2SessionMissingError(error)) throw error;
+      this.log(`snapshot session missing sessionId=${sessionId}; restoring transcript`);
+      if (!(await this.restoreSessionInner(server, projectName, sessionId))) throw error;
+      server.sessions.add(sessionId);
+      return this.fetchSnapshot(server, projectName, sessionId, mode, cacheKey);
     }
+  }
+
+  private async fetchSnapshot(server: ServerHandle, projectName: string, sessionId: string, mode: "local" | "sandbox", cacheKey: string): Promise<ChatV2Snapshot> {
+    // Session metadata, history and pending interactions are independent REST calls. In sandbox
+    // mode each call is a separate `sbx exec` (hundreds of milliseconds), so running them
+    // concurrently removes most of the "session is refreshing…" delay.
+    const infoPromise = (async (): Promise<Json | null> => {
+      try {
+        const { res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(sessionId)}`, { method: "GET", headers: this.authHeaders(server) }, 10000);
+        if (res.ok) return asObj(asObj(json)?.data);
+        if (res.status === 404) {
+          throw new V2SessionMissingError(sessionId, `OpenCode no longer has session ${sessionId} (url=${server.url})`);
+        }
+        this.log(`snapshot session info failed status=${res.status} sessionId=${sessionId}`);
+      } catch (error) {
+        if (isV2SessionMissingError(error)) throw error;
+        this.log(`snapshot session info error sessionId=${sessionId}: ${this.errMsg(error)}`);
+      }
+      return null;
+    })();
+
+    const historyPromise = (async () => {
+      // messages (fetch all pages, oldest first)
+      const messages: ChatV2Message[] = [];
+      // OpenCode's own message records, kept so the transcript can be re-imported if the session
+      // disappears (deleted sandbox / wiped storage).
+      const rawMessages: Json[] = [];
+      let cursor: string | undefined;
+      let guard = 0;
+      let historyOk = false;
+      let historyComplete = true;
+      while (guard++ < 20) {
+        const query = new URLSearchParams();
+        query.set("limit", "200");
+        if (!cursor) query.set("order", "asc");
+        if (cursor) query.set("cursor", cursor);
+        try {
+          const { res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(sessionId)}/message?${query.toString()}`, { method: "GET", headers: this.authHeaders(server) }, 15000);
+          if (!res.ok) { historyComplete = false; this.log(`snapshot messages page failed status=${res.status} sessionId=${sessionId}`); break; }
+          historyOk = true;
+          const body = asObj(json);
+          for (const item of arr(body?.data)) {
+            const raw = asObj(item) ?? {};
+            rawMessages.push(raw);
+            const mapped = mapMessageInfo(raw, { sessionId, onUnhandled: (kind) => this.log(`unhandled type=${kind} sessionId=${sessionId}`) });
+            if (!mapped) continue;
+            mapped.sessionId = sessionId;
+            for (const part of mapped.parts) part.sessionId = sessionId;
+            messages.push(mapped);
+          }
+          const next = str(asObj(body?.cursor)?.next);
+          if (!next) break;
+          cursor = next;
+        } catch (error) {
+          historyComplete = false;
+          this.log(`snapshot messages error sessionId=${sessionId}: ${this.errMsg(error)}`);
+          break;
+        }
+      }
+      return { messages, rawMessages, historyOk, historyComplete };
+    })();
+
+    const [sessionInfo, history, needsRecheck] = await Promise.all([
+      infoPromise,
+      historyPromise,
+      this.refreshPendingInteractions(server, projectName, sessionId),
+    ]);
+    const { messages, rawMessages, historyOk, historyComplete } = history;
     // Authoritative history only (no optimistic/local rows): this is what the cache may store.
     const historyMessages = messages.length ? [...messages] : [];
 
@@ -1305,9 +1662,7 @@ export class ChatV2Manager extends EventEmitter {
       this.adapter.setModel(projectName, sessionId, mapModelRef(sessionInfo.model), false);
     }
 
-    if (await this.refreshPendingInteractions(server, projectName, sessionId)) {
-      this.scheduleInteractionRecheck(server, projectName, sessionId);
-    }
+    if (needsRecheck) this.scheduleInteractionRecheck(server, projectName, sessionId);
     const pendingAfterRefresh = this.adapter.state(projectName, sessionId);
     if (pendingAfterRefresh.pendingQuestions.length || pendingAfterRefresh.pendingPermissions.length) {
       this.watchPendingInteractions(projectName, sessionId);
@@ -1384,6 +1739,15 @@ export class ChatV2Manager extends EventEmitter {
     };
     // Persist only the authoritative history; statuses/questions/permissions are never cached.
     if (this.cache && historyOk && historyComplete) {
+      // Keep OpenCode's own message projection next to the normalized one: if this session is
+      // ever lost (deleted SBX sandbox, wiped storage) it can be re-imported verbatim, so the
+      // agent keeps its full context instead of starting from an empty conversation.
+      const transcript = rawMessages.length
+        ? {
+          info: sessionInfo ?? this.transcriptInfo(sessionId, snapshot.session?.title, nextState.model, nextState.updatedAt),
+          messages: rawMessages.map(sanitizeTranscriptMessage),
+        }
+        : undefined;
       await this.cache.save({
         projectName,
         mode,
@@ -1394,6 +1758,7 @@ export class ChatV2Manager extends EventEmitter {
         messageCount: historyMessages.length,
         lastMessageId: historyMessages.at(-1)?.id,
         messages: historyMessages,
+        ...(transcript ? { transcript } : {}),
       }).catch((error) => this.log(`cache write failed sessionId=${sessionId}: ${this.errMsg(error)}`));
     }
     this.emit("event", { type: "snapshot", projectName, sessionId, source: "server", snapshot } satisfies ChatV2Event);
@@ -1454,7 +1819,8 @@ export class ChatV2Manager extends EventEmitter {
     // not be recorded as a failed turn.
     let turnStarted = false;
 
-    try {
+    const send = async (): Promise<{ userMessageId: string }> => {
+      turnStarted = false;
       const server = await this.ensureServer(projectName, cwd, sandboxExe);
       await server.ready;
       if (server.child.exitCode !== null || server.child.killed) {
@@ -1503,7 +1869,25 @@ export class ChatV2Manager extends EventEmitter {
         this.adapter.setStatus(projectName, sessionId, "running");
       }
       return { userMessageId: confirmedId };
+    };
+
+    try {
+      return await send();
     } catch (error) {
+      // A deleted SBX sandbox / wiped storage leaves the local session pointing at an OpenCode id
+      // that no longer exists. Re-import the cached transcript under the SAME id and retry once, so
+      // the first message after the loss still works and the agent keeps the whole context.
+      if (!turnStarted && (isV2SessionMissingError(error) || isMissingSessionMessage(this.errMsg(error)))) {
+        this.log(`prompt session missing sessionId=${sessionId}; restoring transcript and retrying once`);
+        try {
+          if (await this.restoreSession(projectName, cwd, sandboxExe, sessionId)) {
+            return await send();
+          }
+          this.log(`prompt session restore unavailable sessionId=${sessionId}; caller may recreate it`);
+        } catch (retryError) {
+          error = retryError;
+        }
+      }
       this.adapter.dropLocalUserMessage(projectName, sessionId, messageId);
       const err = error instanceof Error ? error : new Error(String(error));
       const wrapped = new Error(`Failed to send prompt to OpenCode server (${mode}, session=${sessionId}, cwd=${cwd}): ${this.errMsg(err)}`);
