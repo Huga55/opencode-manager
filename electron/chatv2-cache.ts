@@ -41,6 +41,12 @@ export type ChatV2CacheEntry = {
   lastMessageId?: string;
   messages: ChatV2Message[];
   transcript?: ChatV2Transcript;
+  /**
+   * Set when the OpenCode session behind this local chat had to be recreated (transcript import
+   * was unavailable): these messages exist only locally, so later snapshots keep them as a prefix
+   * of the display timeline instead of replacing them with the new server history.
+   */
+  preserveLocal?: boolean;
 };
 
 export function chatV2CacheKey(projectName: string, mode: ChatV2CacheMode, sessionId: string): string {
@@ -116,6 +122,7 @@ export class ChatV2Cache {
         lastMessageId: messages.at(-1)?.id,
         messages,
         ...(transcript ? { transcript } : {}),
+        ...(parsed.preserveLocal === true ? { preserveLocal: true } : {}),
       };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;

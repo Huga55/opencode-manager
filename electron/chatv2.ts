@@ -1685,12 +1685,30 @@ export class ChatV2Manager extends EventEmitter {
     // `time.busy > time.idle` is NOT reliable: OpenCode only updates `time.idle` for some runs,
     // so an old completed session can keep busy > idle forever.
     const active = await this.fetchActiveSessions(server);
+    // A chat whose OpenCode session had to be recreated (transcript import unavailable) still
+    // owns its locally cached rows: keep them in front of the new server history, for the desktop
+    // timeline, the phone sync and the disk cache alike.
+    let carried: ChatV2Message[] = [];
+    let preserveLocal = false;
+    if (this.cache && historyOk && historyComplete) {
+      const previous = await this.cache.load(cacheKey).catch(() => undefined);
+      if (previous?.preserveLocal && previous.messages.length) {
+        preserveLocal = true;
+        const known = new Set(messages.map((message) => message.id));
+        carried = previous.messages.filter((message) => !known.has(message.id));
+      }
+    }
     // From here on everything is synchronous, so the snapshot cannot miss a prompt that was
     // accepted between the history fetch and this point.
     const pending = this.adapter.localMessages(projectName, sessionId);
     for (const message of pending) {
       if (!messages.some((item) => item.id === message.id)) messages.push(message);
     }
+    const byTime = (left: ChatV2Message, right: ChatV2Message) =>
+      (left.createdAt ?? 0) - (right.createdAt ?? 0) || left.id.localeCompare(right.id);
+    const displayMessages = carried.length
+      ? [...carried, ...messages].sort(byTime)
+      : messages;
     const awaitingDelivery = pending.some((message) => message.status === "pending");
     const infoTime = asObj(sessionInfo?.time);
     const busyAt = num(infoTime?.busy);
@@ -1701,7 +1719,7 @@ export class ChatV2Manager extends EventEmitter {
     // A partial/failed history fetch must never erase messages already shown from the cache or
     // live stream. Only a complete history replaces the timeline authoritatively.
     const historyAuthoritative = historyOk && historyComplete;
-    const reconciled = this.adapter.seedSnapshot(projectName, sessionId, messages, !historyAuthoritative);
+    const reconciled = this.adapter.seedSnapshot(projectName, sessionId, displayMessages, !historyAuthoritative);
     if (historyAuthoritative) this.historyLoaded.add(`${projectName}::${sessionId}`);
     const hasStreaming = reconciled.some((message) => message.role === "assistant" && message.status === "streaming");
     let status: ChatV2RunStatus;
@@ -1760,6 +1778,9 @@ export class ChatV2Manager extends EventEmitter {
           messages: rawMessages.map(sanitizeTranscriptMessage),
         }
         : undefined;
+      const cachedHistory = carried.length
+        ? [...carried, ...historyMessages].sort(byTime)
+        : historyMessages;
       await this.cache.save({
         projectName,
         mode,
@@ -1767,9 +1788,10 @@ export class ChatV2Manager extends EventEmitter {
         sessionUpdatedAt: num(asObj(sessionInfo?.time)?.updated) ?? nextState.updatedAt,
         title: snapshot.session?.title,
         model: nextState.model,
-        messageCount: historyMessages.length,
-        lastMessageId: historyMessages.at(-1)?.id,
-        messages: historyMessages,
+        messageCount: cachedHistory.length,
+        lastMessageId: cachedHistory.at(-1)?.id,
+        messages: cachedHistory,
+        ...(preserveLocal ? { preserveLocal: true } : {}),
         ...(transcript ? { transcript } : {}),
       }).catch((error) => this.log(`cache write failed sessionId=${sessionId}: ${this.errMsg(error)}`));
     }
@@ -2014,6 +2036,8 @@ export class ChatV2Manager extends EventEmitter {
       messageCount: entry.messages.length,
       lastMessageId: entry.messages.at(-1)?.id,
       messages: entry.messages,
+      // These rows exist only locally now: keep them as a prefix of future snapshots.
+      preserveLocal: true,
     }).catch((error) => this.log(`cache migrate failed from=${fromSessionId} to=${toSessionId}: ${this.errMsg(error)}`));
     await this.cache.removeKey(fromKey);
     this.log(`cache migrated from lost session from=${fromSessionId} to=${toSessionId} messages=${entry.messages.length}`);

@@ -218,6 +218,48 @@ test("a lost session is re-imported from the cached transcript with the same id"
   }
 });
 
+test("a recreated session keeps the locally carried history in snapshots and cache", { skip: skipReason, timeout: 180_000 }, async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "chatv2-carried-"));
+  const cacheDir = path.join(cwd, "chatv2-cache");
+  const manager = new ChatV2Manager({ gitBashPath: process.env.SHELL || "/bin/bash", cacheDir });
+  try {
+    const created = await manager.ensureSession(PROJECT, cwd, null, undefined, "carried test");
+    const cache = new ChatV2Cache(cacheDir);
+    const key = chatV2CacheKey(PROJECT, "local", created.id);
+    // A chat recovered after OpenCode lost its session: its old timeline lives only in the cache.
+    const oldTimeline = [{
+      id: "msg_carried_user",
+      sessionId: created.id,
+      role: "user" as const,
+      status: "completed" as const,
+      createdAt: 1000,
+      parts: [{ id: "msg_carried_user:text:0", messageId: "msg_carried_user", sessionId: created.id, kind: "text" as const, text: "earlier question", createdAt: 1000 }],
+    }];
+    await cache.save({
+      projectName: PROJECT,
+      mode: "local",
+      sessionId: created.id,
+      sessionUpdatedAt: 1000,
+      title: "carried test",
+      messageCount: 1,
+      messages: oldTimeline,
+      preserveLocal: true,
+    });
+
+    const snapshot = await manager.getSnapshot(PROJECT, cwd, null, created.id);
+    assert.ok(snapshot.messages.some((message) => message.id === "msg_carried_user"), "the new session snapshot carries the old local rows");
+    assert.ok(manager.cachedSession(PROJECT, created.id)?.messages.some((message) => message.id === "msg_carried_user"), "phone sync sees the carried rows too");
+
+    const reloaded = await cache.load(key);
+    assert.equal(reloaded?.preserveLocal, true, "the flag survives so later snapshots keep carrying the rows");
+    assert.ok(reloaded?.messages.some((message) => message.id === "msg_carried_user"));
+  } finally {
+    manager.shutdown();
+    await sleep(500);
+    await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
 test("deleting a session removes it in OpenCode and clears the history cache", { skip: skipReason, timeout: 180_000 }, async () => {
   const cwd = await mkdtemp(path.join(tmpdir(), "chatv2-delete-"));
   const cacheDir = path.join(cwd, "chatv2-cache");

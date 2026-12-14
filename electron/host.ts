@@ -436,7 +436,7 @@ export class OpenCodeHost extends EventEmitter {
   /** Phone explicitly asks for one session's history (when the user opens it). */
   async loadSyncSessionHistory(projectName: string, sessionId: string): Promise<void> {
     const state = await this.loadState();
-    const { session, cwd } = requireProjectSession(state, projectName, sessionId);
+    const { session } = requireProjectSession(state, projectName, sessionId);
     const sandbox = state.sandbox;
     const ocId = sessionV2Id(session, sandbox);
     const key = this.syncHistoryKey(projectName, session.id, sandbox);
@@ -449,7 +449,9 @@ export class OpenCodeHost extends EventEmitter {
     this.warmingSessions.set(key, Date.now());
     const startedAt = Date.now();
     try {
-      const snapshot = await this.getChatV2().getSnapshot(projectName, cwd, sandbox ? sandboxExecutable(state) : null, ocId);
+      // Same recovery path as the desktop: restore the transcript / recreate the session and keep
+      // the locally cached timeline when OpenCode no longer has this id.
+      const snapshot = await this.loadV2Snapshot(projectName, session.id, sandbox);
       this.syncHistoryErrors.delete(key);
       this.logLine(`[sync] v2 history loaded project=${projectName} session=${session.id} messages=${snapshot.messages.length} ms=${Date.now() - startedAt}`);
     } catch (error) {
@@ -761,6 +763,15 @@ export class OpenCodeHost extends EventEmitter {
   }
 
   async getV2Snapshot(projectName: string, sessionId: string, sandbox: boolean): Promise<ChatV2Snapshot> {
+    return this.loadV2Snapshot(projectName, sessionId, sandbox);
+  }
+
+  /**
+   * Load an authoritative snapshot for a local chat, recovering an OpenCode session that no longer
+   * exists (deleted SBX sandbox / wiped storage). Shared by the desktop IPC and the mobile history
+   * loader, so opening a session on the phone behaves exactly like opening it on the desktop.
+   */
+  private async loadV2Snapshot(projectName: string, sessionId: string, sandbox: boolean): Promise<ChatV2Snapshot> {
     const state = await this.loadState();
     const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
     const mgr = this.getChatV2();
