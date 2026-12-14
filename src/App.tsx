@@ -1010,13 +1010,18 @@ export default function App() {
     if (!newName) return;
     const previous = fileRename;
     await runAction(async () => {
-      const renamed = await window.opencode.renameFile(project.name, previous.path, newName);
-      const parent = previous.path.split("/").slice(0, -1).join("/");
-      const nextPath = parent ? `${parent}/${renamed.name}` : renamed.name;
-      setOpenFile((current) => current?.path === previous.path ? { ...current, path: nextPath } : current);
-      setOpenMedia((current) => current?.path === previous.path ? { ...current, path: nextPath, url: `ocfile://media?project=${encodeURIComponent(project.name)}&path=${encodeURIComponent(nextPath)}` } : current);
-      setFileRename(null);
-      await refreshFileTree();
+      try {
+        const renamed = await window.opencode.renameFile(project.name, previous.path, newName);
+        const parent = previous.path.split("/").slice(0, -1).join("/");
+        const nextPath = parent ? `${parent}/${renamed.name}` : renamed.name;
+        setOpenFile((current) => current?.path === previous.path ? { ...current, path: nextPath } : current);
+        setOpenMedia((current) => current?.path === previous.path ? { ...current, path: nextPath, url: `ocfile://media?project=${encodeURIComponent(project.name)}&path=${encodeURIComponent(nextPath)}` } : current);
+        setFileRename(null);
+        await refreshFileTree();
+      } catch (error) {
+        await refreshFileTree();
+        throw error;
+      }
     });
   };
 

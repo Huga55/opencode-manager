@@ -707,13 +707,27 @@ ipcMain.handle("file:rename", async (_event, projectName: string, source: string
   if (!trimmed || trimmed === "." || trimmed === ".." || /[<>:"/\\|?*\x00-\x1f]/.test(trimmed)) {
     throw new Error("Enter a valid file name.");
   }
-  const [rootRealPath, sourceRealPath] = await Promise.all([realpath(root), realpath(sourcePath)]);
+  const rootRealPath = await realpath(root);
+  let sourceRealPath: string;
+  try {
+    sourceRealPath = await realpath(sourcePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new Error(`File or folder no longer exists: ${source}. Refresh the file tree and try again.`);
+    }
+    throw error;
+  }
   assertInsideProject(rootRealPath, sourceRealPath);
   const parentRealPath = await realpath(path.dirname(sourceRealPath));
   const target = path.join(parentRealPath, trimmed);
   assertInsideProject(rootRealPath, target);
   if (existsSync(target)) throw new Error("An item with this name already exists.");
-  const info = await lstat(sourceRealPath);
+  const info = await lstat(sourceRealPath).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") {
+      throw new Error(`File or folder no longer exists: ${source}. Refresh the file tree and try again.`);
+    }
+    throw error;
+  });
   if (info.isSymbolicLink()) throw new Error("Cannot rename symbolic links.");
   await rename(sourceRealPath, target);
   return {
