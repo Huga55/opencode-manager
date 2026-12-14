@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { formatTranscriptForReplay, sanitizeTranscriptMessage } from "../../electron/chatv2";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { ChatV2Manager, formatTranscriptForReplay, sanitizeTranscriptMessage } from "../../electron/chatv2";
+import { ChatV2Cache, chatV2CacheKey } from "../../electron/chatv2-cache";
 import type { ChatV2Message } from "../../src/types";
 
 function user(id: string, text: string, createdAt: number): ChatV2Message {
@@ -56,4 +60,29 @@ test("stored transcripts drop native payloads and cap huge strings", () => {
   assert.equal("native" in sanitized, false);
   assert.deepEqual(sanitized.content, [{ type: "text", text: "ok" }]);
   assert.ok(typeof sanitized.output === "string" && sanitized.output.length < 50_000);
+});
+
+test("a recreated session inherits the locally cached timeline", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "chatv2-migrate-"));
+  const manager = new ChatV2Manager({ gitBashPath: process.env.SHELL || "/bin/bash", cacheDir: dir });
+  try {
+    const cache = new ChatV2Cache(dir);
+    await cache.save({
+      projectName: "demo",
+      mode: "local",
+      sessionId: "ses_old",
+      sessionUpdatedAt: 2000,
+      title: "Old chat",
+      messageCount: 1,
+      messages: [user("m1", "prior conversation", 1000)],
+    });
+    await manager.migrateCache("demo", "local", "ses_old", "ses_new");
+    assert.equal(await cache.load(chatV2CacheKey("demo", "local", "ses_old")), undefined, "the lost id no longer owns the cache");
+    const migrated = await cache.load(chatV2CacheKey("demo", "local", "ses_new"));
+    assert.deepEqual(migrated?.messages.map((message) => message.id), ["m1"]);
+    assert.equal(migrated?.title, "Old chat");
+  } finally {
+    manager.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

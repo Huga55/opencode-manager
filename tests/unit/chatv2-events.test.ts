@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { V2EventAdapter, mapMessageInfo, mapModelRef } from "../../electron/chatv2-events";
+import { V2EventAdapter, buildRestoredContextPrompt, mapMessageInfo, mapModelRef, stripRestoredContext } from "../../electron/chatv2-events";
 import { parseModelRef } from "../../electron/chatv2";
 import type { ChatV2Event, ChatV2Part } from "../../src/types";
 
@@ -399,4 +399,15 @@ test("history messages map user text, assistant content and tool states", () => 
 
   const idle = mapMessageInfo({ id: "msg_i1", type: "idle", sessionID: SESSION, outcome: "succeeded", time: { created: 40 } });
   assert.equal(idle, null, "control-plane markers must not become timeline rows");
+});
+
+test("restored context prefix is hidden from the timeline but reaches the model", () => {
+  const prompt = buildRestoredContextPrompt("User: my name is Alex\n\nAssistant: hello Alex", "what is my name?");
+  // The model receives the transcript plus the new message.
+  assert.match(prompt, /my name is Alex/);
+  assert.ok(prompt.endsWith("what is my name?"));
+  // The timeline maps history rows back to what the user actually typed.
+  assert.equal(stripRestoredContext(prompt), "what is my name?");
+  const mapped = mapMessageInfo({ id: "msg_ctx", type: "user", sessionID: SESSION, time: { created: 10 }, text: prompt });
+  assert.equal(mapped?.parts[0]?.text, "what is my name?");
 });

@@ -83,7 +83,7 @@ export function isV2SessionMissingError(error: unknown): error is V2SessionMissi
 
 /** 404 / SessionNotFound anywhere in a wrapped error message (the model switch has no status field). */
 export function isMissingSessionMessage(message: string): boolean {
-  return /status=404|\bHTTP 404\b|SessionNotFound|Session not found/i.test(message);
+  return /status=404|\bHTTP 404\b|SessionNotFound|Session not found|no longer has session|has no session/i.test(message);
 }
 
 function isActiveRunStatus(status: string | undefined): boolean {
@@ -1329,6 +1329,16 @@ export class ChatV2Manager extends EventEmitter {
     };
   }
 
+  /** Read-back check used to confirm that a session really exists on the active server. */
+  private async sessionExists(server: ServerHandle, sessionId: string): Promise<boolean> {
+    try {
+      const { res } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(sessionId)}`, { method: "GET", headers: this.authHeaders(server) }, 10000);
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
   /** Current server location (its directory inside the VM and the derived project id). */
   private async readLocation(server: ServerHandle): Promise<{ directory?: string; projectID?: string } | undefined> {
     try {
@@ -1412,15 +1422,17 @@ export class ChatV2Manager extends EventEmitter {
           }));
         }
       }
-      if (res.ok) {
-        this.appliedModels.delete(`${server.key}::${sessionId}`);
-        this.log(`session restore imported sessionId=${sessionId} mode=${mode} messages=${transcript.messages.length}`);
-        return true;
-      }
-      if (res.status === 409) {
-        // The id (and its messages) already exist; nothing to do.
-        this.log(`session restore skipped sessionId=${sessionId} mode=${mode} (already present)`);
-        return true;
+      if (res.ok || res.status === 409) {
+        // 409 means some of these message ids already exist (another session holds them), so the
+        // only reliable success signal is the session being readable again.
+        const exists = await this.sessionExists(server, sessionId);
+        if (exists) {
+          this.appliedModels.delete(`${server.key}::${sessionId}`);
+          this.log(`session restore imported sessionId=${sessionId} mode=${mode} messages=${transcript.messages.length} status=${res.status}`);
+          return true;
+        }
+        this.log(`session restore rejected sessionId=${sessionId} mode=${mode} status=${res.status} (messages already exist elsewhere): ${bodyText.slice(0, 300)}`);
+        return false;
       }
       this.log(`session restore failed sessionId=${sessionId} mode=${mode} status=${res.status}: ${bodyText.slice(0, 300)}`);
     } catch (error) {
@@ -1812,9 +1824,13 @@ export class ChatV2Manager extends EventEmitter {
     text: string,
     messageId = this.beginPrompt(projectName, sessionId, text),
     model?: string,
+    opts?: { sendText?: string },
   ): Promise<{ userMessageId: string }> {
     const mode = sandboxExe ? "sandbox" : "local";
     const createdAt = Date.now();
+    // `sendText` lets the host attach recovered context to the prompt without changing what the
+    // user typed (the timeline keeps `text`).
+    const requestText = opts?.sendText ?? text;
     // True only once the prompt request itself is sent. Pre-flight failures (server/model) must
     // not be recorded as a failed turn.
     let turnStarted = false;
@@ -1837,12 +1853,12 @@ export class ChatV2Manager extends EventEmitter {
       // every prompt also fixes sessions that were created earlier with the implicit default.
       const appliedModel = await this.applyModel(projectName, server, sessionId, model);
       const url = `${server.url}/api/session/${encodeURIComponent(sessionId)}/prompt`;
-      this.log(`prompt start mode=${mode} pid=${server.child.pid ?? "unknown"} url=${url} sessionId=${sessionId} messageId=${messageId} chars=${text.length} model=${formatModelRef(appliedModel) ?? "(server default)"}`);
+      this.log(`prompt start mode=${mode} pid=${server.child.pid ?? "unknown"} url=${url} sessionId=${sessionId} messageId=${messageId} chars=${requestText.length}${requestText.length !== text.length ? ` (user chars=${text.length}, restored context attached)` : ""} model=${formatModelRef(appliedModel) ?? "(server default)"}`);
       turnStarted = true;
       const { res, bodyText, json } = await this.apiFetch(server, url, {
         method: "POST",
         headers: this.authHeaders(server, { "content-type": "application/json" }),
-        body: JSON.stringify({ id: messageId, text, resume: true }),
+        body: JSON.stringify({ id: messageId, text: requestText, resume: true }),
       }, 30000);
       if (!res.ok) {
         // Rejected before the prompt was queued: not a failed turn.
@@ -1861,7 +1877,8 @@ export class ChatV2Manager extends EventEmitter {
         role: "user",
         status: "pending",
         createdAt: num(asObj(info?.time)?.created) ?? createdAt,
-        parts: [{ id: `${confirmedId}:text:0`, messageId: confirmedId, sessionId, kind: "text", text: str(asObj(info?.payload)?.text) ?? text, createdAt }],
+        // With attached context the server stores the full prompt; the UI keeps the user's text.
+        parts: [{ id: `${confirmedId}:text:0`, messageId: confirmedId, sessionId, kind: "text", text: opts?.sendText ? text : (str(asObj(info?.payload)?.text) ?? text), createdAt }],
       });
       this.log(`prompt accepted mode=${mode} url=${url} sessionId=${sessionId} messageId=${confirmedId} status=${res.status}`);
       // Execution events may already have finished the turn; never regress a terminal status.
@@ -1973,6 +1990,33 @@ export class ChatV2Manager extends EventEmitter {
   /** Drop a cached history entry (used when a session is deleted in either mode). */
   async clearCache(projectName: string, mode: "local" | "sandbox", sessionId: string): Promise<void> {
     await this.cache?.removeKey(chatV2CacheKey(projectName, mode, sessionId));
+  }
+
+  /**
+   * Keep the locally cached timeline when a lost OpenCode session had to be recreated with a new
+   * id: the messages move to the new cache key, so reopening the chat (even after an app restart)
+   * still shows the full local history until the new server session grows its own.
+   */
+  async migrateCache(projectName: string, mode: "local" | "sandbox", fromSessionId: string, toSessionId: string): Promise<void> {
+    if (!this.cache || !fromSessionId || !toSessionId || fromSessionId === toSessionId) return;
+    const fromKey = chatV2CacheKey(projectName, mode, fromSessionId);
+    const entry = await this.cache.load(fromKey).catch(() => undefined);
+    if (!entry?.messages.length) return;
+    // The raw transcript belongs to the lost id (`info.id`), so it is not carried over: the new
+    // session writes its own transcript from its authoritative history.
+    await this.cache.save({
+      projectName,
+      mode,
+      sessionId: toSessionId,
+      sessionUpdatedAt: entry.sessionUpdatedAt,
+      title: entry.title,
+      model: entry.model,
+      messageCount: entry.messages.length,
+      lastMessageId: entry.messages.at(-1)?.id,
+      messages: entry.messages,
+    }).catch((error) => this.log(`cache migrate failed from=${fromSessionId} to=${toSessionId}: ${this.errMsg(error)}`));
+    await this.cache.removeKey(fromKey);
+    this.log(`cache migrated from lost session from=${fromSessionId} to=${toSessionId} messages=${entry.messages.length}`);
   }
 
   /**

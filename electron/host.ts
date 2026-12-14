@@ -2,10 +2,11 @@ import { EventEmitter } from "node:events";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { ChatV2Manager, isMissingSessionMessage, type V2Event, type V2RuntimeStatus } from "./chatv2";
+import { ChatV2Manager, isMissingSessionMessage, isV2SessionMissingError, type V2Event, type V2RuntimeStatus } from "./chatv2";
 import { type ChatV2Snapshot } from "../src/types";
 import { DesktopSyncServer, type SyncCommand, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus } from "./sync";
 import { mapV2MessagesToSync, v2RunStatusToSync, V2PartRouter } from "./sync-v2";
+import { buildRestoredContextPrompt } from "./chatv2-events";
 
 /**
  * OpenCode Host — all server-side logic, independent of Electron.
@@ -111,6 +112,8 @@ export class OpenCodeHost extends EventEmitter {
   private sandboxMemory = "";
   private sandboxCpus = 0;
   private readonly pendingPrompts = new Set<string>();
+  /** Recovered conversation text to attach to the next prompt when it could not be injected. */
+  private readonly restoredContext = new Map<string, string>();
   private readonly warmingSessions = new Map<string, number>();
   private readonly syncHistoryErrors = new Map<string, string>();
   private syncPublishTimer?: ReturnType<typeof setTimeout>;
@@ -216,6 +219,8 @@ export class OpenCodeHost extends EventEmitter {
     await this.deleteV2Session(projectName, sessionId, state.sandbox);
     project.sessions.splice(sessionIndex, 1);
     this.sessionTitles.delete(`${projectName}::${sessionId}`);
+    this.restoredContext.delete(this.restoredContextKey(projectName, sessionId, false));
+    this.restoredContext.delete(this.restoredContextKey(projectName, sessionId, true));
     this.syncHistoryErrors.delete(this.syncHistoryKey(projectName, sessionId, false));
     this.syncHistoryErrors.delete(this.syncHistoryKey(projectName, sessionId, true));
     if (project.activeSessionId === sessionId) {
@@ -778,7 +783,9 @@ export class OpenCodeHost extends EventEmitter {
       snap = await mgr.getSnapshot(projectName, cwd, sbx, ocId);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (!isMissingSessionMessage(message)) throw error;
+      // The manager throws the typed error; the message check covers errors that were wrapped on
+      // the way (older OpenCode servers report it as HTTP 404 / SessionNotFound).
+      if (!isV2SessionMissingError(error) && !isMissingSessionMessage(message)) throw error;
       // OpenCode no longer has this session (deleted SBX sandbox / wiped storage) and the transcript
       // could not be re-imported. Create a fresh OpenCode session behind the SAME local chat, keep
       // the cached history on screen, and carry the prior conversation over on the next prompt.
@@ -789,8 +796,28 @@ export class OpenCodeHost extends EventEmitter {
       setSessionV2Id(session, sandbox, ensured.id);
       await this.saveState(state);
       this.rememberV2SessionId(projectName, ensured.id, session.id);
-      await this.injectRestoredContext(projectName, cwd, sessionId, sbx, lostId, ensured.id);
-      snap = await mgr.getSnapshot(projectName, cwd, sbx, ocId);
+      // Read the replay text while the old cache entry still exists (migrateCache removes it).
+      const replay = await this.injectRestoredContext(projectName, cwd, sessionId, sbx, lostId, ensured.id);
+      // Injection is a convenience (the model reads it with the next run). Older servers have no
+      // endpoint for it, so keep the text for the next prompt instead of losing the context.
+      if (replay) this.restoredContext.set(this.restoredContextKey(projectName, sessionId, sandbox), replay);
+      // Keep the local timeline bound to the new id so it survives an app restart.
+      await mgr.migrateCache(projectName, sandbox ? "sandbox" : "local", lostId, ensured.id);
+      try {
+        snap = await mgr.getSnapshot(projectName, cwd, sbx, ocId);
+      } catch (retryError) {
+        // Never strand the user on an error screen while the local history is intact: report the
+        // real reason in the log and let the chat open on the cached timeline.
+        const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+        this.logLine(`[chatv2] snapshot after recreate failed project=${projectName} localSession=${sessionId} ocSession=${ocId}: ${retryMessage}`);
+        snap = {
+          projectName,
+          sessionId,
+          session: { id: sessionId, title: session.title, updatedAt: session.updatedAt },
+          messages: [],
+          state: { sessionId, status: "idle", title: session.title, updatedAt: session.updatedAt, pendingPermissions: [], pendingQuestions: [] },
+        };
+      }
     }
     return {
       ...snap,
@@ -902,10 +929,16 @@ export class OpenCodeHost extends EventEmitter {
         await this.saveState(state);
         this.publishSyncSnapshot();
       }
+      const replayKey = this.restoredContextKey(projectName, sessionId, sandbox);
+      // A recovered conversation that could not be injected as a synthetic message travels inside
+      // this prompt instead (works on every OpenCode version); the timeline still shows user text.
+      const withContext = (context?: string): { sendText?: string } | undefined =>
+        context?.trim() ? { sendText: buildRestoredContextPrompt(context, prompt) } : undefined;
       let messageId = mgr.beginPrompt(projectName, ocId!, prompt);
       let result;
       try {
-        result = await mgr.prompt(projectName, cwd, sbx, ocId!, prompt, messageId, project.model);
+        result = await mgr.prompt(projectName, cwd, sbx, ocId!, prompt, messageId, project.model, withContext(this.restoredContext.get(replayKey)));
+        this.restoredContext.delete(replayKey);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         // `status=404` covers the prompt/model endpoints; `HTTP 404`/`SessionNotFound` covers the
@@ -916,9 +949,14 @@ export class OpenCodeHost extends EventEmitter {
         mgr.dropPrompt(projectName, ocId!, messageId);
         setSessionV2Id(session, sandbox, "");
         await ensure(undefined);
-        await this.injectRestoredContext(projectName, cwd, sessionId, sbx, lostId, ocId!);
+        // Prefer the synthetic injection (delivered once with this run); if the server has no such
+        // endpoint, attach the cached transcript to the prompt being sent right now. Do it before
+        // the cache migration, which drops the lost session's cache key.
+        const replay = await this.injectRestoredContext(projectName, cwd, sessionId, sbx, lostId, ocId!);
+        await mgr.migrateCache(projectName, mode, lostId, ocId!);
+        this.restoredContext.delete(replayKey);
         messageId = mgr.beginPrompt(projectName, ocId!, prompt);
-        result = await mgr.prompt(projectName, cwd, sbx, ocId!, prompt, messageId, project.model);
+        result = await mgr.prompt(projectName, cwd, sbx, ocId!, prompt, messageId, project.model, withContext(replay));
       }
       return { opencodeSessionId: ocId!, userMessageId: result.userMessageId };
     } catch (error) {
@@ -928,10 +966,17 @@ export class OpenCodeHost extends EventEmitter {
     }
   }
 
+  private restoredContextKey(projectName: string, sessionId: string, sandbox: boolean): string {
+    return `${sandbox ? "sandbox" : "local"}::${projectName}::${sessionId}`;
+  }
+
   /**
    * Last-resort context carry-over: when a lost OpenCode session can only be recreated (no
    * transcript import), the cached conversation is injected as a model-visible synthetic message
    * (`resume:false`), so it is delivered together with the next prompt instead of being dropped.
+   *
+   * Returns the replay text when the server cannot take the injection, so the caller can attach it
+   * to the next prompt itself (works on every OpenCode version).
    */
   private async injectRestoredContext(
     projectName: string,
@@ -940,14 +985,22 @@ export class OpenCodeHost extends EventEmitter {
     sandboxExe: string | null,
     lostOcSessionId: string,
     newOcSessionId: string,
-  ): Promise<void> {
+  ): Promise<string | undefined> {
+    let text: string;
     try {
-      const text = await this.getChatV2().cachedContextText(projectName, sandboxExe ? "sandbox" : "local", lostOcSessionId);
-      if (!text.trim()) return;
+      text = await this.getChatV2().cachedContextText(projectName, sandboxExe ? "sandbox" : "local", lostOcSessionId);
+    } catch (error) {
+      this.logLine(`[chatv2] restored context unavailable project=${projectName} localSession=${localSessionId}: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
+    if (!text.trim()) return undefined;
+    try {
       await this.getChatV2().injectContext(projectName, cwd, sandboxExe, newOcSessionId, text);
       this.logLine(`[chatv2] restored context injected project=${projectName} localSession=${localSessionId} chars=${text.length}`);
+      return undefined;
     } catch (error) {
-      this.logLine(`[chatv2] restored context injection failed project=${projectName} localSession=${localSessionId}: ${error instanceof Error ? error.message : String(error)}`);
+      this.logLine(`[chatv2] restored context injection failed project=${projectName} localSession=${localSessionId}: ${error instanceof Error ? error.message : String(error)}; attaching it to the next prompt`);
+      return text;
     }
   }
 

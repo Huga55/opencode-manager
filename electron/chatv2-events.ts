@@ -74,6 +74,24 @@ export function toolContentText(value: unknown): string | undefined {
   return short(pieces.join("\n"));
 }
 
+/**
+ * Prefix used when a recovered conversation has to travel inside the next prompt (servers without
+ * the transcript-import endpoint). The model reads it, the desktop timeline hides it, so the user
+ * still sees their own message.
+ */
+export const RESTORED_CONTEXT_MARKER = "[opencode-manager:restored-context]";
+export const RESTORED_CONTEXT_SEPARATOR = "\n\n--- user message ---\n\n";
+
+export function buildRestoredContextPrompt(context: string, prompt: string): string {
+  return `${RESTORED_CONTEXT_MARKER}\nThe OpenCode session was lost and has been recreated. This is the earlier conversation, for context only. Continue the dialogue with the new user message at the end.\n\n${context}${RESTORED_CONTEXT_SEPARATOR}${prompt}`;
+}
+
+export function stripRestoredContext(text: string): string {
+  if (!text.startsWith(RESTORED_CONTEXT_MARKER)) return text;
+  const index = text.indexOf(RESTORED_CONTEXT_SEPARATOR);
+  return index >= 0 ? text.slice(index + RESTORED_CONTEXT_SEPARATOR.length) : text;
+}
+
 function roleForType(type: string): ChatV2MessageKind | null {
   if (type === "user") return "user";
   if (type === "assistant") return "assistant";
@@ -113,7 +131,9 @@ export function mapMessageInfo(
   const parts: ChatV2Part[] = [];
 
   if (type === "user") {
-    const text = str(info.text);
+    // History may carry the restored-context prefix (see buildRestoredContextPrompt): the model
+    // needed it, the timeline must show only what the user actually typed.
+    const text = stripRestoredContext(str(info.text) ?? "");
     if (text) parts.push({ id: `${id}:text:0`, messageId: id, sessionId, kind: "text", text, createdAt });
     for (const [index, file] of arr(info.files).entries()) {
       const attachment = asObj(file);
