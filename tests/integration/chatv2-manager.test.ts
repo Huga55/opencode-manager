@@ -226,14 +226,16 @@ test("a recreated session keeps the locally carried history in snapshots and cac
     const created = await manager.ensureSession(PROJECT, cwd, null, undefined, "carried test");
     const cache = new ChatV2Cache(cacheDir);
     const key = chatV2CacheKey(PROJECT, "local", created.id);
-    // A chat recovered after OpenCode lost its session: its old timeline lives only in the cache.
+    // A chat recovered after OpenCode lost its session: its old timeline lives only in the cache
+    // and still carries the LOST OpenCode session id (as a migrated entry does).
+    const lostId = "ses_lost_original";
     const oldTimeline = [{
       id: "msg_carried_user",
-      sessionId: created.id,
+      sessionId: lostId,
       role: "user" as const,
       status: "completed" as const,
       createdAt: 1000,
-      parts: [{ id: "msg_carried_user:text:0", messageId: "msg_carried_user", sessionId: created.id, kind: "text" as const, text: "earlier question", createdAt: 1000 }],
+      parts: [{ id: "msg_carried_user:text:0", messageId: "msg_carried_user", sessionId: lostId, kind: "text" as const, text: "earlier question", createdAt: 1000 }],
     }];
     await cache.save({
       projectName: PROJECT,
@@ -248,7 +250,10 @@ test("a recreated session keeps the locally carried history in snapshots and cac
 
     const snapshot = await manager.getSnapshot(PROJECT, cwd, null, created.id);
     assert.ok(snapshot.messages.some((message) => message.id === "msg_carried_user"), "the new session snapshot carries the old local rows");
-    assert.ok(manager.cachedSession(PROJECT, created.id)?.messages.some((message) => message.id === "msg_carried_user"), "phone sync sees the carried rows too");
+    const cachedForPhone = manager.cachedSession(PROJECT, created.id)?.messages ?? [];
+    const carried = cachedForPhone.find((message) => message.id === "msg_carried_user");
+    assert.ok(carried, "phone sync sees the carried rows too (sessionMessages filters by sessionId)");
+    assert.equal(carried.sessionId, created.id, "carried rows are re-stamped to the recreated session id");
 
     const reloaded = await cache.load(key);
     assert.equal(reloaded?.preserveLocal, true, "the flag survives so later snapshots keep carrying the rows");

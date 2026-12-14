@@ -1695,7 +1695,11 @@ export class ChatV2Manager extends EventEmitter {
       if (previous?.preserveLocal && previous.messages.length) {
         preserveLocal = true;
         const known = new Set(messages.map((message) => message.id));
-        carried = previous.messages.filter((message) => !known.has(message.id));
+        carried = previous.messages.filter((message) => !known.has(message.id)).map((message) => ({
+          ...message,
+          sessionId,
+          parts: (message.parts ?? []).map((part) => ({ ...part, sessionId, messageId: message.id })),
+        }));
       }
     }
     // From here on everything is synchronous, so the snapshot cannot miss a prompt that was
@@ -2024,6 +2028,12 @@ export class ChatV2Manager extends EventEmitter {
     const fromKey = chatV2CacheKey(projectName, mode, fromSessionId);
     const entry = await this.cache.load(fromKey).catch(() => undefined);
     if (!entry?.messages.length) return;
+    // Re-stamp every row to the new session id: the adapter and the phone sync both filter by it.
+    const messages = entry.messages.map((message) => ({
+      ...message,
+      sessionId: toSessionId,
+      parts: (message.parts ?? []).map((part) => ({ ...part, sessionId: toSessionId, messageId: message.id })),
+    }));
     // The raw transcript belongs to the lost id (`info.id`), so it is not carried over: the new
     // session writes its own transcript from its authoritative history.
     await this.cache.save({
@@ -2033,9 +2043,9 @@ export class ChatV2Manager extends EventEmitter {
       sessionUpdatedAt: entry.sessionUpdatedAt,
       title: entry.title,
       model: entry.model,
-      messageCount: entry.messages.length,
-      lastMessageId: entry.messages.at(-1)?.id,
-      messages: entry.messages,
+      messageCount: messages.length,
+      lastMessageId: messages.at(-1)?.id,
+      messages,
       // These rows exist only locally now: keep them as a prefix of future snapshots.
       preserveLocal: true,
     }).catch((error) => this.log(`cache migrate failed from=${fromSessionId} to=${toSessionId}: ${this.errMsg(error)}`));

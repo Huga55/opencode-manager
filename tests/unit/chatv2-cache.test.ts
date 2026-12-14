@@ -140,3 +140,20 @@ test("cache enforces the size limit by deleting the oldest entries", async () =>
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("cache load re-stamps rows to the keyed session id", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "chatv2-cache-"));
+  try {
+    const cache = new ChatV2Cache(dir);
+    const stale = message("m1", "hello");
+    stale.sessionId = "ses_lost_original";
+    stale.parts = stale.parts.map((part) => ({ ...part, sessionId: "ses_lost_original" }));
+    await cache.save({ ...entry("demo", [stale]), preserveLocal: true });
+    const loaded = await cache.load(chatV2CacheKey("demo", "local", "ses_cache"));
+    assert.equal(loaded?.preserveLocal, true);
+    assert.equal(loaded?.messages[0].sessionId, "ses_cache");
+    assert.equal(loaded?.messages[0].parts[0].sessionId, "ses_cache");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

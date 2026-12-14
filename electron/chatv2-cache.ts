@@ -100,10 +100,19 @@ export class ChatV2Cache {
         await this.remove(file);
         return undefined;
       }
-      const messages = parsed.messages.filter(isMessage);
-      if (messages.length !== parsed.messages.length) {
-        this.log?.(`cache contained ${parsed.messages.length - messages.length} invalid message(s), dropped`);
+      const sessionId = parsed.sessionId;
+      const loaded = parsed.messages.filter(isMessage);
+      if (loaded.length !== parsed.messages.length) {
+        this.log?.(`cache contained ${parsed.messages.length - loaded.length} invalid message(s), dropped`);
       }
+      // Rows always belong to the session this entry is keyed by. A migrated entry (or one written
+      // from a repaired session) could still carry the old OpenCode id, which made the mobile sync
+      // filter them out (`sessionMessages` matches on `message.sessionId`).
+      const messages = loaded.map((message) => ({
+        ...message,
+        sessionId,
+        parts: (message.parts ?? []).map((part) => ({ ...part, sessionId, messageId: message.id })),
+      }));
       const transcript = parsed.transcript && typeof parsed.transcript === "object"
         && parsed.transcript.info && typeof parsed.transcript.info === "object"
         && Array.isArray(parsed.transcript.messages)
@@ -113,7 +122,7 @@ export class ChatV2Cache {
         version: CHATV2_CACHE_VERSION,
         projectName: parsed.projectName,
         mode: parsed.mode,
-        sessionId: parsed.sessionId,
+        sessionId,
         savedAt: parsed.savedAt,
         sessionUpdatedAt: typeof parsed.sessionUpdatedAt === "number" ? parsed.sessionUpdatedAt : undefined,
         title: typeof parsed.title === "string" ? parsed.title : undefined,
