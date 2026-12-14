@@ -891,15 +891,19 @@ ipcMain.handle("sbx:info", async (_event, projectName: string) => {
   if (!state.sandbox) {
     return { ok: true, name, output: "Local mode — this project runs in a normal OpenCode process, without an SBX sandbox." };
   }
+  const exe = quoteShell(sandboxExecutable(state));
+  const sandbox = quoteShell(name);
   try {
-    const output = await runBash(
-      `${quoteShell(sandboxExecutable(state))} inspect ${quoteShell(name)}`,
-      cwd,
-      undefined,
-      20_000,
-      true,
-    );
-    return { ok: true, name, output: output.trim() };
+    const inspect = await runBash(`${exe} inspect ${sandbox}`, cwd, undefined, 20_000, true);
+    const memory = await runBash(`${exe} exec ${sandbox} free -h`, cwd, undefined, 20_000, true)
+      .catch((error: unknown) => `free failed: ${diagnosticText(error)}`);
+    const cpu = await runBash(`${exe} exec ${sandbox} top -b -n 1 | head -n 15`, cwd, undefined, 20_000, true)
+      .catch((error: unknown) => `top failed: ${diagnosticText(error)}`);
+    return {
+      ok: true,
+      name,
+      output: `${inspect.trim()}\n\n=== MEMORY (free -h) ===\n${memory.trim()}\n\n=== CPU / PROCESSES (top) ===\n${cpu.trim()}`,
+    };
   } catch (error) {
     return { ok: false, name, output: "", error: diagnosticText(error) };
   }
