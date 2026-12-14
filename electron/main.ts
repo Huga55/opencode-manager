@@ -338,6 +338,9 @@ app.whenReady().then(async () => {
       }
     }
   });
+  host.on("runtime", (status: import("./chatv2").V2RuntimeStatus) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("opencode:v2:runtime", status);
+  });
   host.on("sync-status", (status: SyncStatus) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("sync:status", status);
   });

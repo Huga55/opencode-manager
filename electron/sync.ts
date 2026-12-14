@@ -79,6 +79,8 @@ export type SyncSnapshot = {
   projects: Array<{
     name: string;
     model?: string;
+    runtimeState?: "starting" | "running" | "stopping" | "stopped";
+    runtimeMode?: "local" | "sandbox";
     activeSessionId: string;
     sessions: Array<{
       id: string;

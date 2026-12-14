@@ -149,6 +149,13 @@ export type ChatV2SessionState = {
   pendingQuestions: ChatV2QuestionRequest[];
 };
 
+export type V2RuntimeStatus = {
+  projectName: string;
+  mode: "local" | "sandbox";
+  state: "starting" | "running" | "stopping" | "stopped";
+  startedAt?: number;
+};
+
 export type ChatV2Snapshot = {
   projectName: string;
   sessionId: string;
@@ -235,6 +242,7 @@ export type OpenCodeBridge = {
   v2AuthInfo: (project: string, sandbox: boolean) => Promise<OpenCodeAuthInfo>;
   v2Restart: (project: string, sandbox: boolean) => Promise<void>;
   onV2Event: (callback: (event: ChatV2Event) => void) => () => void;
+  onV2Runtime: (callback: (status: V2RuntimeStatus) => void) => () => void;
   runTerminalCommand: (project: string, runId: string, command: string) => Promise<number | null>;
   cancelTerminalCommand: (runId: string) => Promise<void>;
   onTerminalOutput: (callback: (event: TerminalOutput) => void) => () => void;

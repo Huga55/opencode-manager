@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { ChatV2Manager, type V2Event } from "./chatv2";
+import { ChatV2Manager, type V2Event, type V2RuntimeStatus } from "./chatv2";
 import { type ChatV2Snapshot } from "../src/types";
 import { DesktopSyncServer, type SyncCommand, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus } from "./sync";
 import { mapV2MessagesToSync, v2RunStatusToSync, V2PartRouter } from "./sync-v2";
@@ -330,6 +330,14 @@ export class OpenCodeHost extends EventEmitter {
         cacheDir: this.cacheDir,
         log: (message) => this.logLine(message),
       });
+      this.chatV2.on("runtime", (status: V2RuntimeStatus) => {
+        this.emit("runtime", status);
+        this.syncServer?.publish({
+          projectName: status.projectName,
+          runtimeMode: status.mode,
+          runtimeState: status.state,
+        });
+      });
       this.chatV2.on("event", (event: V2Event) => {
         this.v2ForwardQueue = this.v2ForwardQueue
           .then(async () => {
@@ -456,9 +464,16 @@ export class OpenCodeHost extends EventEmitter {
           messages: sync.messages,
         });
       }
+      const runtime = this.getChatV2().getRuntime(
+        project.name,
+        projectPath(state.workspacePath, project.name),
+        state.sandbox ? sandboxExecutable(state) : null,
+      );
       projects.push({
         name: project.name,
         ...(project.model ? { model: project.model } : {}),
+        runtimeState: runtime.state,
+        runtimeMode: runtime.mode,
         activeSessionId: project.activeSessionId,
         sessions,
       });

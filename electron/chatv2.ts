@@ -47,8 +47,16 @@ export function formatModelRef(model?: ChatV2ModelRef): string | undefined {
   return model ? `${model.providerID}/${model.id}` : undefined;
 }
 
+export type V2RuntimeStatus = {
+  projectName: string;
+  mode: "local" | "sandbox";
+  state: "starting" | "running" | "stopping" | "stopped";
+  startedAt?: number;
+};
+
 type ServerHandle = {
   key: string;
+  projectName: string;
   cwd: string;
   url: string;
   password?: string;
@@ -71,6 +79,10 @@ type V1AuthEntry = { type?: string; key?: string; access?: string; refresh?: str
 
 export class ChatV2Manager extends EventEmitter {
   private servers = new Map<string, ServerHandle>();
+  private runtime = new Map<string, V2RuntimeStatus>();
+  private lastActivity = new Map<string, number>();
+  private idleSweep?: ReturnType<typeof setInterval>;
+  private readonly idleTimeoutMs = 20 * 60 * 1000;
   /** In-flight server starts, so two concurrent snapshots cannot spawn two servers (and two sandboxes). */
   private starting = new Map<string, Promise<ServerHandle>>();
   /** In-flight `ensureSession` calls, so a snapshot and the first prompt cannot create two sessions. */
@@ -108,12 +120,67 @@ export class ChatV2Manager extends EventEmitter {
     // Use the user's real Git Bash environment (not just the login profile) so proxies, PATH and
     // provider variables match what works in their terminal.
     this.shellEnv = new ShellEnvResolver({ bashPath: opts.gitBashPath, log: (message) => this.log(message) });
+    this.idleSweep = setInterval(() => { void this.sweepIdleServers(); }, 60_000);
+    this.idleSweep.unref?.();
     if (opts.cacheDir) {
       this.cache = new ChatV2Cache(opts.cacheDir, { log: (message) => this.log(`cache: ${message}`) });
     }
   }
 
   private log(msg: string) { this.opts.log?.(`[chatv2] ${msg.replace(/^\[chatv2\]\s*/, "")}`); }
+
+  private setRuntime(key: string, projectName: string, mode: "local" | "sandbox", state: V2RuntimeStatus["state"]): void {
+    const previous = this.runtime.get(key);
+    if (previous?.state === state && previous.projectName === projectName) return;
+    const next: V2RuntimeStatus = {
+      projectName,
+      mode,
+      state,
+      ...(state === "starting" ? { startedAt: Date.now() } : previous?.startedAt ? { startedAt: previous.startedAt } : {}),
+    };
+    this.runtime.set(key, next);
+    this.emit("runtime", next);
+  }
+
+  getRuntime(projectName: string, cwd: string, sandboxExe: string | null): V2RuntimeStatus {
+    const mode: "local" | "sandbox" = sandboxExe ? "sandbox" : "local";
+    const key = `${mode}::${cwd.toLowerCase()}`;
+    return this.runtime.get(key) ?? { projectName, mode, state: this.servers.has(key) ? "running" : "stopped" };
+  }
+
+  private touchServer(key: string): void {
+    this.lastActivity.set(key, Date.now());
+  }
+
+  private serverHasActiveWork(server: ServerHandle): boolean {
+    if (server.sseDropped) return true;
+    for (const sessionId of server.sessions) {
+      const state = this.adapter.stateSnapshot(server.projectName, sessionId);
+      if (state.status === "running" || state.status === "starting" || state.status === "waiting" || state.status === "needs-input") return true;
+      if (state.pendingPermissions.length || state.pendingQuestions.length) return true;
+    }
+    return false;
+  }
+
+  private async sweepIdleServers(): Promise<void> {
+    const now = Date.now();
+    for (const [key, server] of [...this.servers]) {
+      if (this.runtime.get(key)?.state === "starting") continue;
+      const last = this.lastActivity.get(key);
+      if (last === undefined) {
+        this.lastActivity.set(key, now);
+        continue;
+      }
+      if (now - last < this.idleTimeoutMs) continue;
+      if (this.serverHasActiveWork(server)) continue;
+      const active = await this.fetchActiveSessions(server).catch(() => null);
+      // Keep the server when the probe fails or OpenCode still reports an active session.
+      if (active === null || active.size > 0) continue;
+      this.log(`idle stop ${key} after ${Math.round((now - last) / 60000)}m`);
+      this.setRuntime(key, server.projectName, server.sandboxExe ? "sandbox" : "local", "stopping");
+      this.cleanupServer(key);
+    }
+  }
 
   private errMsg(err: unknown): string {
     const e = err as { message?: unknown; cause?: { message?: unknown; code?: unknown; syscall?: unknown } };
@@ -562,6 +629,7 @@ export class ChatV2Manager extends EventEmitter {
   }
 
   private async apiFetch(server: ServerHandle, url: string, init: RequestInit | undefined, timeoutMs: number): Promise<ApiResult> {
+    this.touchServer(server.key);
     if (server.sandboxExe) return this.fetchViaSandbox(server, url, init, timeoutMs);
     return this.fetchJson(url, init, timeoutMs);
   }
@@ -599,17 +667,32 @@ export class ChatV2Manager extends EventEmitter {
   }
 
   private async ensureServer(projectName: string, cwd: string, sandboxExe: string | null): Promise<ServerHandle> {
-    const mode = sandboxExe ? "sandbox" : "local";
+    const mode: "local" | "sandbox" = sandboxExe ? "sandbox" : "local";
     const key = `${mode}::${cwd.toLowerCase()}`;
     const existing = this.servers.get(key);
     if (existing) {
-      if (existing.child.exitCode === null && !existing.child.killed) return existing;
+      if (existing.child.exitCode === null && !existing.child.killed) {
+        this.setRuntime(key, projectName, mode, "running");
+        this.touchServer(key);
+        return existing;
+      }
       this.log(`discarding stale server handle mode=${mode} pid=${existing.child.pid ?? "unknown"} url=${existing.url || "(none)"}`);
       this.cleanupServer(key);
     }
     const inFlight = this.starting.get(key);
     if (inFlight) return inFlight;
+    this.setRuntime(key, projectName, mode, "starting");
+    this.touchServer(key);
     const task = this.startServer(projectName, cwd, sandboxExe, mode, key)
+      .then((handle) => {
+        this.setRuntime(key, projectName, mode, "running");
+        this.touchServer(key);
+        return handle;
+      })
+      .catch((error: unknown) => {
+        this.setRuntime(key, projectName, mode, "stopped");
+        throw error;
+      })
       .finally(() => { if (this.starting.get(key) === task) this.starting.delete(key); });
     this.starting.set(key, task);
     return task;
@@ -668,7 +751,7 @@ export class ChatV2Manager extends EventEmitter {
     let readyResolve!: () => void;
     let readyReject!: (error: Error) => void;
     const ready = new Promise<void>((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
-    const handle: ServerHandle = { key, cwd, url: "", password: undefined, sandboxExe, sandboxName, child, ready, sessions: new Set<string>() };
+    const handle: ServerHandle = { key, projectName, cwd, url: "", password: undefined, sandboxExe, sandboxName, child, ready, sessions: new Set<string>() };
     this.servers.set(key, handle);
 
     const failReady = (error: Error) => {
@@ -762,6 +845,8 @@ export class ChatV2Manager extends EventEmitter {
     const server = this.servers.get(key);
     if (!server) return;
     this.servers.delete(key);
+    this.setRuntime(key, server.projectName, server.sandboxExe ? "sandbox" : "local", "stopped");
+    this.lastActivity.delete(key);
     this.historyLoaded.clear();
     this.emptyFormStreak.clear();
     this.emptyPermissionStreak.clear();
@@ -914,6 +999,7 @@ export class ChatV2Manager extends EventEmitter {
   }
 
   private handleSseData(projectNameHint: string, server: ServerHandle, data: string) {
+    this.touchServer(server.key);
     let parsed: unknown;
     try { parsed = JSON.parse(data); } catch { return; }
     const obj = asObj(parsed);
@@ -1703,6 +1789,10 @@ export class ChatV2Manager extends EventEmitter {
   }
 
   shutdown() {
+    if (this.idleSweep) {
+      clearInterval(this.idleSweep);
+      this.idleSweep = undefined;
+    }
     for (const key of [...this.servers.keys()]) this.cleanupServer(key);
   }
 }

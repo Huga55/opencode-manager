@@ -30,7 +30,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AppState, ChatV2Snapshot, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, OpenCodeAuthInfo, Project, TerminalOutput } from "./types";
+import type { AppState, ChatV2Snapshot, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, OpenCodeAuthInfo, Project, TerminalOutput, V2RuntimeStatus } from "./types";
 import type { SyncStatus } from "./types";
 import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
 import { applyV2Event, mergeV2Snapshot, v2Key as chatV2Key } from "./chatV2Store";
@@ -140,6 +140,7 @@ export default function App() {
   const [draft, setDraft] = useState("");
   const [view, setView] = useState<"chat" | "terminal">("chat");
   const [v2Snapshots, setV2Snapshots] = useState<Record<string, import("./types").ChatV2Snapshot>>({});
+  const [v2Runtime, setV2Runtime] = useState<Record<string, V2RuntimeStatus>>({});
   const [v2Busy, setV2Busy] = useState(false);
   const [v2Loading, setV2Loading] = useState(false);
   const [v2SlowLoading, setV2SlowLoading] = useState(false);
@@ -283,6 +284,13 @@ export default function App() {
         next.delete(key);
         return next;
       });
+    });
+    return off;
+  }, []);
+
+  useEffect(() => {
+    const off = window.opencode.onV2Runtime((status) => {
+      setV2Runtime((current) => ({ ...current, [`${status.projectName}::${status.mode}`]: status }));
     });
     return off;
   }, []);
@@ -1224,6 +1232,13 @@ export default function App() {
   const executionStatusClass = sandbox
     ? environment === null ? "checking" : environment.sandbox ? "sandbox" : "unavailable"
     : "local";
+  const currentRuntime = project ? v2Runtime[`${project.name}::${sandbox ? "sandbox" : "local"}`] : undefined;
+  const runtimeLabel = currentRuntime?.state === "starting"
+    ? t(sandbox ? "startingSandbox" : "startingServer")
+    : currentRuntime?.state === "stopping"
+      ? t(sandbox ? "stoppingSandbox" : "stoppingServer")
+      : "";
+  const sessionLoadingLabel = runtimeLabel || t(v2SlowLoading ? "loadingSessionSlow" : "loadingSession");
   const nameDialogContent = nameDialog && (
     <div
       className="name-dialog-backdrop"
@@ -1907,7 +1922,7 @@ export default function App() {
                 <div className="prompt-suggestion" onClick={() => setDraft(t("promptSuggestion"))}>
                   <span>↳</span> {t("promptSuggestion")}
                 </div>
-                {v2Loading && <p className="v2-status-line"><LoaderCircle className="spin" size={13} /> {t(v2SlowLoading ? "loadingSessionSlow" : "loadingSession")}</p>}
+                {v2Loading && <p className="v2-status-line"><LoaderCircle className="spin" size={13} /> {sessionLoadingLabel}</p>}
                 {v2Error && <p className="v2-error-line">{v2Error}</p>}
               </div>
             ) : (
@@ -2021,6 +2036,11 @@ export default function App() {
                     {" "}Session: {v2SessionState.status === "stale" ? t("sessionRefreshing") : v2SessionState.status}{v2SessionState.error && v2SessionState.status !== "failed" ? ` — ${v2SessionState.error}` : ""}
                   </div>
                 )}
+                {runtimeLabel && (
+                  <div className={`v2-session-status ${currentRuntime?.state ?? "starting"}`}>
+                    <LoaderCircle className="spin" size={12} /> {runtimeLabel}
+                  </div>
+                )}
                 {v2SessionState?.status === "failed" && v2SessionState.error && !v2HasErrorPart && (
                   <div className="v2-error-line">{t("previousTurnFailed", { error: v2SessionState.error })}</div>
                 )}
@@ -2125,7 +2145,7 @@ export default function App() {
                 <span className="composer-command-hint">{t("chatCommandsHint")}</span>
               </div>
               <div className="composer-actions">
-                {v2Loading && !v2RunActive && <span className="composer-status">{t(v2SlowLoading ? "loadingSessionSlow" : "loadingSession")}</span>}
+                {v2Loading && !v2RunActive && <span className="composer-status">{sessionLoadingLabel}</span>}
                 <button type="button" className="icon-button" title={t("voiceInput")} onClick={startVoiceTyping}>
                   <Mic size={15} />
                 </button>

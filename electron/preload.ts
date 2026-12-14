@@ -63,6 +63,11 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("opencode:v2:reply-permission", project, sessionId, requestId, reply, sandbox),
   v2ReplyQuestion: (project: string, sessionId: string, questionId: string, answer: unknown, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:reply-question", project, sessionId, questionId, answer, sandbox),
+  onV2Runtime: (callback: (status: { projectName: string; mode: "local" | "sandbox"; state: "starting" | "running" | "stopping" | "stopped"; startedAt?: number }) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, status: { projectName: string; mode: "local" | "sandbox"; state: "starting" | "running" | "stopping" | "stopped"; startedAt?: number }) => callback(status);
+    ipcRenderer.on("opencode:v2:runtime", listener);
+    return () => ipcRenderer.removeListener("opencode:v2:runtime", listener);
+  },
   onV2Event: (callback: (event: any) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, data: any) => callback(data);
     ipcRenderer.on("opencode:v2:event", listener);
