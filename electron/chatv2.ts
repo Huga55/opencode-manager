@@ -82,6 +82,8 @@ type ServerHandle = {
   models?: Set<string>;
   /** Set when an SSE drop was seen; cleared once re-synced on `server.connected`. */
   sseDropped?: boolean;
+  /** Last full history resync, so a flapping SSE stream cannot re-fetch every session repeatedly. */
+  lastResyncAt?: number;
 };
 
 type ApiResult = { res: Response; bodyText: string; json: unknown };
@@ -171,7 +173,6 @@ export class ChatV2Manager extends EventEmitter {
   }
 
   private serverHasActiveWork(server: ServerHandle): boolean {
-    if (server.sseDropped) return true;
     for (const sessionId of server.sessions) {
       const state = this.adapter.stateSnapshot(server.projectName, sessionId);
       if (state.status === "running" || state.status === "starting" || state.status === "waiting" || state.status === "needs-input") return true;
@@ -900,7 +901,9 @@ export class ChatV2Manager extends EventEmitter {
     server.sseAbort = abort;
     const url = `${server.url}/api/event`;
     this.log(`sse connect ${url} mode=${server.sandboxExe ? "sandbox" : "local"}`);
+    let reconnectDelay = 1_500;
     while (!abort.signal.aborted) {
+      const connectedAt = Date.now();
       let failureReason = "stream closed";
       try {
         if (server.sandboxExe) {
@@ -939,7 +942,9 @@ export class ChatV2Manager extends EventEmitter {
       // Both clean stream ends and errors mean we must reconnect AND reconcile history,
       // because any events that happened while disconnected would otherwise be lost.
       this.markSseDropped(server, projectNameHint, failureReason);
-      await new Promise((resolve) => setTimeout(resolve, 1500));
+      if (Date.now() - connectedAt > 30_000) reconnectDelay = 1_500;
+      await new Promise((resolve) => setTimeout(resolve, reconnectDelay));
+      reconnectDelay = Math.min(reconnectDelay * 2, 30_000);
     }
   }
 
@@ -1027,7 +1032,13 @@ export class ChatV2Manager extends EventEmitter {
     if (type === "server.connected") {
       if (server.sseDropped) {
         server.sseDropped = false;
-        void this.resyncServer(server, projectNameHint);
+        const now = Date.now();
+        // A flapping `sbx exec` SSE stream can reconnect every few seconds; re-fetching every
+        // session each time was both expensive and pointless. Reconcile at most once per 30s.
+        if (!server.lastResyncAt || now - server.lastResyncAt > 30_000) {
+          server.lastResyncAt = now;
+          void this.resyncServer(server, projectNameHint);
+        }
       }
       return;
     }
