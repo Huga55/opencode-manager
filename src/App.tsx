@@ -12,6 +12,7 @@ import {
   FolderOpen,
   FolderPlus,
   GitBranch,
+  Info,
   KeyRound,
   LoaderCircle,
   MessageSquarePlus,
@@ -183,6 +184,8 @@ export default function App() {
   const [syncQr, setSyncQr] = useState("");
   const [syncClock, setSyncClock] = useState(Date.now());
   const [syncTestMessage, setSyncTestMessage] = useState<string | null>(null);
+  const [sbxInfo, setSbxInfo] = useState<{ name: string; output: string; error?: string } | null>(null);
+  const [sbxInfoLoading, setSbxInfoLoading] = useState(false);
   const directoryEntriesRef = useRef(directoryEntries);
   useEffect(() => { directoryEntriesRef.current = directoryEntries; }, [directoryEntries]);
   const chatScroll = useRef<HTMLDivElement>(null);
@@ -1208,6 +1211,21 @@ export default function App() {
     });
   };
 
+  const openSbxInfo = async () => {
+    if (!project) return;
+    setSbxInfoLoading(true);
+    setSbxInfo({ name: "", output: "" });
+    try {
+      const info = await window.opencode.getSbxInfo(project.name);
+      setSbxInfo(info);
+    } catch (reason) {
+      setSbxInfo(null);
+      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+    } finally {
+      setSbxInfoLoading(false);
+    }
+  };
+
   const checkUpdates = async () => {
     setUpdateBusy(true);
     setStatus(t("updating"));
@@ -1893,6 +1911,7 @@ export default function App() {
               />
               <button className="icon-button" title={t("newSession")} onClick={newSession}><MessageSquarePlus size={16} /></button>
             </>}
+            <button className="icon-button" title={t("runtimeInfo")} onClick={() => void openSbxInfo()}><Info size={15} /></button>
             <button className="icon-button" title={t("checkOpenCodeAndSbx")} onClick={checkEnvironment}><RefreshCw size={15} /></button>
           </div>
         </div>
@@ -2202,6 +2221,25 @@ export default function App() {
               {openMedia.kind === "image" && <img src={openMedia.url} alt={openMedia.path} />}
               {openMedia.kind === "video" && <video src={openMedia.url} controls playsInline />}
               {openMedia.kind === "audio" && <audio src={openMedia.url} controls />}
+            </div>
+          </section>
+        </div>
+      )}
+      {sbxInfo && (
+        <div className="editor-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setSbxInfo(null); }}>
+          <section className="editor-panel runtime-info-panel" role="dialog" aria-modal="true" aria-label={t("runtimeInfo")}>
+            <div className="editor-toolbar">
+              <div className="editor-name"><span className="file-icon">SBX</span>{sbxInfo.name || project.name}</div>
+              <div className="editor-actions">
+                <button className="plain-button" onClick={() => void openSbxInfo()} disabled={sbxInfoLoading} title={t("refreshFiles")}>
+                  {sbxInfoLoading ? <LoaderCircle className="spin" size={14} /> : <RefreshCw size={14} />}
+                </button>
+                <button className="plain-button" onClick={() => setSbxInfo(null)} title={t("closeFile")}><X size={16} /></button>
+              </div>
+            </div>
+            <div className="runtime-info-body">
+              <p>{t("runtimeInfoHint")}</p>
+              {sbxInfo.error ? <pre className="runtime-info-error">{sbxInfo.error}</pre> : <pre className="runtime-info-output">{sbxInfo.output || (sbxInfoLoading ? t("loadingFiles") : "")}</pre>}
             </div>
           </section>
         </div>

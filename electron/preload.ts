@@ -42,6 +42,7 @@ contextBridge.exposeInMainWorld("opencode", {
   droppedFilePaths: (files: File[]) => files.map((file) => webUtils.getPathForFile(file)),
   getModels: (project: string) =>
     ipcRenderer.invoke("opencode:models", project),
+  getSbxInfo: (project: string) => ipcRenderer.invoke("sbx:info", project),
   checkEnvironment: () => ipcRenderer.invoke("opencode:check"),
   setModel: (project: string, model: string) =>
     ipcRenderer.invoke("project:set-model", project, model),

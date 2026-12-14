@@ -230,6 +230,7 @@ export type OpenCodeBridge = {
   addDroppedFiles: (project: string, files: ImportedFile[], directory: string) => Promise<FileEntry[]>;
   droppedFilePaths: (files: File[]) => string[];
   getModels: (project: string) => Promise<string[]>;
+  getSbxInfo: (project: string) => Promise<{ ok: boolean; name: string; output: string; error?: string }>;
   checkEnvironment: () => Promise<EnvironmentCheck>;
   setModel: (project: string, model: string) => Promise<void>;
   v2EnsureSession: (project: string, sessionId: string, sandbox: boolean) => Promise<{ opencodeSessionId: string; title: string }>;

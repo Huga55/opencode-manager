@@ -6,7 +6,7 @@ import { Readable } from "node:stream";
 import { copyFile, cp, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { SyncStatus } from "./sync";
-import type { V2Event } from "./chatv2";
+import { sandboxNameForCwd, type V2Event } from "./chatv2";
 import { ShellEnvResolver } from "./shell-env";
 import {
   DEFAULT_MODEL,
@@ -881,6 +881,29 @@ ipcMain.handle(
 
 ipcMain.handle("project:set-model", async (_event, projectName: string, model: string) =>
   getHost().setProjectModel(projectName, model));
+
+ipcMain.handle("sbx:info", async (_event, projectName: string) => {
+  const state = await loadState();
+  const project = state.projects.find((item) => item.name === projectName);
+  if (!project) throw new Error("Project not found.");
+  const cwd = projectPath(state.workspacePath, projectName);
+  const name = sandboxNameForCwd(cwd);
+  if (!state.sandbox) {
+    return { ok: true, name, output: "Local mode — this project runs in a normal OpenCode process, without an SBX sandbox." };
+  }
+  try {
+    const output = await runBash(
+      `${quoteShell(sandboxExecutable(state))} inspect ${quoteShell(name)}`,
+      cwd,
+      undefined,
+      20_000,
+      true,
+    );
+    return { ok: true, name, output: output.trim() };
+  } catch (error) {
+    return { ok: false, name, output: "", error: diagnosticText(error) };
+  }
+});
 
 ipcMain.handle("opencode:models", async (_event, projectName: string) => {
   const state = await loadState();

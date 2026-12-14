@@ -47,6 +47,17 @@ export function formatModelRef(model?: ChatV2ModelRef): string | undefined {
   return model ? `${model.providerID}/${model.id}` : undefined;
 }
 
+/** Deterministic SBX sandbox name for a project directory. */
+export function sandboxNameForCwd(cwd: string): string {
+  const base = (cwd.split(/[\\/]/).filter(Boolean).pop() || "project")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 30) || "project";
+  const hash = createHash("sha1").update(cwd.toLowerCase()).digest("hex").slice(0, 8);
+  return `opencode-manager-${base}-${hash}`;
+}
+
 export type V2RuntimeStatus = {
   projectName: string;
   mode: "local" | "sandbox";
@@ -234,13 +245,7 @@ export class ChatV2Manager extends EventEmitter {
    * OpenCode server and all HTTP/SSE probes run in the SAME microVM (same localhost).
    */
   private sandboxName(cwd: string): string {
-    const base = (cwd.split(/[\\/]/).filter(Boolean).pop() || "project")
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 30) || "project";
-    const hash = createHash("sha1").update(cwd.toLowerCase()).digest("hex").slice(0, 8);
-    return `opencode-manager-${base}-${hash}`;
+    return sandboxNameForCwd(cwd);
   }
 
   /** Run an arbitrary command inside the given sandbox via `sbx exec` (same VM as the server). */
