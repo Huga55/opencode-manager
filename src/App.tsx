@@ -186,6 +186,9 @@ export default function App() {
   const [syncTestMessage, setSyncTestMessage] = useState<string | null>(null);
   const [sbxInfo, setSbxInfo] = useState<{ name: string; output: string; error?: string } | null>(null);
   const [sbxInfoLoading, setSbxInfoLoading] = useState(false);
+  const [sandboxLimitsOpen, setSandboxLimitsOpen] = useState(false);
+  const [sandboxMemoryDraft, setSandboxMemoryDraft] = useState("");
+  const [sandboxCpusDraft, setSandboxCpusDraft] = useState("0");
   const directoryEntriesRef = useRef(directoryEntries);
   useEffect(() => { directoryEntriesRef.current = directoryEntries; }, [directoryEntries]);
   const chatScroll = useRef<HTMLDivElement>(null);
@@ -1211,6 +1214,22 @@ export default function App() {
     });
   };
 
+  const openSandboxLimits = () => {
+    setSandboxMemoryDraft(state?.sandboxMemory ?? "");
+    setSandboxCpusDraft(String(state?.sandboxCpus ?? 0));
+    setSandboxLimitsOpen(true);
+  };
+
+  const saveSandboxLimits = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    await runAction(async () => {
+      await window.opencode.setSandboxLimits(sandboxMemoryDraft.trim(), Number(sandboxCpusDraft) || 0);
+      await refresh();
+      setSandboxLimitsOpen(false);
+      setStatus(t("sandboxLimitsSaved"));
+    });
+  };
+
   const openSbxInfo = async () => {
     if (!project) return;
     setSbxInfoLoading(true);
@@ -1845,6 +1864,10 @@ export default function App() {
           <button className={`sandbox-toggle ${sandbox ? "checked" : ""}`} onClick={toggleSandbox} disabled={v2RunActive}>
             <span className="switch"><span /></span><span>{sandbox ? t("switchToLocal") : t("switchToSbx")}</span>
           </button>
+          <div className="sandbox-config-row">
+            <button className="sandbox-config" onClick={() => void openSbxInfo()}>{t("sbxInfo")}</button>
+            <button className="sandbox-config" onClick={openSandboxLimits}>{t("sbxLimits")}</button>
+          </div>
           {!environment?.sandbox && <button className="sandbox-config" onClick={chooseSandboxExecutable} disabled={v2RunActive}>{t("selectSbxExecutable")}</button>}
           {!environment?.sandbox && environment?.sandboxDiagnostic && <details className="environment-details">
             <summary>{t("sbxCheckDetails")}</summary><pre>{localizeProbeDiagnostic(environment.sandboxDiagnostic, language)}</pre>
@@ -2223,6 +2246,33 @@ export default function App() {
               {openMedia.kind === "audio" && <audio src={openMedia.url} controls />}
             </div>
           </section>
+        </div>
+      )}
+      {sandboxLimitsOpen && (
+        <div className="name-dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setSandboxLimitsOpen(false); }}>
+          <form className="name-dialog" role="dialog" aria-modal="true" onSubmit={(event) => void saveSandboxLimits(event)}>
+            <h2>{t("sbxLimits")}</h2>
+            <p>{t("sbxLimitsHint")}</p>
+            <label htmlFor="sbx-memory-input">{t("sbxMemory")}</label>
+            <input
+              id="sbx-memory-input"
+              value={sandboxMemoryDraft}
+              placeholder="800m"
+              autoFocus
+              onChange={(event) => setSandboxMemoryDraft(event.target.value)}
+            />
+            <label htmlFor="sbx-cpus-input">{t("sbxCpus")}</label>
+            <input
+              id="sbx-cpus-input"
+              value={sandboxCpusDraft}
+              inputMode="numeric"
+              onChange={(event) => setSandboxCpusDraft(event.target.value.replace(/[^\d]/g, "").slice(0, 2))}
+            />
+            <div className="name-dialog-actions">
+              <button type="button" className="secondary-button" onClick={() => setSandboxLimitsOpen(false)}>{t("cancel")}</button>
+              <button type="submit" className="primary-button"><Save size={13} /> {t("save")}</button>
+            </div>
+          </form>
         </div>
       )}
       {sbxInfo && (

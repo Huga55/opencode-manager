@@ -45,6 +45,8 @@ export type AppState = {
   projects: Project[];
   sandbox: boolean;
   sandboxPath: string;
+  sandboxMemory?: string;
+  sandboxCpus?: number;
   gitBashInstalled: boolean;
   version: string;
 };
@@ -210,6 +212,7 @@ export type OpenCodeBridge = {
   chooseSandboxExecutable: () => Promise<string | null>;
   setWorkspace: (path: string) => Promise<string>;
   setSandbox: (sandbox: boolean) => Promise<void>;
+  setSandboxLimits: (memory: string, cpus: number) => Promise<void>;
   createProject: (name: string) => Promise<Project>;
   openProject: (name: string) => Promise<Project>;
   createSession: (project: string) => Promise<Session>;

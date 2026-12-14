@@ -149,6 +149,7 @@ export type SyncCommand =
   | { type: "set-model"; projectName: string; model: string }
   | { type: "list-models"; projectName: string }
   | { type: "mark-seen"; projectName: string; sessionId: string }
+  | { type: "load-session"; projectName: string; sessionId: string }
   | { type: "interrupt"; projectName: string; sessionId: string }
   | { type: "reply-question"; projectName: string; sessionId: string; questionId: string; answer: unknown }
   | { type: "reply-permission"; projectName: string; sessionId: string; requestId: string; decision: "once" | "always" | "reject" };
@@ -672,7 +673,7 @@ export class DesktopSyncServer {
       this.sendCommandResult(socket, requestId, false, "Invalid project.");
       return;
     }
-    const readOnlyTypes = new Set(["list-models", "mark-seen"]);
+    const readOnlyTypes = new Set(["list-models", "mark-seen", "load-session"]);
     if (!readOnlyTypes.has(String(command.type)) && (device.canSendPrompts !== true || this.permissionUpdates.has(deviceId))) {
       this.sendCommandResult(socket, requestId, false, "This device is not allowed to change sessions on the desktop.");
       return;
@@ -692,7 +693,7 @@ export class DesktopSyncServer {
       request = { type: "prompt", requestId, projectName, sessionId, prompt, deviceName: device.name };
     } else if (command.type === "create-session") {
       request = { type: "create-session", projectName };
-    } else if (command.type === "delete-session" || command.type === "interrupt" || command.type === "mark-seen") {
+    } else if (command.type === "delete-session" || command.type === "interrupt" || command.type === "mark-seen" || command.type === "load-session") {
       const sessionId = typeof command.sessionId === "string" ? command.sessionId.trim() : "";
       if (!sessionId || sessionId.length > 200) {
         this.sendCommandResult(socket, requestId, false, "Invalid session.");

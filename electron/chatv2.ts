@@ -94,6 +94,8 @@ export class ChatV2Manager extends EventEmitter {
   private lastActivity = new Map<string, number>();
   private idleSweep?: ReturnType<typeof setInterval>;
   private readonly idleTimeoutMs = 20 * 60 * 1000;
+  private sandboxMemory = "";
+  private sandboxCpus = 0;
   /** In-flight server starts, so two concurrent snapshots cannot spawn two servers (and two sandboxes). */
   private starting = new Map<string, Promise<ServerHandle>>();
   /** In-flight `ensureSession` calls, so a snapshot and the first prompt cannot create two sessions. */
@@ -151,6 +153,11 @@ export class ChatV2Manager extends EventEmitter {
     };
     this.runtime.set(key, next);
     this.emit("runtime", next);
+  }
+
+  setSandboxLimits(memory: string, cpus: number): void {
+    this.sandboxMemory = memory.trim().toLowerCase();
+    this.sandboxCpus = Math.max(0, Math.trunc(cpus));
   }
 
   getRuntime(projectName: string, cwd: string, sandboxExe: string | null): V2RuntimeStatus {
@@ -422,8 +429,12 @@ export class ChatV2Manager extends EventEmitter {
     const name = this.shellQuote(sandboxName);
     // Create the sandbox WITHOUT launching the agent (`sbx create` mounts this workspace as PATH).
     // `sbx run --detach` stays as a fallback for older sbx builds that predate `create`.
+    const limits = [
+      this.sandboxCpus > 0 ? `--cpus ${this.sandboxCpus}` : "",
+      this.sandboxMemory ? `--memory ${this.shellQuote(this.sandboxMemory)}` : "",
+    ].filter(Boolean).join(" ");
     try {
-      await this.runShellCommand(`${exe} create --name ${name} opencode ${this.shellQuote(cwd)}`, cwd, 180000);
+      await this.runShellCommand(`${exe} create ${limits} --name ${name} opencode ${this.shellQuote(cwd)}`, cwd, 180000);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (!/already exists|exists already|already running/i.test(message)) {

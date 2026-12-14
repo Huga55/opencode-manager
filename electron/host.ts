@@ -50,6 +50,8 @@ export type AppState = {
   workspaceProjects: Record<string, StoredProject[]>;
   sandbox: boolean;
   sandboxPath: string;
+  sandboxMemory?: string;
+  sandboxCpus?: number;
   syncEnabled: boolean;
 };
 
@@ -106,6 +108,8 @@ export class OpenCodeHost extends EventEmitter {
 
   private chatV2?: ChatV2Manager;
   private syncServer?: DesktopSyncServer;
+  private sandboxMemory = "";
+  private sandboxCpus = 0;
   private readonly pendingPrompts = new Set<string>();
   private readonly warmingSessions = new Map<string, number>();
   private readonly syncHistoryErrors = new Map<string, string>();
@@ -146,11 +150,13 @@ export class OpenCodeHost extends EventEmitter {
         workspaceProjects: state.workspaceProjects && typeof state.workspaceProjects === "object" ? state.workspaceProjects : {},
         sandbox: state.sandbox === true,
         sandboxPath: typeof state.sandboxPath === "string" ? state.sandboxPath : "",
+        sandboxMemory: typeof state.sandboxMemory === "string" ? state.sandboxMemory : "",
+        sandboxCpus: typeof state.sandboxCpus === "number" && Number.isFinite(state.sandboxCpus) ? state.sandboxCpus : 0,
         syncEnabled: state.syncEnabled === true,
       };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      return { workspacePath: "", projects: [], workspaceProjects: {}, sandbox: false, sandboxPath: "", syncEnabled: false };
+      return { workspacePath: "", projects: [], workspaceProjects: {}, sandbox: false, sandboxPath: "", sandboxMemory: "", sandboxCpus: 0, syncEnabled: false };
     }
   }
 
@@ -242,6 +248,22 @@ export class OpenCodeHost extends EventEmitter {
     await this.saveState(state);
   }
 
+  async setSandboxLimits(memory: string, cpus: number): Promise<void> {
+    const normalizedMemory = memory.trim().toLowerCase();
+    if (normalizedMemory && !/^\d+(?:\.\d+)?[mg]$/.test(normalizedMemory)) {
+      throw new Error("Enter the SBX memory limit like 800m or 2g.");
+    }
+    const normalizedCpus = Number.isFinite(cpus) ? Math.max(0, Math.trunc(cpus)) : 0;
+    if (normalizedCpus > 64) throw new Error("Enter at most 64 CPUs (0 = auto).");
+    const state = await this.loadState();
+    state.sandboxMemory = normalizedMemory;
+    state.sandboxCpus = normalizedCpus;
+    await this.saveState(state);
+    this.sandboxMemory = normalizedMemory;
+    this.sandboxCpus = normalizedCpus;
+    this.chatV2?.setSandboxLimits(normalizedMemory, normalizedCpus);
+  }
+
   async setProjectModel(projectName: string, model: string, waitForSync = false): Promise<void> {
     const state = await this.loadState();
     const project = state.projects.find((item) => item.name === projectName);
@@ -330,6 +352,7 @@ export class OpenCodeHost extends EventEmitter {
         cacheDir: this.cacheDir,
         log: (message) => this.logLine(message),
       });
+      this.chatV2.setSandboxLimits(this.sandboxMemory, this.sandboxCpus);
       this.chatV2.on("runtime", (status: V2RuntimeStatus) => {
         this.emit("runtime", status);
         this.syncServer?.publish({
@@ -394,11 +417,9 @@ export class OpenCodeHost extends EventEmitter {
         ...(cached.state.pendingPermissions.length ? { pendingPermissions: cached.state.pendingPermissions as SyncPermission[] } : {}),
       };
     }
-    // Do not block the phone snapshot on starting an OpenCode server or loading remote history.
-    // Return the metadata immediately and warm the history in the background; the phone gets a
-    // follow-up snapshot as soon as the warm load finishes.
+    // Do not start a server or sandbox just because the phone received the session list. The
+    // phone requests history explicitly when the user opens a session (load-session).
     const historyKey = this.syncHistoryKey(projectName, session.id, state.sandbox);
-    this.warmV2Session(projectName, session, state);
     const historyError = this.syncHistoryErrors.get(historyKey);
     return { messages: [], historyReady: historyError !== undefined, ...(historyError ? { historyError } : {}) };
   }
@@ -407,30 +428,33 @@ export class OpenCodeHost extends EventEmitter {
     return `${sandbox ? "sandbox" : "local"}::${projectName}::${sessionId}`;
   }
 
-  private warmV2Session(projectName: string, session: StoredSession, state: AppState): void {
+  /** Phone explicitly asks for one session's history (when the user opens it). */
+  async loadSyncSessionHistory(projectName: string, sessionId: string): Promise<void> {
+    const state = await this.loadState();
+    const { session, cwd } = requireProjectSession(state, projectName, sessionId);
     const sandbox = state.sandbox;
     const ocId = sessionV2Id(session, sandbox);
-    if (!ocId) return;
     const key = this.syncHistoryKey(projectName, session.id, sandbox);
+    if (!ocId) {
+      this.syncHistoryErrors.delete(key);
+      await this.publishSyncSnapshot();
+      return;
+    }
     if (this.warmingSessions.has(key)) return;
     this.warmingSessions.set(key, Date.now());
-    const cwd = projectPath(state.workspacePath, projectName);
     const startedAt = Date.now();
-    void this.getChatV2()
-      .getSnapshot(projectName, cwd, sandbox ? sandboxExecutable(state) : null, ocId)
-      .then((snapshot) => {
-        this.syncHistoryErrors.delete(key);
-        this.logLine(`[sync] v2 history warmed project=${projectName} session=${session.id} messages=${snapshot.messages.length} ms=${Date.now() - startedAt}`);
-      })
-      .catch((error: unknown) => {
-        const message = error instanceof Error ? error.message : String(error);
-        this.syncHistoryErrors.set(key, message);
-        this.logLine(`[sync] v2 history warm failed project=${projectName} session=${session.id}: ${message}`);
-      })
-      .finally(() => {
-        this.warmingSessions.delete(key);
-        this.scheduleSyncPublish();
-      });
+    try {
+      const snapshot = await this.getChatV2().getSnapshot(projectName, cwd, sandbox ? sandboxExecutable(state) : null, ocId);
+      this.syncHistoryErrors.delete(key);
+      this.logLine(`[sync] v2 history loaded project=${projectName} session=${session.id} messages=${snapshot.messages.length} ms=${Date.now() - startedAt}`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.syncHistoryErrors.set(key, message);
+      this.logLine(`[sync] v2 history load failed project=${projectName} session=${session.id}: ${message}`);
+    } finally {
+      this.warmingSessions.delete(key);
+      await this.publishSyncSnapshot();
+    }
   }
 
   private scheduleSyncPublish(): void {
@@ -584,6 +608,8 @@ export class OpenCodeHost extends EventEmitter {
     );
     await this.syncServer.load();
     const state = await this.loadState();
+    this.sandboxMemory = state.sandboxMemory ?? "";
+    this.sandboxCpus = state.sandboxCpus ?? 0;
     for (const project of state.projects) {
       for (const session of project.sessions) {
         this.sessionTitles.set(`${project.name}::${session.id}`, session.title);
@@ -623,6 +649,10 @@ export class OpenCodeHost extends EventEmitter {
     if (command.type === "list-models") return { models: await this.listV2Models(command.projectName, state.sandbox) };
     if (command.type === "mark-seen") {
       return { seenAt: await this.markSessionSeen(command.projectName, command.sessionId) };
+    }
+    if (command.type === "load-session") {
+      await this.loadSyncSessionHistory(command.projectName, command.sessionId);
+      return undefined;
     }
     if (command.type === "interrupt") {
       await this.interruptV2(command.projectName, command.sessionId, state.sandbox);
