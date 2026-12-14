@@ -102,22 +102,29 @@ export function V2ActivityBlock({ activity, isOpen, onToggle, language }: {
   );
 }
 
-export function V2FeedMessage({ item, language }: {
+export function V2FeedMessage({ item, language, sending }: {
   item: ChatV2FeedMessage;
   language: Language;
+  /** The optimistic user row is still being delivered to OpenCode. */
+  sending?: boolean;
 }) {
   const { message } = item;
   const label = message.role === "user" ? translate(language, "you") : message.role === "assistant" ? translate(language, "openCode") : message.role;
   const time = formatMessageTime(language, message.createdAt);
   if (!item.parts.length) return null;
   return (
-    <article className={`message ${message.role === "user" ? "user" : "assistant"} v2-message`}>
+    <article className={`message ${message.role === "user" ? "user" : "assistant"} v2-message ${sending ? "pending" : ""}`}>
       <div className="message-avatar">{message.role === "user" ? "Y" : <Terminal size={14} />}</div>
       <div className="message-body">
         <div className="message-heading">
           <div className="message-label">{label}</div>
           <div className="v2-message-meta">
             {time && <time className="v2-message-time" dateTime={new Date(message.createdAt ?? Date.now()).toISOString()}>{time}</time>}
+            {sending && (
+              <span className="v2-sending" title={translate(language, "sendingMessage")} aria-label={translate(language, "sendingMessage")}>
+                <i /><i /><i />
+              </span>
+            )}
             {message.role === "assistant" && (
               <span className={`v2-msg-status ${message.status ?? "completed"}`}>{message.status ?? "completed"}</span>
             )}

@@ -411,3 +411,55 @@ test("restored context prefix is hidden from the timeline but reaches the model"
   const mapped = mapMessageInfo({ id: "msg_ctx", type: "user", sessionID: SESSION, time: { created: 10 }, text: prompt });
   assert.equal(mapped?.parts[0]?.text, "what is my name?");
 });
+
+test("a lagging history snapshot keeps a just-finished live answer", () => {
+  const events: ChatV2Event[] = [];
+  let now = 10_000_000;
+  const adapter = new V2EventAdapter({ emit: (event) => events.push(event), now: () => now });
+  const send = (type: string, data: Record<string, unknown>) =>
+    adapter.handleRaw(PROJECT, { id: `evt_${events.length}_${type}`, type, created: now, data: { sessionID: SESSION, ...data } });
+
+  send("session.text.started", { assistantMessageID: "msg_a1", ordinal: 0 });
+  send("session.text.delta", { assistantMessageID: "msg_a1", ordinal: 0, delta: "the answer" });
+  send("session.execution.succeeded", {});
+
+  // The snapshot raced persistence: only the user message is in history.
+  const userRow = {
+    id: "msg_u1",
+    sessionId: SESSION,
+    role: "user" as const,
+    status: "completed" as const,
+    createdAt: now - 1000,
+    parts: [{ id: "msg_u1:text:0", messageId: "msg_u1", sessionId: SESSION, kind: "text" as const, text: "hi", createdAt: now - 1000 }],
+  };
+  const seeded = adapter.seedSnapshot(PROJECT, SESSION, [userRow], false);
+  const answer = seeded.find((message) => message.id === "msg_a1");
+  assert.ok(answer, "the completed live answer must not vanish on a lagging snapshot");
+  assert.equal(answer?.parts[0]?.text, "the answer");
+
+  // Once history includes it, the live copy is merged by id — no duplicate row.
+  const full = [userRow, {
+    id: "msg_a1",
+    sessionId: SESSION,
+    role: "assistant" as const,
+    status: "completed" as const,
+    createdAt: now,
+    parts: [{ id: "msg_a1:text:0", messageId: "msg_a1", sessionId: SESSION, kind: "text" as const, text: "the answer", createdAt: now }],
+  }];
+  const seededAgain = adapter.seedSnapshot(PROJECT, SESSION, full, false);
+  assert.equal(seededAgain.filter((message) => message.id === "msg_a1").length, 1);
+});
+
+test("an old message absent from history is still dropped", () => {
+  const events: ChatV2Event[] = [];
+  let now = 20_000_000;
+  const adapter = new V2EventAdapter({ emit: (event) => events.push(event), now: () => now });
+  const send = (type: string, data: Record<string, unknown>) =>
+    adapter.handleRaw(PROJECT, { id: `evt_${events.length}_${type}`, type, created: now, data: { sessionID: SESSION, ...data } });
+  send("session.text.started", { assistantMessageID: "msg_old", ordinal: 0 });
+  send("session.text.delta", { assistantMessageID: "msg_old", ordinal: 0, delta: "stale" });
+  send("session.execution.succeeded", {});
+  now += 20 * 60_000; // the message is older than the 10-minute race window
+  const seeded = adapter.seedSnapshot(PROJECT, SESSION, [], false);
+  assert.equal(seeded.some((message) => message.id === "msg_old"), false, "history compaction/revert must still be able to drop old rows");
+});

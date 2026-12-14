@@ -5,6 +5,7 @@ import { constants, createReadStream, existsSync } from "node:fs";
 import { Readable } from "node:stream";
 import { copyFile, cp, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { SyncStatus } from "./sync";
 import { sandboxNameForCwd, type V2Event } from "./chatv2";
 import { LogStore, type AppLogLine } from "./logs";
@@ -773,7 +774,99 @@ ipcMain.handle("file:rename", async (_event, projectName: string, source: string
   } satisfies FileEntry;
 });
 
-ipcMain.handle("file:paste-clipboard", async (_event, projectName: string, destinationDirectory: string) => {
+/**
+ * Windows shell clipboard contents that Electron's W3C-style clipboard API does not expose:
+ * the CF_HDROP file list (files copied in Explorer) and a bitmap (screenshots, "Copy image" in
+ * some browsers/dialogs). Read through PowerShell on an STA thread; images are saved to a temp
+ * PNG and returned as the path to clean up after reading. Any failure means "nothing there".
+ */
+async function readWindowsClipboard(): Promise<{ files: string[]; imagePath?: string }> {
+  if (process.platform !== "win32") return { files: [] };
+  const script = [
+    "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)",
+    "$OutputEncoding = [Console]::OutputEncoding",
+    "Add-Type -AssemblyName System.Windows.Forms",
+    "$files = [System.Windows.Forms.Clipboard]::GetFileDropList()",
+    "if ($files -and $files.Count -gt 0) { foreach ($file in $files) { [Console]::Out.WriteLine('FILE:' + $file) }; exit 0 }",
+    "if ([System.Windows.Forms.Clipboard]::ContainsImage()) { Add-Type -AssemblyName System.Drawing; $image = [System.Windows.Forms.Clipboard]::GetImage(); $path = Join-Path ([System.IO.Path]::GetTempPath()) ('opencode-paste-' + [guid]::NewGuid().ToString('N') + '.png'); $image.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); [Console]::Out.WriteLine('IMAGE:' + $path) }",
+  ].join("; ");
+  try {
+    const output = await new Promise<string>((resolve, reject) => {
+      const child = spawn("powershell.exe", ["-NoProfile", "-STA", "-Command", script], { windowsHide: true });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
+      child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+      child.once("error", reject);
+      child.once("close", (code) => code === 0
+        ? resolve(stdout)
+        : reject(new Error(stderr.trim() || `PowerShell exited with code ${code ?? "unknown"}`)));
+    });
+    const files: string[] = [];
+    let imagePath: string | undefined;
+    for (const rawLine of output.split(/\r?\n/)) {
+      const line = rawLine.replace(/^\uFEFF/, "");
+      if (line.startsWith("FILE:")) files.push(line.slice(5));
+      else if (line.startsWith("IMAGE:")) imagePath = line.slice(6);
+    }
+    return { files, ...(imagePath ? { imagePath } : {}) };
+  } catch (error) {
+    appLog(`[clipboard] shell clipboard unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    return { files: [] };
+  }
+}
+
+/** `name`, then `name (2)`, `name (3)`… — like Explorer, so paste never fails on a collision. */
+function uniqueChildName(directory: string, name: string): string {
+  if (!existsSync(path.join(directory, name))) return name;
+  const extension = path.extname(name);
+  const base = extension ? name.slice(0, -extension.length) : name;
+  for (let index = 2; index < 1_000; index++) {
+    const candidate = `${base} (${index})${extension}`;
+    if (!existsSync(path.join(directory, candidate))) return candidate;
+  }
+  throw new Error("Could not find a free file name in the destination folder.");
+}
+
+/** Recursively copy one clipboard entry (never following symlinks, skipping `.git`). */
+async function copyClipboardEntry(
+  rootRealPath: string,
+  directoryRealPath: string,
+  source: string,
+  name: string,
+  topLevel = true,
+): Promise<FileEntry> {
+  const sourceInfo = await lstat(source).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") throw new Error(`The clipboard item no longer exists: ${source}`);
+    throw error;
+  });
+  if (sourceInfo.isSymbolicLink()) throw new Error(`Cannot paste symbolic link: ${source}`);
+  if (!sourceInfo.isFile() && !sourceInfo.isDirectory()) throw new Error(`Cannot paste unsupported item: ${source}`);
+  if (topLevel && sourceInfo.isDirectory()) {
+    const sourceRealPath = await realpath(source);
+    if (directoryRealPath === sourceRealPath || directoryRealPath.startsWith(`${sourceRealPath}${path.sep}`)) {
+      throw new Error("Cannot paste a folder into itself.");
+    }
+  }
+  const target = path.join(directoryRealPath, uniqueChildName(directoryRealPath, name));
+  assertInsideProject(rootRealPath, target);
+  if (sourceInfo.isDirectory()) {
+    await mkdir(target);
+    for (const child of await readdir(source, { withFileTypes: true })) {
+      if (child.name === ".git") continue;
+      await copyClipboardEntry(rootRealPath, target, path.join(source, child.name), child.name, false);
+    }
+  } else {
+    await copyFile(source, target, constants.COPYFILE_EXCL);
+  }
+  return {
+    name: path.basename(target),
+    path: path.relative(rootRealPath, target).split(path.sep).join("/"),
+    directory: sourceInfo.isDirectory(),
+  };
+}
+
+ipcMain.handle("file:paste-clipboard", async (_event, projectName: string, destinationDirectory: string): Promise<FileEntry[]> => {
   const state = await loadState();
   if (!state.projects.some((project) => project.name === projectName)) throw new Error("Project not found.");
   const root = projectPath(state.workspacePath, projectName);
@@ -783,40 +876,88 @@ ipcMain.handle("file:paste-clipboard", async (_event, projectName: string, desti
   const info = await stat(destinationRealPath);
   if (!info.isDirectory()) throw new Error("Destination is not a folder.");
 
+  const items = await clipboard.read().catch(() => []);
+
+  // 1) Files exposed as a URI list (some apps/shells only publish file:// URIs).
+  for (const item of items) {
+    if (!item.types.includes("text/uri-list")) continue;
+    const blob = await item.getType("text/uri-list").catch(() => null);
+    if (!blob || typeof (blob as Blob).text !== "function") continue;
+    const list = await (blob as Blob).text().catch(() => "");
+    const paths: string[] = [];
+    for (const line of list.split(/\r?\n/)) {
+      const value = line.trim();
+      if (!value || value.startsWith("#") || !value.startsWith("file://")) continue;
+      try { paths.push(fileURLToPath(value)); } catch { /* not a local file */ }
+    }
+    if (paths.length) {
+      const entries: FileEntry[] = [];
+      for (const source of paths) {
+        entries.push(await copyClipboardEntry(rootRealPath, destinationRealPath, source, path.basename(source)));
+      }
+      return entries;
+    }
+  }
+
+  // 2) Windows shell clipboard: Explorer's file list (CF_HDROP) and bitmap images (CF_DIB), which
+  //    the W3C-style Electron clipboard does not always publish as URI/image MIME types.
   let data: Buffer | undefined;
   let extension = ".png";
-  const items = await clipboard.read();
-  for (const item of items) {
-    const imageType = item.types.find((type) => type.startsWith("image/"));
-    if (!imageType) continue;
-    const blob = await item.getType(imageType);
-    if (blob instanceof Blob) {
-      data = Buffer.from(await blob.arrayBuffer());
+  const shellClipboard = await readWindowsClipboard();
+  if (shellClipboard.files.length) {
+    const entries: FileEntry[] = [];
+    for (const source of shellClipboard.files) {
+      entries.push(await copyClipboardEntry(rootRealPath, destinationRealPath, source, path.basename(source)));
+    }
+    return entries;
+  }
+  if (shellClipboard.imagePath) {
+    const imagePath = shellClipboard.imagePath;
+    try {
+      data = await readFile(imagePath);
+    } catch (error) {
+      appLog(`[clipboard] could not read the pasted image: ${error instanceof Error ? error.message : String(error)}`);
+      data = undefined;
+    } finally {
+      await unlink(imagePath).catch(() => undefined);
+    }
+  }
+
+  // 3) Image from the async clipboard items (webp/jpeg and platforms without the shell path).
+  if (!data) {
+    for (const item of items) {
+      const imageType = item.types.find((type) => type.startsWith("image/"));
+      if (!imageType) continue;
+      const blob = await item.getType(imageType).catch(() => null);
+      // Electron returns its own Blob implementation, so structural checks beat `instanceof Blob`.
+      if (!blob || typeof (blob as Blob).arrayBuffer !== "function") continue;
+      data = Buffer.from(await (blob as Blob).arrayBuffer());
       extension = imageType === "image/jpeg" ? ".jpg" : imageType === "image/webp" ? ".webp" : ".png";
       break;
     }
   }
+
+  // 4) Plain text. A single path (Explorer's "Copy as path") is pasted as that file/folder.
   if (!data) {
     const text = await clipboard.readText();
-    if (!text) throw new Error("Clipboard has no image or text to paste.");
+    if (!text) throw new Error("Clipboard has no files, image or text to paste.");
+    const asPath = text.trim().replace(/^"(.*)"$/s, "$1");
+    if (!/[\r\n]/.test(asPath) && asPath && existsSync(asPath)) {
+      return [await copyClipboardEntry(rootRealPath, destinationRealPath, asPath, path.basename(asPath))];
+    }
     data = Buffer.from(text, "utf8");
     extension = ".txt";
   }
   const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  let name = `pasted-${stamp}${extension}`;
-  let target = path.join(destinationRealPath, name);
-  let counter = 2;
-  while (existsSync(target)) {
-    name = `pasted-${stamp}-${counter}${extension}`;
-    target = path.join(destinationRealPath, name);
-    counter += 1;
-  }
+  const name = uniqueChildName(destinationRealPath, `pasted-${stamp}${extension}`);
+  const target = path.join(destinationRealPath, name);
+  assertInsideProject(rootRealPath, target);
   await writeFile(target, data, { flag: "wx" });
-  return {
+  return [{
     name,
     path: path.relative(rootRealPath, target).split(path.sep).join("/"),
     directory: false,
-  } satisfies FileEntry;
+  } satisfies FileEntry];
 });
 
 ipcMain.handle(

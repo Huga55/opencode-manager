@@ -59,6 +59,9 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .project-row, .session-row, .file-row { width: 100%; display: flex; align-items: center; gap: 9px; padding: 8px 9px; border: 0; border-radius: 6px; color: #a5aab3; background: transparent; font-size: 11px; text-align: left; cursor: pointer; }
 .session-row-item { display: flex; align-items: center; gap: 2px; }
 .session-row-item .session-row { flex: 1; min-width: 0; }
+.session-row-item.deleting { opacity: .55; pointer-events: none; }
+.session-row-item.deleting .session-row { cursor: progress; animation: session-deleting 1.1s ease-in-out infinite; }
+@keyframes session-deleting { 0%, 100% { background: transparent; } 50% { background: #1c1f24; } }
 .session-delete-button, .session-rename-button { flex: 0 0 auto; display: grid; place-items: center; padding: 6px; border: 0; border-radius: 5px; color: #777e88; background: transparent; opacity: 0; cursor: pointer; }
 .session-row-item:hover .session-delete-button, .session-row-item:hover .session-rename-button, .session-row-item:focus-within .session-delete-button, .session-row-item:focus-within .session-rename-button { opacity: 1; }
 .session-delete-button:hover { color: #f0a29b; background: #30201f; }
@@ -464,6 +467,12 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: #8
 .v2-day-label { position:sticky; top:0; z-index:2; align-self:center; padding:3px 10px; border-radius:999px; background:#151a20; border:1px solid #262c35; color:#8f98a3; font-size:10px; letter-spacing:.5px; text-transform:uppercase; }
 .v2-message-meta { margin-left:auto; display:flex; align-items:center; gap:8px; }
 .v2-message-time { font-size:10px; color:#6f7883; font-variant-numeric: tabular-nums; }
+.v2-message.pending .message-body { opacity: .72; }
+.v2-sending { display: inline-flex; align-items: center; gap: 3px; }
+.v2-sending i { width: 4px; height: 4px; border-radius: 50%; background: #8b93a0; animation: v2-sending-dot 1s ease-in-out infinite; }
+.v2-sending i:nth-child(2) { animation-delay: .15s; }
+.v2-sending i:nth-child(3) { animation-delay: .3s; }
+@keyframes v2-sending-dot { 0%, 100% { opacity: .25; transform: translateY(0); } 50% { opacity: 1; transform: translateY(-2px); } }
 .v2-activity { border:1px solid #2a3038; border-radius:8px; background:#101419; overflow:hidden; }
 .v2-activity.running { border-color:#3e4b2b; }
 .v2-activity.has-errors { border-color:#5a2d2d; }

@@ -7,6 +7,7 @@ import {
   Bell,
   ChevronDown,
   ChevronRight,
+  ClipboardPaste,
   Copy,
   FilePlus2,
   Folder,
@@ -38,6 +39,7 @@ import type { SyncStatus } from "./types";
 import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
 import { applyV2Event, mergeV2Snapshot, v2Key as chatV2Key } from "./chatV2Store";
 import { buildV2Sections, formatDurationMs } from "./chatV2Feed";
+import { mergeSessionUpdatedAt, sortSessionsByActivity } from "./sessionOrder";
 import { V2ActivityBlock, V2FeedMessage } from "./chatV2View";
 import { ModelPicker } from "./modelPicker";
 import QRCode from "qrcode";
@@ -144,6 +146,7 @@ export default function App() {
   const [view, setView] = useState<"chat" | "terminal">("chat");
   const [v2Snapshots, setV2Snapshots] = useState<Record<string, import("./types").ChatV2Snapshot>>({});
   const v2SnapshotsRef = useRef(v2Snapshots);
+  const v2SnapshotFetchedAt = useRef<Record<string, number>>({});
   const v2SnapshotModes = useRef<Record<string, string>>({});
   const [v2Runtime, setV2Runtime] = useState<Record<string, V2RuntimeStatus>>({});
   const [v2Busy, setV2Busy] = useState(false);
@@ -191,6 +194,8 @@ export default function App() {
   const [sbxInfo, setSbxInfo] = useState<{ name: string; output: string; error?: string } | null>(null);
   const [sbxInfoLoading, setSbxInfoLoading] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
+  const [deletingSessions, setDeletingSessions] = useState<Set<string>>(new Set());
+  const [sendingDraft, setSendingDraft] = useState<{ key: string; text: string } | null>(null);
   const [logLines, setLogLines] = useState<AppLogLine[]>([]);
   const [logFilter, setLogFilter] = useState("");
   const [logFollow, setLogFollow] = useState(true);
@@ -216,6 +221,10 @@ export default function App() {
   const v2Key = project && session ? `${project.name}::${session.id}` : "";
   const v2Snapshot = v2Key ? v2Snapshots[v2Key] : undefined;
   const v2SessionState = v2Snapshot?.state;
+  const sendingBubble = sendingDraft && sendingDraft.key === v2Key
+    && !(v2Snapshot?.messages ?? []).some((message) => message.role === "user" && message.parts.some((part) => part.text === sendingDraft.text))
+    ? sendingDraft.text
+    : null;
   const v2Sections = useMemo(() => buildV2Sections(v2Snapshot?.messages ?? [], language), [v2Snapshot?.messages, language]);
   const v2HasErrorPart = useMemo(() => (v2Snapshot?.messages ?? []).some((message) => message.parts.some((part) => part.kind === "error")), [v2Snapshot?.messages]);
   const toggleV2Activity = useCallback((key: string) => {
@@ -255,6 +264,7 @@ export default function App() {
       .then((snap) => {
         if (cancelled) return;
         v2SnapshotModes.current[key] = mode;
+        v2SnapshotFetchedAt.current[key] = Date.now();
         setV2Snapshots((cur) => ({ ...cur, [key]: mergeV2Snapshot(cur[key], snap) }));
       })
       .catch((reason: unknown) => { if (!cancelled) setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language)); })
@@ -267,6 +277,33 @@ export default function App() {
       });
     return () => { cancelled = true; window.clearTimeout(slowTimer); };
   }, [project?.name, session?.id, sandbox, language]);
+
+  // Returning to the window re-reads the visible session's snapshot (throttled): a desktop that
+  // missed live events while hidden/offline then catches up instead of staying frozen at the
+  // history it loaded at startup.
+  useEffect(() => {
+    const key = project && session ? chatV2Key(project.name, session.id) : "";
+    if (!key || !project || !session) return;
+    const refresh = () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (now - (v2SnapshotFetchedAt.current[key] ?? 0) < 10_000) return;
+      v2SnapshotFetchedAt.current[key] = now;
+      const mode = sandbox ? "sandbox" : "local";
+      void window.opencode.v2GetSnapshot(project.name, session.id, sandbox)
+        .then((snap) => {
+          v2SnapshotModes.current[key] = mode;
+          setV2Snapshots((cur) => ({ ...cur, [key]: mergeV2Snapshot(cur[key], snap) }));
+        })
+        .catch(() => undefined);
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [project?.name, session?.id, sandbox]);
   const diagnosticSuffix = (value?: string) => value ? `\n${localizeProbeDiagnostic(value, language)}` : "";
   const markSessionRead = useCallback((projectName: string, sessionId: string) => {
     const key = sessionReadKey(projectName, sessionId);
@@ -391,7 +428,7 @@ export default function App() {
         setState((cur) => {
           if (!cur) return cur;
           return { ...cur, projects: cur.projects.map((p) => p.name !== event.projectName ? p : ({
-            ...p, sessions: p.sessions.map((s) => s.id !== event.sessionId ? s : ({ ...s, title: title || s.title, updatedAt: updatedAt || s.updatedAt }))
+            ...p, sessions: p.sessions.map((s) => s.id !== event.sessionId ? s : ({ ...s, title: title || s.title, updatedAt: mergeSessionUpdatedAt(s.updatedAt, updatedAt) ?? s.updatedAt }))
           })) };
         });
       }
@@ -868,11 +905,22 @@ export default function App() {
   const deleteSession = async (sessionId: string) => {
     if (!project) return;
     setDeleteDialog(null);
-    await runAction(async () => {
-      await window.opencode.deleteSession(project.name, sessionId);
-      markSessionRead(project.name, sessionId);
-      await refresh();
-    });
+    const key = sessionReadKey(project.name, sessionId);
+    setDeletingSessions((current) => new Set(current).add(key));
+    try {
+      await runAction(async () => {
+        await window.opencode.deleteSession(project.name, sessionId);
+        markSessionRead(project.name, sessionId);
+        await refresh();
+      });
+    } finally {
+      setDeletingSessions((current) => {
+        if (!current.has(key)) return current;
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      });
+    }
   };
 
   const send = async () => {
@@ -903,6 +951,10 @@ export default function App() {
     setV2Error("");
     jumpChatToBottom();
     setV2Busy(true);
+    // Instant local echo: the main process emits the optimistic row right away, but for a chat
+    // whose OpenCode session does not exist yet (or while that IPC is in flight) the user still
+    // sees their message immediately as a "sending" bubble.
+    setSendingDraft({ key: v2Key, text: prompt });
     try {
       // Live events stream in over SSE; don't snapshot mid-run and overwrite streamed content.
       await window.opencode.v2SendPrompt(project.name, session.id, prompt, sandbox);
@@ -911,6 +963,7 @@ export default function App() {
       // Keep the user's text: the optimistic row was removed, so nothing was sent.
       setDraft((current) => current || prompt);
     } finally {
+      setSendingDraft(null);
       setV2Busy(false);
       textarea.current?.focus();
     }
@@ -1049,10 +1102,15 @@ export default function App() {
     });
   };
 
-  const pasteIntoDirectory = async (directory: string) => {
+  /**
+   * Paste into a folder. `systemOnly` ignores the app's own copy/cut buffer and always pastes the
+   * OS clipboard (files from Explorer, a copied image, or text) — the app buffer used to win
+   * forever, so a copied image appeared to "not paste".
+   */
+  const pasteIntoDirectory = async (directory: string, systemOnly = false) => {
     if (!project) return;
     await runAction(async () => {
-      if (fileClipboard && fileClipboard.project === project.name) {
+      if (!systemOnly && fileClipboard && fileClipboard.project === project.name) {
         await window.opencode.transferFile(project.name, fileClipboard.path, directory, fileClipboard.mode === "cut");
         if (fileClipboard.mode === "cut") setFileClipboard(null);
       } else {
@@ -1881,32 +1939,41 @@ export default function App() {
           })}
         </div>
         <div className="sidebar-section-title session-heading"><span>{t("sessions")}</span><button className="plain-button" onClick={newSession} title={t("newSession")}><Plus size={16} /></button></div>        <div className="session-list">
-          {[...project.sessions].sort((left, right) => right.updatedAt - left.updatedAt).map((item) => (
-            <div key={item.id} className="session-row-item">
-              <button className={`session-row ${item.id === session?.id ? "selected" : ""} ${unreadSessions.has(sessionReadKey(project.name, item.id)) ? "unread" : ""}`} onClick={() => selectSession(item.id)}>
-                <MessageSquarePlus size={15} /><span>{item.title}</span>
-                {unreadSessions.has(sessionReadKey(project.name, item.id)) &&
-                  <span className="unread-indicator" title={t("unreadMessages")} />}
-              </button>
-              <button
-                className="session-rename-button"
-                title={t("renameSession")}
-                aria-label={`${t("renameSession")}: ${item.title}`}
-                onClick={() => setRenameDialog({ sessionId: item.id, name: item.title })}
-              >
-                <Pencil size={12} />
-              </button>
-              <button
-                className="session-delete-button"
-                title={t(v2RunActive && item.id === session?.id ? "runningSessionDeleteError" : "deleteSession")}
-                aria-label={`${t("deleteSession")}: ${item.title}`}
-                disabled={v2RunActive && item.id === session?.id}
-                onClick={() => setDeleteDialog({ kind: "session", sessionId: item.id, name: item.title })}
-              >
-                <Trash2 size={13} />
-              </button>
-            </div>
-          ))}
+          {sortSessionsByActivity(project.sessions).map((item) => {
+            const readKey = sessionReadKey(project.name, item.id);
+            const deleting = deletingSessions.has(readKey);
+            const unread = !deleting && unreadSessions.has(readKey);
+            return (
+              <div key={item.id} className={`session-row-item${deleting ? " deleting" : ""}`} aria-busy={deleting || undefined}>
+                <button
+                  className={`session-row ${item.id === session?.id ? "selected" : ""} ${unread ? "unread" : ""}`}
+                  disabled={deleting}
+                  onClick={() => selectSession(item.id)}
+                >
+                  {deleting ? <LoaderCircle className="spin" size={15} /> : <MessageSquarePlus size={15} />}
+                  <span>{item.title}</span>
+                  {unread && <span className="unread-indicator" title={t("unreadMessages")} />}
+                </button>
+                {!deleting && <button
+                  className="session-rename-button"
+                  title={t("renameSession")}
+                  aria-label={`${t("renameSession")}: ${item.title}`}
+                  onClick={() => setRenameDialog({ sessionId: item.id, name: item.title })}
+                >
+                  <Pencil size={12} />
+                </button>}
+                {!deleting && <button
+                  className="session-delete-button"
+                  title={t(v2RunActive && item.id === session?.id ? "runningSessionDeleteError" : "deleteSession")}
+                  aria-label={`${t("deleteSession")}: ${item.title}`}
+                  disabled={v2RunActive && item.id === session?.id}
+                  onClick={() => setDeleteDialog({ kind: "session", sessionId: item.id, name: item.title })}
+                >
+                  <Trash2 size={13} />
+                </button>}
+              </div>
+            );
+          })}
         </div>
         <div className="sidebar-bottom">
           <div className={`execution-mode ${executionStatusClass}`}>
@@ -1935,6 +2002,11 @@ export default function App() {
           <span>{t("projectFiles")}</span>
           <div className="file-panel-actions">
             <button className="plain-button" onClick={() => void refreshFileTree()} title={t("refreshFiles")}><RefreshCw size={14} /></button>
+            <button
+              className="plain-button"
+              onClick={() => void pasteIntoDirectory("", true)}
+              title={t("pasteClipboard")}
+            ><ClipboardPaste size={15} /></button>
             <button className="plain-button" onClick={() => createFile()} title={t("createFile")}><FilePlus2 size={15} /></button>
             <button className="plain-button" onClick={() => createFolder()} title={t("createFolder")}><FolderPlus size={15} /></button>
           </div>
@@ -2009,7 +2081,7 @@ export default function App() {
             }
           }}
         >
-          {!v2Snapshot?.messages?.length ? (
+          {!v2Snapshot?.messages?.length && !sendingBubble ? (
               <div className="chat-empty">
                 <div className="chat-empty-icon"><Terminal size={23} /></div>
                 <span className="eyebrow">{t("readyWhenYouAre")}</span>
@@ -2037,11 +2109,34 @@ export default function App() {
                           />
                         </div>
                       ) : (
-                        <V2FeedMessage key={item.key} item={item} language={language} />
+                        <V2FeedMessage
+                          key={item.key}
+                          item={item}
+                          language={language}
+                          sending={v2SessionState?.status === "starting" && item.message.role === "user" && item.message.status === "pending"}
+                        />
                       )
                     ))}
                   </section>
                 ))}
+                {sendingBubble && (
+                  <article className="message user v2-message pending">
+                    <div className="message-avatar">Y</div>
+                    <div className="message-body">
+                      <div className="message-heading">
+                        <div className="message-label">{t("you")}</div>
+                        <div className="v2-message-meta">
+                          <span className="v2-sending" title={t("sendingMessage")} aria-label={t("sendingMessage")}>
+                            <i /><i /><i />
+                          </span>
+                        </div>
+                      </div>
+                      <div className="v2-parts">
+                        <div className="v2-part v2-part-text"><pre className="v2-text">{sendingBubble}</pre></div>
+                      </div>
+                    </div>
+                  </article>
+                )}
                 {(v2SessionState?.pendingPermissions?.length || v2SessionState?.pendingQuestions?.length) ? (
                   <div className="v2-interactions">
                     {v2SessionState?.pendingPermissions?.map((perm) => (
@@ -2421,8 +2516,13 @@ export default function App() {
           {(!fileContext.entry || fileContext.entry.directory) && <>
             <button type="button" onClick={() => { setFileContext(null); createFile(fileContext.directory); }}>{t("newFile")}</button>
             <button type="button" onClick={() => { setFileContext(null); createFolder(fileContext.directory); }}>{t("createFolder")}</button>
-            <button type="button" onClick={() => { setFileContext(null); void pasteIntoDirectory(fileContext.directory); }}>
-              {fileClipboard ? t("pasteFile") : t("pasteClipboard")}
+            {fileClipboard && fileClipboard.project === project.name && (
+              <button type="button" onClick={() => { setFileContext(null); void pasteIntoDirectory(fileContext.directory); }}>
+                {t("pasteFile")}
+              </button>
+            )}
+            <button type="button" onClick={() => { setFileContext(null); void pasteIntoDirectory(fileContext.directory, true); }}>
+              {t("pasteClipboard")}
             </button>
           </>}
           {fileContext.entry && <>

@@ -409,12 +409,15 @@ export class OpenCodeHost extends EventEmitter {
     const ocId = sessionV2Id(session, sandbox);
     if (!ocId) return { messages: [], historyReady: true };
     const mgr = this.getChatV2();
-    if (mgr.hasHistory(projectName, ocId)) {
-      const cached = mgr.cachedSession(projectName, ocId);
-      if (!cached) return { messages: [], historyReady: true };
+    const historyReady = mgr.hasHistory(projectName, ocId);
+    const cached = mgr.cachedSession(projectName, ocId);
+    if (cached) {
+      // Send whatever the adapter knows even before the full history is loaded. Gating messages on
+      // `hasHistory` made a snapshot published at run completion carry `messages: []`, which wiped
+      // the answer the phone had just streamed (leaving only the user row and the turn summary).
       return {
         messages: mapV2MessagesToSync(cached.messages),
-        historyReady: true,
+        historyReady,
         status: cached.state.status,
         ...(cached.state.lastTurn ? { lastTurn: cached.state.lastTurn } : {}),
         ...(cached.state.model ? { model: cached.state.model } : {}),
@@ -422,6 +425,7 @@ export class OpenCodeHost extends EventEmitter {
         ...(cached.state.pendingPermissions.length ? { pendingPermissions: cached.state.pendingPermissions as SyncPermission[] } : {}),
       };
     }
+    if (historyReady) return { messages: [], historyReady: true };
     // Do not start a server or sandbox just because the phone received the session list. The
     // phone requests history explicitly when the user opens a session (load-session).
     const historyKey = this.syncHistoryKey(projectName, session.id, state.sandbox);
@@ -830,13 +834,20 @@ export class OpenCodeHost extends EventEmitter {
         };
       }
     }
+    // Never let an older server timestamp move a session down in the sidebar order; persist the
+    // monotonic value so a later refresh from state.json cannot make the list jump either.
+    const nextUpdatedAt = Math.max(session.updatedAt ?? 0, snap.session?.updatedAt ?? 0) || session.updatedAt;
+    if (nextUpdatedAt > (session.updatedAt ?? 0)) {
+      session.updatedAt = nextUpdatedAt;
+      await this.saveState(state);
+    }
     return {
       ...snap,
       sessionId,
       session: {
         id: sessionId,
         title: snap.session?.title ?? session.title,
-        updatedAt: snap.session?.updatedAt ?? session.updatedAt,
+        updatedAt: nextUpdatedAt,
         ...(snap.session?.model ? { model: snap.session.model } : {}),
       },
       messages: snap.messages.map((message) => ({ ...message, sessionId, parts: (message.parts || []).map((part) => ({ ...part, sessionId })) })),
@@ -877,23 +888,50 @@ export class OpenCodeHost extends EventEmitter {
       throw new Error("The agent is still working in this session. Wait for it to finish or stop it first.");
     }
     this.pendingPrompts.add(lockKey);
+    const mgr = this.getChatV2();
+    let earlyOcId: string | undefined;
+    let earlyMessageId: string | undefined;
     try {
-      if (enforceIdle) await this.assertSessionIdle(projectName, sessionId, sandbox);
-      return await this.promptV2Unlocked(projectName, sessionId, prompt, sandbox);
+      const state = await this.loadState();
+      const { session } = requireProjectSession(state, projectName, sessionId);
+      const existingId = sessionV2Id(session, sandbox);
+      if (enforceIdle && existingId) {
+        const cached = mgr.cachedSession(projectName, existingId);
+        if (cached && isRunningStatus(cached.state.status)) {
+          throw new Error("The agent is still working in this session. Wait for it to finish or stop it first.");
+        }
+      }
+      // Echo the user's message immediately — before the idle probe, session verification or model
+      // check round-trips (each can take seconds, especially through `sbx exec`). The desktop and
+      // the phone both learn about the row from this event/snapshot.
+      if (existingId) {
+        this.rememberV2SessionId(projectName, existingId, sessionId);
+        earlyOcId = existingId;
+        earlyMessageId = mgr.beginPrompt(projectName, existingId, prompt);
+      }
+      try {
+        if (enforceIdle) await this.assertSessionIdle(projectName, sessionId, sandbox, true);
+        return await this.promptV2Unlocked(projectName, sessionId, prompt, sandbox, earlyOcId, earlyMessageId);
+      } catch (error) {
+        if (earlyOcId && earlyMessageId) mgr.dropPrompt(projectName, earlyOcId, earlyMessageId, true);
+        throw error;
+      }
     } finally {
       this.pendingPrompts.delete(lockKey);
     }
   }
 
-  private async assertSessionIdle(projectName: string, sessionId: string, sandbox: boolean): Promise<void> {
+  private async assertSessionIdle(projectName: string, sessionId: string, sandbox: boolean, skipCachedCheck = false): Promise<void> {
     const state = await this.loadState();
     const { session, cwd } = requireProjectSession(state, projectName, sessionId);
     const ocId = sessionV2Id(session, sandbox);
     if (!ocId) return;
     const mgr = this.getChatV2();
-    const cached = mgr.cachedSession(projectName, ocId);
-    if (cached && isRunningStatus(cached.state.status)) {
-      throw new Error("The agent is still working in this session. Wait for it to finish or stop it first.");
+    if (!skipCachedCheck) {
+      const cached = mgr.cachedSession(projectName, ocId);
+      if (cached && isRunningStatus(cached.state.status)) {
+        throw new Error("The agent is still working in this session. Wait for it to finish or stop it first.");
+      }
     }
     try {
       const running = await mgr.isSessionRunning(projectName, cwd, sandbox ? sandboxExecutable(state) : null, ocId);
@@ -904,7 +942,14 @@ export class OpenCodeHost extends EventEmitter {
     }
   }
 
-  private async promptV2Unlocked(projectName: string, sessionId: string, prompt: string, sandbox: boolean): Promise<{ opencodeSessionId: string; userMessageId: string }> {
+  private async promptV2Unlocked(
+    projectName: string,
+    sessionId: string,
+    prompt: string,
+    sandbox: boolean,
+    earlyOcId?: string,
+    earlyMessageId?: string,
+  ): Promise<{ opencodeSessionId: string; userMessageId: string }> {
     const state = await this.loadState();
     const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
     const mgr = this.getChatV2();
@@ -945,7 +990,15 @@ export class OpenCodeHost extends EventEmitter {
       // this prompt instead (works on every OpenCode version); the timeline still shows user text.
       const withContext = (context?: string): { sendText?: string } | undefined =>
         context?.trim() ? { sendText: buildRestoredContextPrompt(context, prompt) } : undefined;
-      let messageId = mgr.beginPrompt(projectName, ocId!, prompt);
+      // Reuse the optimistic row emitted by promptV2 before the idle probe; only create one here
+      // when there was no early echo (new chat / session not yet created on the server).
+      let messageId: string;
+      if (earlyMessageId && earlyOcId === ocId) {
+        messageId = earlyMessageId;
+      } else {
+        if (earlyMessageId && earlyOcId) mgr.dropPrompt(projectName, earlyOcId, earlyMessageId);
+        messageId = mgr.beginPrompt(projectName, ocId!, prompt);
+      }
       let result;
       try {
         result = await mgr.prompt(projectName, cwd, sbx, ocId!, prompt, messageId, project.model, withContext(this.restoredContext.get(replayKey)));

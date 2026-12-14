@@ -497,10 +497,23 @@ export class V2EventAdapter {
       }
     }
     // Keep rows that only the live stream knows about (just-sent message, in-flight assistant).
+    // A history fetch can race the persistence of a just-finished answer: dropping such a row made
+    // the answer vanish from both the desktop and the phone snapshot while the turn summary stayed.
+    const newestHistoryAt = messages.reduce((max, message) => Math.max(max, message.createdAt ?? 0), 0);
+    const now = this.now();
     for (const message of live.values()) {
       if (reconciled.some((item) => item.id === message.id)) continue;
       const awaitedByHistory = this.localEcho.has(message.id);
-      if (!preserveMissing && !awaitedByHistory && message.status !== "pending" && message.status !== "streaming") continue;
+      const hasContent = (liveParts.get(message.id) ?? message.parts).some((part) =>
+        (part.kind === "text" && Boolean(part.text?.trim())) || part.kind === "tool" || part.kind === "error");
+      // Only the tail can lag: history has at least the user row of this turn, and the live answer
+      // is newer than the newest persisted row and recent (never resurrects compacted history).
+      const laggingHistory = hasContent
+        && newestHistoryAt > 0
+        && message.createdAt !== undefined
+        && now - message.createdAt < 10 * 60_000
+        && message.createdAt >= newestHistoryAt;
+      if (!preserveMissing && !awaitedByHistory && message.status !== "pending" && message.status !== "streaming" && !laggingHistory) continue;
       const parts = liveParts.get(message.id) ?? message.parts;
       const kept = { ...message, parts: parts.length ? parts : message.parts };
       reconciled.push(kept);

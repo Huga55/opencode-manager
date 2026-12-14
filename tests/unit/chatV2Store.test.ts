@@ -304,3 +304,36 @@ test("error events surface a failed run without touching the message list", () =
   assert.equal(snapshot.state.error, "boom");
   assert.equal(snapshot.messages.length, 1);
 });
+
+test("a lagging server snapshot cannot remove a live answer that is still streaming", () => {
+  let store = apply([
+    {
+      type: "message-upsert",
+      projectName: PROJECT,
+      sessionId: SESSION,
+      message: userMessage("msg_u1", "hi", 100),
+    },
+    {
+      type: "part-upsert",
+      projectName: PROJECT,
+      sessionId: SESSION,
+      messageId: "msg_a1",
+      part: part("msg_a1:text:0", "msg_a1", "the answer"),
+    },
+  ]);
+  // The server snapshot raced persistence and only has the user row.
+  const merged = applyV2Event(store, {
+    type: "snapshot",
+    projectName: PROJECT,
+    sessionId: SESSION,
+    source: "server",
+    snapshot: {
+      projectName: PROJECT,
+      sessionId: SESSION,
+      state: { ...emptySessionState(SESSION), status: "running" },
+      messages: [userMessage("msg_u1", "hi", 100)],
+    },
+  });
+  assert.equal(merged.messages.some((message) => message.role === "assistant"), true, "the streamed answer must stay visible");
+  assert.equal(merged.messages.find((message) => message.role === "user")?.id, "msg_u1");
+});

@@ -94,6 +94,8 @@ function isActiveRunStatus(status: string | undefined): boolean {
 const TRANSCRIPT_MAX_STRING = 20_000;
 /** Budget for the replay text used when a transcript cannot be imported. */
 const REPLAY_MAX_CHARS = 24_000;
+/** OpenCode sends an SSE heartbeat every ~15s; silence for this long means the stream is dead. */
+const SSE_STALL_TIMEOUT_MS = 45_000;
 
 /** Drop volatile `native` payloads and cap huge strings so a transcript stays cache-sized. */
 export function sanitizeTranscriptMessage(value: unknown): Json {
@@ -986,37 +988,58 @@ export class ChatV2Manager extends EventEmitter {
     while (!abort.signal.aborted) {
       const connectedAt = Date.now();
       let failureReason = "stream closed";
+      let stallReason: string | undefined;
       try {
         if (server.sandboxExe) {
           await this.startSseViaSandbox(server, projectNameHint, url, abort.signal);
         } else {
-          const res = await fetch(url, { headers: this.authHeaders(server, { Accept: "text/event-stream" }), signal: abort.signal });
-          if (!res.ok || !res.body) throw new Error(`SSE HTTP ${res.status}`);
-          const reader = res.body.getReader();
-          const decoder = new TextDecoder();
-          let buf = "";
-          let dataLines: string[] = [];
-          const flush = () => {
-            if (!dataLines.length) return;
-            const data = dataLines.join("\n");
-            dataLines = [];
-            this.handleSseData(projectNameHint, server, data);
-          };
-          while (!abort.signal.aborted) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buf += decoder.decode(value, { stream: true });
-            const lines = buf.split(/\r?\n/);
-            buf = lines.pop() ?? "";
-            for (const line of lines) {
-              if (line === "") { flush(); continue; }
-              if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+          // OpenCode sends a `: heartbeat` comment every ~15s. No bytes for 45s means the stream
+          // is silently dead (common with long-lived sandbox `curl`), so abort and reconnect —
+          // otherwise this client never sees messages sent from the phone again.
+          const attemptAbort = new AbortController();
+          const onOuterAbort = () => attemptAbort.abort();
+          abort.signal.addEventListener("abort", onOuterAbort, { once: true });
+          let lastDataAt = Date.now();
+          const stallTimer = setInterval(() => {
+            if (Date.now() - lastDataAt <= SSE_STALL_TIMEOUT_MS) return;
+            stallReason = `no SSE data for ${Math.round(SSE_STALL_TIMEOUT_MS / 1000)}s`;
+            attemptAbort.abort(new Error(stallReason));
+          }, 5_000);
+          stallTimer.unref?.();
+          try {
+            const res = await fetch(url, { headers: this.authHeaders(server, { Accept: "text/event-stream" }), signal: attemptAbort.signal });
+            if (!res.ok || !res.body) throw new Error(`SSE HTTP ${res.status}`);
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buf = "";
+            let dataLines: string[] = [];
+            const flush = () => {
+              if (!dataLines.length) return;
+              const data = dataLines.join("\n");
+              dataLines = [];
+              this.handleSseData(projectNameHint, server, data);
+            };
+            while (!attemptAbort.signal.aborted) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              lastDataAt = Date.now();
+              buf += decoder.decode(value, { stream: true });
+              const lines = buf.split(/\r?\n/);
+              buf = lines.pop() ?? "";
+              for (const line of lines) {
+                if (line === "") { flush(); continue; }
+                if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+              }
             }
+            if (!abort.signal.aborted && !attemptAbort.signal.aborted) throw new Error("stream closed");
+          } finally {
+            clearInterval(stallTimer);
+            abort.signal.removeEventListener("abort", onOuterAbort);
           }
         }
       } catch (error) {
         if (abort.signal.aborted) return;
-        failureReason = this.errMsg(error);
+        failureReason = stallReason ?? this.errMsg(error);
         this.log(`sse error ${failureReason}`);
       }
       if (abort.signal.aborted) return;
@@ -1052,17 +1075,21 @@ export class ChatV2Manager extends EventEmitter {
     try {
       // Only sessions that may have changed while the stream was down need a full fetch.
       // Re-fetching every idle history was the main source of repeated `sbx exec curl` load.
-      // The server's active list also catches a run that was started from another client (phone)
-      // while this desktop was disconnected.
-      const active = await this.fetchActiveSessions(server);
+      // Two cheap probes decide which idle sessions changed: the server's active list (a run
+      // started from the phone) and the session list's `time.updated` (messages added while this
+      // desktop was disconnected — previously such sessions stayed frozen forever).
+      const [active, listed] = await Promise.all([this.fetchActiveSessions(server), this.fetchSessionList(server)]);
       const ids = [...server.sessions].filter((sessionId) => {
         const state = this.adapter.stateSnapshot(projectName, sessionId);
         if (state.status === "stale") return true;
         if (isActiveRunStatus(state.status)) return true;
         if (state.pendingPermissions.length > 0 || state.pendingQuestions.length > 0) return true;
-        return active?.has(sessionId) ?? false;
+        if (active?.has(sessionId)) return true;
+        const serverUpdatedAt = listed?.get(sessionId);
+        if (serverUpdatedAt !== undefined && (!state.updatedAt || serverUpdatedAt > state.updatedAt)) return true;
+        return false;
       });
-      this.log(`sse reconnected; re-syncing ${ids.length} session(s) mode=${server.sandboxExe ? "sandbox" : "local"}`);
+      this.log(`sse reconnected; re-syncing ${ids.length} of ${server.sessions.size} session(s) mode=${server.sandboxExe ? "sandbox" : "local"}`);
       let failed = false;
       for (const sessionId of ids) {
         try {
@@ -1116,6 +1143,8 @@ export class ChatV2Manager extends EventEmitter {
       let buf = "";
       let err = "";
       let dataLines: string[] = [];
+      let lastDataAt = Date.now();
+      let stalled = false;
       const flush = () => {
         if (!dataLines.length) return;
         const data = dataLines.join("\n");
@@ -1126,7 +1155,17 @@ export class ChatV2Manager extends EventEmitter {
         try { if (!child.killed) child.kill(); } catch { /* */ }
       };
       signal.addEventListener("abort", onAbort, { once: true });
+      // A stalled `sbx exec curl` never exits on its own; without this watchdog the desktop would
+      // silently stop receiving events for the whole project.
+      const stallTimer = setInterval(() => {
+        if (Date.now() - lastDataAt <= SSE_STALL_TIMEOUT_MS) return;
+        stalled = true;
+        this.log(`sse sandbox stalled for ${Math.round(SSE_STALL_TIMEOUT_MS / 1000)}s; reconnecting`);
+        onAbort();
+      }, 5_000);
+      stallTimer.unref?.();
       child.stdout.on("data", (chunk: Buffer) => {
+        lastDataAt = Date.now();
         buf += chunk.toString();
         const lines = buf.split(/\r?\n/);
         buf = lines.pop() ?? "";
@@ -1137,11 +1176,14 @@ export class ChatV2Manager extends EventEmitter {
       });
       child.stderr.on("data", (chunk: Buffer) => { err += chunk.toString(); });
       child.once("error", (error) => {
+        clearInterval(stallTimer);
         signal.removeEventListener("abort", onAbort);
         reject(error);
       });
       child.once("close", (code) => {
+        clearInterval(stallTimer);
         signal.removeEventListener("abort", onAbort);
+        if (stalled) { reject(new Error(`sandbox SSE stalled (no data for ${Math.round(SSE_STALL_TIMEOUT_MS / 1000)}s)`)); return; }
         if (signal.aborted) { resolve(); return; }
         if (code === 0) { resolve(); return; }
         reject(new Error(err.trim() || `sandbox SSE exited with code ${code ?? "unknown"}`));
@@ -1168,6 +1210,10 @@ export class ChatV2Manager extends EventEmitter {
         if (!server.lastResyncAt || now - server.lastResyncAt > 30_000) {
           server.lastResyncAt = now;
           void this.resyncServer(server, projectNameHint);
+        } else {
+          // Throttled, not skipped: still reconcile shortly so events missed during the flap are
+          // picked up instead of staying lost until the next drop.
+          this.scheduleResyncRetry(server, projectNameHint);
         }
       }
       return;
@@ -1476,6 +1522,25 @@ export class ChatV2Manager extends EventEmitter {
     return records;
   }
 
+
+  /** Session id → server `time.updated`, used to detect changes made while SSE was down. */
+  private async fetchSessionList(server: ServerHandle): Promise<Map<string, number> | null> {
+    try {
+      const { res, json } = await this.apiFetch(server, `${server.url}/api/session?limit=200&order=desc`, { method: "GET", headers: this.authHeaders(server) }, 15000);
+      if (!res.ok) return null;
+      const result = new Map<string, number>();
+      for (const item of arr(asObj(json)?.data)) {
+        const info = asObj(item);
+        const id = str(info?.id);
+        if (!id) continue;
+        result.set(id, num(asObj(info?.time)?.updated) ?? 0);
+      }
+      return result;
+    } catch (error) {
+      this.log(`session list probe failed: ${this.errMsg(error)}`);
+      return null;
+    }
+  }
 
   /** `/api/session/active` is the only authoritative in-flight signal OpenCode exposes. */
   private async fetchActiveSessions(server: ServerHandle): Promise<Set<string> | null> {
@@ -1831,8 +1896,11 @@ export class ChatV2Manager extends EventEmitter {
   }
 
   /** Remove an optimistic user row that OpenCode never accepted (stale session retry, failure). */
-  dropPrompt(projectName: string, sessionId: string, messageId: string): void {
+  dropPrompt(projectName: string, sessionId: string, messageId: string, resetStatus = false): void {
     this.adapter.dropLocalUserMessage(projectName, sessionId, messageId);
+    if (resetStatus && this.adapter.state(projectName, sessionId).status === "starting") {
+      this.adapter.setStatus(projectName, sessionId, "idle");
+    }
   }
 
   /**

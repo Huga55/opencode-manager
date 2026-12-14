@@ -116,3 +116,15 @@ test("run status maps to the four states the mobile UI understands", () => {
   assert.equal(v2RunStatusToSync("needs-input"), "running");
   assert.equal(v2RunStatusToSync("stale"), "running");
 });
+
+test("mobile snapshot carries the optimistic user message and the streamed answer together", () => {
+  const user = message("msg_pending", "user", [part("msg_pending:text:0", "text", { text: "hello" })], { status: "pending" });
+  const assistant = message("msg_stream", "assistant", [part("msg_stream:text:0", "text", { text: "Hi!" })], { status: "streaming", createdAt: 1100 });
+  const mapped = mapV2MessagesToSync([user, assistant]);
+  assert.deepEqual(mapped.map((item) => item.id), ["msg_pending", "msg_stream"]);
+  assert.equal(mapped[0].role, "user");
+  assert.equal(mapped[0].content, "hello");
+  assert.equal(mapped[1].role, "assistant");
+  assert.equal(mapped[1].content, "Hi!");
+  assert.equal(mapped[1].status, "running");
+});
