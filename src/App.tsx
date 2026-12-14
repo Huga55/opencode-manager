@@ -141,6 +141,8 @@ export default function App() {
   const [draft, setDraft] = useState("");
   const [view, setView] = useState<"chat" | "terminal">("chat");
   const [v2Snapshots, setV2Snapshots] = useState<Record<string, import("./types").ChatV2Snapshot>>({});
+  const v2SnapshotsRef = useRef(v2Snapshots);
+  const v2SnapshotModes = useRef<Record<string, string>>({});
   const [v2Runtime, setV2Runtime] = useState<Record<string, V2RuntimeStatus>>({});
   const [v2Busy, setV2Busy] = useState(false);
   const [v2Loading, setV2Loading] = useState(false);
@@ -191,6 +193,7 @@ export default function App() {
   const [sandboxCpusDraft, setSandboxCpusDraft] = useState("0");
   const directoryEntriesRef = useRef(directoryEntries);
   useEffect(() => { directoryEntriesRef.current = directoryEntries; }, [directoryEntries]);
+  useEffect(() => { v2SnapshotsRef.current = v2Snapshots; }, [v2Snapshots]);
   const chatScroll = useRef<HTMLDivElement>(null);
   const stickToChatBottom = useRef(true);
   const chatScrollAnimation = useRef<number | null>(null);
@@ -221,6 +224,16 @@ export default function App() {
 
   useEffect(() => {
     if (!project || !session) return;
+    const key = chatV2Key(project.name, session.id);
+    const mode = sandbox ? "sandbox" : "local";
+    // Switching back to an already loaded session is instant; live SSE events keep the store
+    // fresh, so there is no reason to re-fetch the whole history on every click.
+    if (v2SnapshotsRef.current[key] && v2SnapshotModes.current[key] === mode) {
+      setV2Loading(false);
+      setV2SlowLoading(false);
+      setV2Error("");
+      return;
+    }
     let cancelled = false;
     setV2Loading(true);
     setV2SlowLoading(false);
@@ -233,7 +246,8 @@ export default function App() {
     void window.opencode.v2GetSnapshot(project.name, session.id, sandbox)
       .then((snap) => {
         if (cancelled) return;
-        setV2Snapshots((cur) => ({ ...cur, [chatV2Key(project.name, session.id)]: mergeV2Snapshot(cur[chatV2Key(project.name, session.id)], snap) }));
+        v2SnapshotModes.current[key] = mode;
+        setV2Snapshots((cur) => ({ ...cur, [key]: mergeV2Snapshot(cur[key], snap) }));
       })
       .catch((reason: unknown) => { if (!cancelled) setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language)); })
       .finally(() => {
@@ -1927,6 +1941,7 @@ export default function App() {
                 emptyLabel={t("noModelsFound")}
                 favoritesLabel={t("favoriteModels")}
                 recentLabel={t("recentModels")}
+                selectedLabel={t("selectedModel")}
                 addFavoriteLabel={t("addFavoriteModel")}
                 removeFavoriteLabel={t("removeFavoriteModel")}
                 openRequest={modelPickerOpen}

@@ -10,6 +10,7 @@ export type ModelPickerProps = {
   emptyLabel: string;
   favoritesLabel?: string;
   recentLabel?: string;
+  selectedLabel?: string;
   addFavoriteLabel?: string;
   removeFavoriteLabel?: string;
   /** Increment to open the menu from outside (e.g. the `/models` chat command). */
@@ -17,8 +18,8 @@ export type ModelPickerProps = {
   onChange: (value: string) => void;
 };
 
-type Option = { value: string; label: string; group?: "favorites" | "recent" };
-type ModelGroup = "favorites" | "recent";
+type Option = { value: string; label: string; group?: "selected" | "favorites" | "recent" };
+type ModelGroup = "selected" | "favorites" | "recent";
 
 const FAVORITES_KEY = "opencode-manager.model-favorites";
 const RECENTS_KEY = "opencode-manager.model-recents";
@@ -60,6 +61,7 @@ export function ModelPicker({
   emptyLabel,
   favoritesLabel = "Favorites",
   recentLabel = "Recent",
+  selectedLabel = "Selected",
   addFavoriteLabel = "Add to favorites",
   removeFavoriteLabel = "Remove from favorites",
   openRequest = 0,
@@ -85,20 +87,24 @@ export function ModelPicker({
       ? all.filter((option) => tokens.every((token) => option.label.toLowerCase().includes(token)))
       : all;
     const byValue = new Map(filtered.filter((option) => option.value).map((option) => [option.value, option]));
-    const favoriteOptions = favorites.flatMap((model) => {
-      const option = byValue.get(model);
-      return option ? [{ ...option, group: "favorites" as const }] : [];
-    });
+    const selectedOption = value ? byValue.get(value) : undefined;
+    const selectedOptions = selectedOption ? [{ ...selectedOption, group: "selected" as const }] : [];
+    const favoriteOptions = favorites
+      .filter((model) => model !== value)
+      .flatMap((model) => {
+        const option = byValue.get(model);
+        return option ? [{ ...option, group: "favorites" as const }] : [];
+      });
     const favoriteSet = new Set(favorites);
     const recentOptions = recents
-      .filter((model) => !favoriteSet.has(model))
+      .filter((model) => model !== value && !favoriteSet.has(model))
       .flatMap((model) => {
         const option = byValue.get(model);
         return option ? [{ ...option, group: "recent" as const }] : [];
       });
-    const grouped = new Set([...favoriteOptions, ...recentOptions].map((option) => option.value));
+    const grouped = new Set([...selectedOptions, ...favoriteOptions, ...recentOptions].map((option) => option.value));
     const rest = filtered.filter((option) => !option.value || !grouped.has(option.value));
-    return [...favoriteOptions, ...recentOptions, ...rest];
+    return [...selectedOptions, ...favoriteOptions, ...recentOptions, ...rest];
   }, [defaultLabel, favorites, models, query, recents, value]);
 
   const toggleFavorite = (model: string) => {
@@ -133,12 +139,11 @@ export function ModelPicker({
   useEffect(() => {
     if (!open) return;
     setQuery("");
-    const current = [{ value: "" }, ...models.map((model) => ({ value: model }))]
-      .findIndex((option) => option.value === value);
-    setActive(current < 0 ? 0 : current);
+    setActive(0);
+    if (listRef.current) listRef.current.scrollTop = 0;
     const frame = requestAnimationFrame(() => inputRef.current?.focus());
     return () => cancelAnimationFrame(frame);
-    // Only reset the menu state when it opens; models/value are read as the initial snapshot.
+    // Always open at the top; the selected model is rendered in its own first group.
   }, [open]);
 
   useEffect(() => {
@@ -231,7 +236,7 @@ export function ModelPicker({
                 <Fragment key={option.value || "__default"}>
                   {showGroup && (
                     <div className="model-picker-group">
-                      {option.group === "favorites" ? favoritesLabel : recentLabel}
+                      {option.group === "selected" ? selectedLabel : option.group === "favorites" ? favoritesLabel : recentLabel}
                     </div>
                   )}
                   <div className="model-picker-row">

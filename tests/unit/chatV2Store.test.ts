@@ -102,6 +102,21 @@ test("a cache snapshot without a turn summary does not erase live Agent time", (
   assert.deepEqual(merged.state.lastTurn, lastTurn);
 });
 
+test("a partial server snapshot cannot erase a live completed answer", () => {
+  const live = apply([
+    { type: "message-upsert", projectName: PROJECT, sessionId: SESSION, message: userMessage("msg_u_partial", "hello", 100) },
+    { type: "message-upsert", projectName: PROJECT, sessionId: SESSION, message: { id: "msg_a_partial", sessionId: SESSION, role: "assistant", status: "completed", createdAt: 200, parts: [part("msg_a_partial:text:0", "msg_a_partial", "full answer")] } },
+  ]);
+  const partial: ChatV2Snapshot = {
+    projectName: PROJECT,
+    sessionId: SESSION,
+    state: { ...emptySessionState(SESSION), status: "completed" },
+    messages: [userMessage("msg_u_partial", "hello", 100)],
+  };
+  const applied = applyV2Event(live, { type: "snapshot", projectName: PROJECT, sessionId: SESSION, source: "server", snapshot: partial });
+  assert.ok(applied.messages.some((message) => message.id === "msg_a_partial"));
+});
+
 test("merging keeps streamed parts and the optimistic row the snapshot does not know yet", () => {
   const live = apply([
     { type: "message-upsert", projectName: PROJECT, sessionId: SESSION, message: userMessage("msg_u3", "my prompt", 300) },

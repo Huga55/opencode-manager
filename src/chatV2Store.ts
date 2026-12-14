@@ -60,12 +60,15 @@ function upsertMessage(messages: ChatV2Message[], message: ChatV2Message): ChatV
 export function applyV2Event(current: ChatV2Snapshot | undefined, event: ChatV2Event): ChatV2Snapshot {
   const base = current ?? emptySnapshot(event.projectName, event.sessionId);
   switch (event.type) {
-    case "snapshot":
-      // A cache snapshot may arrive after live SSE events (it is emitted before the network
-      // fetch); merging prevents older cached text from overwriting fresher live parts.
-      return event.source === "cache"
-        ? mergeV2Snapshot(current, event.snapshot)
-        : { ...event.snapshot, messages: sortMessages(event.snapshot.messages) };
+    case "snapshot": {
+      if (!current) return { ...event.snapshot, messages: sortMessages(event.snapshot.messages) };
+      // A cache snapshot or a partial server snapshot may arrive after live SSE events.
+      // Never let fewer messages erase a live, already completed answer.
+      if (event.source === "cache" || event.snapshot.messages.length < current.messages.length) {
+        return mergeV2Snapshot(current, event.snapshot);
+      }
+      return { ...event.snapshot, messages: sortMessages(event.snapshot.messages) };
+    }
     case "session":
       return {
         ...base,
