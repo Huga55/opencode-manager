@@ -337,3 +337,62 @@ test("a lagging server snapshot cannot remove a live answer that is still stream
   assert.equal(merged.messages.some((message) => message.role === "assistant"), true, "the streamed answer must stay visible");
   assert.equal(merged.messages.find((message) => message.role === "user")?.id, "msg_u1");
 });
+
+test("merging a full snapshot over a stalled live stream restores the answer, tool state and status", () => {
+  const live = apply([
+    { type: "message-upsert", projectName: PROJECT, sessionId: SESSION, message: userMessage("msg_u", "hi", 100) },
+    { type: "message-upsert", projectName: PROJECT, sessionId: SESSION, message: { id: "msg_a", sessionId: SESSION, role: "assistant", status: "streaming", createdAt: 200, parts: [] } },
+  ]);
+  // Live state is stuck mid-answer: partial text, running tool, run still "running".
+  const stuck = applyV2Event({ ...live, state: { ...emptySessionState(SESSION), status: "running" } }, {
+    type: "snapshot",
+    projectName: PROJECT,
+    sessionId: SESSION,
+    source: "cache",
+    snapshot: {
+      projectName: PROJECT,
+      sessionId: SESSION,
+      state: { ...emptySessionState(SESSION), status: "stale" },
+      messages: [
+        userMessage("msg_u", "hi", 100),
+        {
+          id: "msg_a",
+          sessionId: SESSION,
+          role: "assistant",
+          status: "streaming",
+          createdAt: 200,
+          parts: [
+            { id: "msg_a:text:0", messageId: "msg_a", sessionId: SESSION, kind: "text", text: "Partial", status: "streaming" },
+            { id: "call_1", messageId: "msg_a", sessionId: SESSION, kind: "tool", toolName: "shell", toolState: "running", status: "running" },
+          ],
+        },
+      ],
+    },
+  });
+  // The authoritative snapshot (same message count) has the full answer and terminal status.
+  const full: ChatV2Snapshot = {
+    projectName: PROJECT,
+    sessionId: SESSION,
+    state: { ...emptySessionState(SESSION), status: "completed", lastTurn: { startedAt: 100, endedAt: 300, durationMs: 200, outcome: "completed" } },
+    messages: [
+      userMessage("msg_u", "hi", 100),
+      {
+        id: "msg_a",
+        sessionId: SESSION,
+        role: "assistant",
+        status: "completed",
+        createdAt: 200,
+        parts: [
+          { id: "msg_a:text:0", messageId: "msg_a", sessionId: SESSION, kind: "text", text: "Partial, plus the rest of the complete answer.", status: "completed" },
+          { id: "call_1", messageId: "msg_a", sessionId: SESSION, kind: "tool", toolName: "shell", toolState: "completed", status: "completed" },
+        ],
+      },
+    ],
+  };
+  for (const merged of [mergeV2Snapshot(stuck, full), applyV2Event(stuck, { type: "snapshot", projectName: PROJECT, sessionId: SESSION, source: "cache", snapshot: full })]) {
+    const assistant = merged.messages.find((message) => message.id === "msg_a");
+    assert.equal(assistant?.parts.find((part) => part.kind === "text")?.text, "Partial, plus the rest of the complete answer.", "live partial text must not truncate the snapshot");
+    assert.equal(assistant?.parts.find((part) => part.kind === "tool")?.toolState, "completed", "stale live spinner must not win");
+    assert.equal(merged.state.status, "completed", "a terminal snapshot clears a stuck live running status");
+  }
+});

@@ -11,6 +11,7 @@ import type {
   ChatV2SessionState,
   ChatV2TurnOutcome,
 } from "../src/types";
+import { mergePart } from "../src/partMerge";
 
 /**
  * Chat v2 event adapter.
@@ -220,7 +221,7 @@ export type AdapterOptions = {
   now?: () => number;
 };
 
-type ShellRef = { sessionKey: string; sessionId: string; callId?: string; command?: string; cwd?: string; pid?: number };
+type ShellRef = { sessionKey: string; sessionId: string; callId?: string; messageId?: string; command?: string; cwd?: string; pid?: number };
 
 /** Drop `undefined` fields so a partial update never erases a known value. */
 function definedFields<T extends object>(value: T): Partial<T> {
@@ -461,19 +462,18 @@ export class V2EventAdapter {
       const streamed = liveParts.get(message.id);
       if (!prior && !streamed?.length) return message;
       const parts = message.parts.map((part) => ({ ...part, sessionId, messageId: message.id }));
-      for (const part of streamed ?? []) {
-        const index = parts.findIndex((item) => item.id === part.id);
-        if (index < 0) parts.push({ ...part, sessionId, messageId: message.id });
+      for (const livePart of streamed ?? []) {
+        const index = parts.findIndex((item) => item.id === livePart.id);
+        const normalizedLive = { ...livePart, sessionId, messageId: message.id };
+        if (index < 0) parts.push(normalizedLive);
         else {
-          // Keep OpenCode's authoritative creation time from history: live parts were timestamped
-          // on the client when the event arrived, which must not override the server timestamp.
+          // Monotonic merge: live SSE can be ahead of persisted history (normal streaming) or
+          // behind it (the stream stalled and missed the tail). Longer prefix-consistent text wins
+          // and the more advanced status wins, so a lagging live copy can never truncate the
+          // answer or revive a finished tool's spinner. Creation time stays OpenCode's.
           parts[index] = {
-            ...parts[index],
-            ...definedFields(part),
-            createdAt: parts[index].createdAt ?? part.createdAt,
-            updatedAt: parts[index].updatedAt ?? part.updatedAt,
-            sessionId,
-            messageId: message.id,
+            ...mergePart(parts[index], normalizedLive),
+            createdAt: parts[index].createdAt ?? normalizedLive.createdAt,
           };
         }
       }
@@ -611,8 +611,26 @@ export class V2EventAdapter {
       updatedAt: this.now(),
     };
     this.parts.set(key, next);
+    // Keep the message row's parts in sync. `sessionMessages()` (phone sync + cache snapshots)
+    // reads message rows, not this side map; leaving them stale meant a snapshot taken at
+    // completion could still carry the partial answer from an earlier mid-run history fetch.
+    const row = this.messages.get(messageId);
+    if (row) {
+      const rowParts = row.parts ?? [];
+      const index = rowParts.findIndex((item) => item.id === next.id);
+      const nextParts = index < 0 ? [...rowParts, next] : rowParts.map((item, i) => (i === index ? next : item));
+      this.messages.set(messageId, { ...row, parts: nextParts });
+    }
     this.emit({ type: "part-upsert", projectName, sessionId, messageId, part: next });
     return next;
+  }
+
+  /** Resolve the assistant message that owns a tool call id (shell events omit the message id). */
+  private messageIdForCall(sessionId: string, callId: string): string | undefined {
+    for (const part of this.parts.values()) {
+      if (part.sessionId === sessionId && part.id === callId && this.messages.has(part.messageId)) return part.messageId;
+    }
+    return undefined;
   }
 
   /** Append a streaming delta to a text-ish field and emit the accumulated value. */
@@ -694,9 +712,10 @@ export class V2EventAdapter {
     if (type === "shell.exited") {
       const shellId = str(payload.id);
       const shell = shellId ? this.shells.get(shellId) : undefined;
-      if (shell?.callId) {
+      const messageId = shell?.callId ? (shell.messageId ?? this.messageIdForCall(shell.sessionId, shell.callId)) : undefined;
+      if (shell?.callId && messageId) {
         const status = str(payload.status) ?? "exited";
-        this.upsertPart(projectName, shell.sessionId, shell.callId, {
+        this.upsertPart(projectName, shell.sessionId, messageId, {
           id: shell.callId,
           kind: "tool",
           toolState: status === "exited" ? "completed" : "error",
@@ -961,16 +980,20 @@ export class V2EventAdapter {
       const metadata = asObj(info.metadata);
       const callId = str(metadata?.callID);
       if (shellId) {
+        // `shell.created` carries only the call id; use the owning assistant message so this
+        // update never fabricates a phantom assistant row keyed by the tool call id.
+        const messageId = callId ? this.messageIdForCall(sessionId, callId) : undefined;
         this.shells.set(shellId, {
           sessionKey: this.sessionKey(projectName, sessionId),
           sessionId,
           callId,
+          messageId,
           command: str(info.command),
           cwd: str(info.cwd),
           pid: num(info.pid),
         });
-        if (callId) {
-          this.upsertPart(projectName, sessionId, callId, {
+        if (callId && messageId) {
+          this.upsertPart(projectName, sessionId, messageId, {
             id: callId,
             kind: "tool",
             toolState: "running",
@@ -986,9 +1009,11 @@ export class V2EventAdapter {
       const shellId = str(info.id) ?? str(payload.id);
       const shell = shellId ? this.shells.get(shellId) : undefined;
       if (!shell?.callId) return;
+      const messageId = shell.messageId ?? this.messageIdForCall(sessionId, shell.callId);
+      if (!messageId) return;
       const exit = num(payload.exit) ?? num(info.exit);
       const output = str(asObj(payload.output)?.output) ?? str(asObj(info.output)?.output);
-      this.upsertPart(projectName, sessionId, shell.callId, {
+      this.upsertPart(projectName, sessionId, messageId, {
         id: shell.callId,
         kind: "tool",
         toolState: "completed",
@@ -1031,6 +1056,15 @@ export class V2EventAdapter {
       if (!message) return;
       const stored = this.messages.get(messageId);
       if (stored?.status === "streaming") message.status = "streaming";
+      // The content update is the whole projection of this message: resync the side part map so a
+      // later history merge cannot overlay older streamed parts over this newer content.
+      for (const key of [...this.parts.keys()]) {
+        const part = this.parts.get(key);
+        if (part?.sessionId === sessionId && part.messageId === messageId) this.parts.delete(key);
+      }
+      for (const part of message.parts) {
+        this.parts.set(this.partKey(projectName, sessionId, part.id), { ...part, sessionId, messageId });
+      }
       this.updateMessage(projectName, message);
       return;
     }

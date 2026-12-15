@@ -230,6 +230,7 @@ export type OpenCodeBridge = {
   deleteFile: (project: string, path: string) => Promise<void>;
   transferFile: (project: string, source: string, destinationDirectory: string, move: boolean) => Promise<FileEntry>;
   pasteClipboard: (project: string, destinationDirectory: string) => Promise<FileEntry[]>;
+  pasteImage: (project: string, destinationDirectory: string, bytes: Uint8Array, mime?: string) => Promise<FileEntry[]>;
   renameFile: (project: string, source: string, newName: string) => Promise<FileEntry>;
   copyText: (text: string) => Promise<boolean>;
   addDroppedFiles: (project: string, files: ImportedFile[], directory: string) => Promise<FileEntry[]>;

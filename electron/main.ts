@@ -237,6 +237,14 @@ function createWindow(): void {
     },
   });
 
+  // Let the app's own window read the clipboard through `navigator.clipboard.read()` — Chromium
+  // decodes browser "Copy image" formats reliably, which the new Electron main-process clipboard
+  // API does not always expose as image MIME types on Windows.
+  const windowSession = mainWindow.webContents.session;
+  const allowClipboard = (webContents: unknown, permission: string) =>
+    (permission === "clipboard-read" || permission === "clipboard-sanitized-write") && webContents === mainWindow?.webContents;
+  windowSession.setPermissionCheckHandler((webContents, permission) => allowClipboard(webContents, permission));
+  windowSession.setPermissionRequestHandler((webContents, permission, callback) => callback(allowClipboard(webContents, permission)));
   if (process.env.ELECTRON_RENDERER_URL) {
     void mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL);
   } else {
@@ -783,16 +791,23 @@ ipcMain.handle("file:rename", async (_event, projectName: string, source: string
 async function readWindowsClipboard(): Promise<{ files: string[]; imagePath?: string }> {
   if (process.platform !== "win32") return { files: [] };
   const script = [
+    "$ErrorActionPreference = 'Stop'",
     "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)",
     "$OutputEncoding = [Console]::OutputEncoding",
     "Add-Type -AssemblyName System.Windows.Forms",
-    "$files = [System.Windows.Forms.Clipboard]::GetFileDropList()",
+    "Add-Type -AssemblyName System.Drawing",
+    "$files = $null",
+    "for ($i = 0; $i -lt 5 -and $null -eq $files; $i++) { try { $files = [System.Windows.Forms.Clipboard]::GetFileDropList() } catch { Start-Sleep -Milliseconds 80 } }",
     "if ($files -and $files.Count -gt 0) { foreach ($file in $files) { [Console]::Out.WriteLine('FILE:' + $file) }; exit 0 }",
-    "if ([System.Windows.Forms.Clipboard]::ContainsImage()) { Add-Type -AssemblyName System.Drawing; $image = [System.Windows.Forms.Clipboard]::GetImage(); $path = Join-Path ([System.IO.Path]::GetTempPath()) ('opencode-paste-' + [guid]::NewGuid().ToString('N') + '.png'); $image.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); [Console]::Out.WriteLine('IMAGE:' + $path) }",
-  ].join("; ");
+    "$image = $null",
+    "for ($i = 0; $i -lt 5 -and $null -eq $image; $i++) { try { if ([System.Windows.Forms.Clipboard]::ContainsImage()) { $image = [System.Windows.Forms.Clipboard]::GetImage() } } catch { Start-Sleep -Milliseconds 80 } }",
+    "if ($null -ne $image) { $path = Join-Path ([System.IO.Path]::GetTempPath()) ('opencode-paste-' + [guid]::NewGuid().ToString('N') + '.png'); $image.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); [Console]::Out.WriteLine('IMAGE:' + $path) }",
+  ].join("\n");
+  // `-EncodedCommand` (UTF-16LE base64) avoids every Windows command-line quoting hazard.
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
   try {
     const output = await new Promise<string>((resolve, reject) => {
-      const child = spawn("powershell.exe", ["-NoProfile", "-STA", "-Command", script], { windowsHide: true });
+      const child = spawn("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", encoded], { windowsHide: true });
       let stdout = "";
       let stderr = "";
       child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
@@ -805,7 +820,7 @@ async function readWindowsClipboard(): Promise<{ files: string[]; imagePath?: st
     const files: string[] = [];
     let imagePath: string | undefined;
     for (const rawLine of output.split(/\r?\n/)) {
-      const line = rawLine.replace(/^\uFEFF/, "");
+      const line = rawLine.replace(/^\uFEFF/, "").trim();
       if (line.startsWith("FILE:")) files.push(line.slice(5));
       else if (line.startsWith("IMAGE:")) imagePath = line.slice(6);
     }
@@ -866,7 +881,8 @@ async function copyClipboardEntry(
   };
 }
 
-ipcMain.handle("file:paste-clipboard", async (_event, projectName: string, destinationDirectory: string): Promise<FileEntry[]> => {
+/** Validate the paste destination and return real paths inside the project. */
+async function resolvePasteDestination(projectName: string, destinationDirectory: string): Promise<{ rootRealPath: string; destinationRealPath: string }> {
   const state = await loadState();
   if (!state.projects.some((project) => project.name === projectName)) throw new Error("Project not found.");
   const root = projectPath(state.workspacePath, projectName);
@@ -875,8 +891,69 @@ ipcMain.handle("file:paste-clipboard", async (_event, projectName: string, desti
   assertInsideProject(rootRealPath, destinationRealPath);
   const info = await stat(destinationRealPath);
   if (!info.isDirectory()) throw new Error("Destination is not a folder.");
+  return { rootRealPath, destinationRealPath };
+}
 
-  const items = await clipboard.read().catch(() => []);
+function imageExtensionForMime(mime: string | undefined): string {
+  switch (mime) {
+    case "image/jpeg":
+    case "image/jpg":
+      return ".jpg";
+    case "image/webp":
+      return ".webp";
+    case "image/gif":
+      return ".gif";
+    case "image/bmp":
+      return ".bmp";
+    default:
+      return ".png";
+  }
+}
+
+/** Write pasted bytes into the folder with a timestamp name and Explorer-like collision suffix. */
+async function writePastedBytes(rootRealPath: string, destinationRealPath: string, data: Uint8Array, extension: string): Promise<FileEntry> {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  const name = uniqueChildName(destinationRealPath, `pasted-${stamp}${extension}`);
+  const target = path.join(destinationRealPath, name);
+  assertInsideProject(rootRealPath, target);
+  await writeFile(target, data, { flag: "wx" });
+  return {
+    name,
+    path: path.relative(rootRealPath, target).split(path.sep).join("/"),
+    directory: false,
+  };
+}
+
+/**
+ * Image bytes read in the renderer through `navigator.clipboard.read()` (Chromium decodes
+ * browser "Copy image" formats reliably, including images the main-process clipboard API or
+ * PowerShell cannot decode).
+ */
+ipcMain.handle("file:paste-image", async (
+  _event,
+  projectName: string,
+  destinationDirectory: string,
+  bytes: Uint8Array | ArrayBuffer,
+  mime?: string,
+): Promise<FileEntry[]> => {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (!data.byteLength) throw new Error("Clipboard image is empty.");
+  if (data.byteLength > 64 * 1024 * 1024) throw new Error("Clipboard image is too large (limit 64 MB).");
+  const { rootRealPath, destinationRealPath } = await resolvePasteDestination(projectName, destinationDirectory);
+  const entry = await writePastedBytes(rootRealPath, destinationRealPath, data, imageExtensionForMime(mime));
+  appLog(`[clipboard] pasted image source=renderer bytes=${data.byteLength} file=${entry.path}`);
+  return [entry];
+});
+
+ipcMain.handle("file:paste-clipboard", async (_event, projectName: string, destinationDirectory: string): Promise<FileEntry[]> => {
+  const { rootRealPath, destinationRealPath } = await resolvePasteDestination(projectName, destinationDirectory);
+  appLog(`[clipboard] paste request project=${projectName} dir=${destinationDirectory || "(root)"} platform=${process.platform}`);
+
+  const items = await clipboard.read().catch((error: unknown) => {
+    appLog(`[clipboard] clipboard.read() failed: ${error instanceof Error ? error.message : String(error)}`);
+    return [];
+  });
+  appLog(`[clipboard] async items=${items.map((item) => item.types.join("+")).join(" | ") || "(none)"}`);
 
   // 1) Files exposed as a URI list (some apps/shells only publish file:// URIs).
   for (const item of items) {
@@ -948,16 +1025,9 @@ ipcMain.handle("file:paste-clipboard", async (_event, projectName: string, desti
     data = Buffer.from(text, "utf8");
     extension = ".txt";
   }
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const name = uniqueChildName(destinationRealPath, `pasted-${stamp}${extension}`);
-  const target = path.join(destinationRealPath, name);
-  assertInsideProject(rootRealPath, target);
-  await writeFile(target, data, { flag: "wx" });
-  return [{
-    name,
-    path: path.relative(rootRealPath, target).split(path.sep).join("/"),
-    directory: false,
-  } satisfies FileEntry];
+  const entry = await writePastedBytes(rootRealPath, destinationRealPath, data, extension);
+  appLog(`[clipboard] pasted file source=main bytes=${data.byteLength} file=${entry.path}`);
+  return [entry];
 });
 
 ipcMain.handle(

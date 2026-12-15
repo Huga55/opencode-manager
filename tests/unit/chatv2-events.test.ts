@@ -463,3 +463,70 @@ test("an old message absent from history is still dropped", () => {
   const seeded = adapter.seedSnapshot(PROJECT, SESSION, [], false);
   assert.equal(seeded.some((message) => message.id === "msg_old"), false, "history compaction/revert must still be able to drop old rows");
 });
+
+test("a stalled SSE stream cannot truncate the persisted answer or revive a finished tool", () => {
+  const events: ChatV2Event[] = [];
+  let now = 30_000_000;
+  const adapter = new V2EventAdapter({ emit: (event) => events.push(event), now: () => now });
+  const send = (type: string, data: Record<string, unknown>) =>
+    adapter.handleRaw(PROJECT, { id: `evt_${events.length}_${type}`, type, created: now, data: { sessionID: SESSION, ...data } });
+
+  // Live stream: reasoning + tool call + partial answer, then the connection goes silent.
+  send("session.text.started", { assistantMessageID: "msg_s", ordinal: 0 });
+  send("session.text.delta", { assistantMessageID: "msg_s", ordinal: 0, delta: "Partial answer" });
+  send("session.tool.input.started", { assistantMessageID: "msg_s", id: "call_s", name: "shell" });
+  send("session.tool.input.ended", { assistantMessageID: "msg_s", id: "call_s", text: "{\"command\":\"ls\"}" });
+  send("session.tool.called", { assistantMessageID: "msg_s", id: "call_s", input: { command: "ls" } });
+
+  // The server persisted the whole turn while our stream was silent.
+  const history = [{
+    id: "msg_s",
+    sessionId: SESSION,
+    role: "assistant" as const,
+    status: "completed" as const,
+    createdAt: now,
+    parts: [
+      { id: "msg_s:text:0", messageId: "msg_s", sessionId: SESSION, kind: "text" as const, text: "Partial answer, with the complete ending.", createdAt: now },
+      { id: "call_s", messageId: "msg_s", sessionId: SESSION, kind: "tool" as const, toolName: "shell", toolState: "completed" as const, status: "completed", createdAt: now },
+    ],
+  }];
+  const seeded = adapter.seedSnapshot(PROJECT, SESSION, history, false);
+  const assistant = seeded.find((message) => message.id === "msg_s");
+  assert.equal(assistant?.parts.find((part) => part.kind === "text")?.text, "Partial answer, with the complete ending.");
+  assert.equal(assistant?.parts.find((part) => part.kind === "tool")?.toolState, "completed", "the stale live spinner must not survive");
+
+  // Phone sync reads the adapter rows: they must carry the full answer as well.
+  const rows = adapter.sessionMessages(SESSION);
+  assert.equal(rows.find((message) => message.id === "msg_s")?.parts.find((part) => part.kind === "text")?.text, "Partial answer, with the complete ending.");
+});
+
+test("live parts are visible through sessionMessages before any snapshot", () => {
+  const events: ChatV2Event[] = [];
+  const adapter = new V2EventAdapter({ emit: (event) => events.push(event), now: () => 1_000 });
+  const send = (type: string, data: Record<string, unknown>) =>
+    adapter.handleRaw(PROJECT, { id: `evt_${events.length}_${type}`, type, data: { sessionID: SESSION, ...data } });
+  send("session.text.started", { assistantMessageID: "msg_live", ordinal: 0 });
+  send("session.text.delta", { assistantMessageID: "msg_live", ordinal: 0, delta: "streamed so far" });
+  const row = adapter.sessionMessages(SESSION).find((message) => message.id === "msg_live");
+  assert.equal(row?.parts.find((part) => part.kind === "text")?.text, "streamed so far");
+});
+
+test("shell events update the owning assistant message instead of creating phantom rows", () => {
+  const events: ChatV2Event[] = [];
+  const adapter = new V2EventAdapter({ emit: (event) => events.push(event), now: () => 1_000 });
+  const send = (type: string, data: Record<string, unknown>) =>
+    adapter.handleRaw(PROJECT, { id: `evt_${events.length}_${type}`, type, data: { sessionID: SESSION, ...data } });
+  send("session.step.started", { assistantMessageID: "msg_shell", agent: "build" });
+  send("session.tool.input.started", { assistantMessageID: "msg_shell", id: "call_shell", name: "shell" });
+  send("session.tool.input.ended", { assistantMessageID: "msg_shell", id: "call_shell", text: "{\"command\":\"ls\"}" });
+  send("session.tool.called", { assistantMessageID: "msg_shell", id: "call_shell", input: { command: "ls" } });
+  send("shell.created", { info: { id: "sh_1", command: "ls", cwd: "/tmp", metadata: { callID: "call_shell" } } });
+  adapter.handleRaw(PROJECT, { id: "evt_shell_exit", type: "shell.exited", data: { id: "sh_1", exit: 0, status: "exited" } });
+
+  const partEvents = events.filter((event): event is Extract<ChatV2Event, { type: "part-upsert" }> => event.type === "part-upsert");
+  assert.ok(partEvents.length > 0);
+  assert.ok(partEvents.every((event) => event.messageId === "msg_shell"), "no part event may be keyed by the tool call id");
+  assert.deepEqual(adapter.sessionMessages(SESSION).map((message) => message.id), ["msg_shell"]);
+  const tool = adapter.sessionMessages(SESSION)[0].parts.find((part) => part.id === "call_shell");
+  assert.equal(tool?.toolState, "completed");
+});

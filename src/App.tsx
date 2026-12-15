@@ -62,6 +62,25 @@ function activeSession(project: Project | null) {
   return project?.sessions.find((session) => session.id === project.activeSessionId) ?? null;
 }
 
+/**
+ * Read an image from the OS clipboard through Chromium (`navigator.clipboard.read()`), which
+ * decodes browser "Copy image" formats reliably. Must be called from a user gesture; returns
+ * null when the clipboard has no image (files/text are handled by the main process).
+ */
+async function readClipboardImage(): Promise<{ bytes: Uint8Array; mime: string } | null> {
+  if (typeof navigator === "undefined" || !navigator.clipboard?.read) return null;
+  const items = await navigator.clipboard.read();
+  for (const item of items) {
+    const type = item.types.find((candidate) => candidate.startsWith("image/"));
+    if (!type) continue;
+    const blob = await item.getType(type);
+    if (!blob || typeof blob.arrayBuffer !== "function") continue;
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (bytes.byteLength) return { bytes, mime: type };
+  }
+  return null;
+}
+
 function sessionReadKey(projectName: string, sessionId: string) {
   return JSON.stringify([projectName, sessionId]);
 }
@@ -1114,7 +1133,19 @@ export default function App() {
         await window.opencode.transferFile(project.name, fileClipboard.path, directory, fileClipboard.mode === "cut");
         if (fileClipboard.mode === "cut") setFileClipboard(null);
       } else {
-        await window.opencode.pasteClipboard(project.name, directory);
+        // Images go through the renderer's Chromium clipboard first (the reliable path for
+        // "Copy image" in a browser); files and text are handled by the main process.
+        let handled = false;
+        try {
+          const image = await readClipboardImage();
+          if (image) {
+            await window.opencode.pasteImage(project.name, directory, image.bytes, image.mime);
+            handled = true;
+          }
+        } catch {
+          /* no clipboard permission or no image — fall back to the main-process paste */
+        }
+        if (!handled) await window.opencode.pasteClipboard(project.name, directory);
       }
       await refreshFileTree();
     });

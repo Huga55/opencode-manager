@@ -5,6 +5,7 @@ import type {
   ChatV2SessionState,
   ChatV2Snapshot,
 } from "./types";
+import { mergeMessageParts, preferredMessageStatus } from "./partMerge";
 
 /**
  * Chat v2 renderer store.
@@ -139,41 +140,52 @@ export function mergeV2Snapshot(current: ChatV2Snapshot | undefined, snapshot: C
   const messages = snapshot.messages.map((message) => {
     const live = current.messages.find((item) => item.id === message.id);
     if (!live) return message;
-    const parts = [...message.parts];
-    for (const part of live.parts || []) {
-      const index = parts.findIndex((item) => item.id === part.id);
-      if (index < 0) parts.push(part);
-      else parts[index] = { ...parts[index], ...definedFields(part) };
-    }
-    return { ...message, ...definedFields(live), parts };
+    // Monotonic merge: whichever side saw more streamed text (longer prefix-consistent value)
+    // wins, and statuses only move forward. A stalled live stream can therefore never truncate a
+    // full snapshot answer or revive a finished tool's spinner — and a slow old snapshot cannot
+    // shorten a fresher live stream either.
+    return {
+      ...message,
+      ...definedFields(live),
+      status: preferredMessageStatus(live.status, message.status),
+      createdAt: message.createdAt ?? live.createdAt,
+      updatedAt: Math.max(message.updatedAt ?? 0, live.updatedAt ?? 0) || undefined,
+      // In the renderer store the live copy is usually ahead of a cache snapshot; on a genuine
+      // divergence (rare) keep live. A server snapshot's longer prefix still wins, so a stalled
+      // stream cannot truncate it.
+      parts: mergeMessageParts(message.parts, live.parts || [], true),
+    };
   });
   for (const message of current.messages) {
     if (!messages.some((item) => item.id === message.id)) messages.push(message);
   }
 
-  // Cache snapshots do not contain the turn summary. A snapshot arriving after live completion
-  // must not erase the "Agent time" line that the live event already established.
-  // `stale` is a placeholder ("refreshing…"), never a live run state: an authoritative snapshot
-  // must be able to clear it even when it carries fewer messages (e.g. a session that had to be
-  // recreated in OpenCode, where the local history stays on screen).
-  const active = liveHasActivity(current) && current.state.status !== "stale";
-  const currentRunActive = current.state.status === "running" || current.state.status === "starting" || current.state.status === "waiting";
-  const lastTurn = snapshot.state.lastTurn ?? (currentRunActive ? undefined : current.state.lastTurn);
-  const baseState = active
-    ? { ...snapshot.state, status: current.state.status, error: current.state.error, pendingPermissions: current.state.pendingPermissions, pendingQuestions: current.state.pendingQuestions, model: current.state.model ?? snapshot.state.model }
-    : snapshot.state;
+  // Cache snapshots do not contain the turn summary, and an old HTTP snapshot may have been built
+  // before live events. Run-status rules:
+  //  - `stale` is only a placeholder, never overwritten by either side's stale value;
+  //  - a terminal status (completed/failed/cancelled) is never downgraded to running by an older
+  //    snapshot, while a newer terminal snapshot clears a stuck live `running`;
+  //  - non-terminal pending UI state (permissions/questions) survives from the live side.
+  const TERMINAL = new Set(["completed", "failed", "cancelled"]);
+  let status = snapshot.state.status;
+  if (current.state.status === "stale" && snapshot.state.status !== "stale") status = snapshot.state.status;
+  else if (snapshot.state.status === "stale") status = current.state.status;
+  else if (TERMINAL.has(current.state.status)) status = current.state.status;
+  else if (TERMINAL.has(snapshot.state.status)) status = snapshot.state.status;
+  const statusFromCurrent = status === current.state.status;
+  const lastTurn = snapshot.state.lastTurn ?? (TERMINAL.has(status) ? current.state.lastTurn : undefined);
   return {
     ...snapshot,
     messages: sortMessages(messages),
-    // Live events are newer than a HTTP snapshot that may have been built before they were
-    // applied. Once live state has real content (or a non-idle status), it owns the run status;
-    // the snapshot only fills in session metadata. This is what stops a slow history fetch from
-    // resurrecting "running" after the turn already completed.
-    state: { ...baseState, lastTurn },
+    state: {
+      ...snapshot.state,
+      status,
+      error: statusFromCurrent ? (current.state.error ?? snapshot.state.error) : (snapshot.state.error ?? current.state.error),
+      pendingPermissions: current.state.pendingPermissions.length ? current.state.pendingPermissions : snapshot.state.pendingPermissions,
+      pendingQuestions: current.state.pendingQuestions.length ? current.state.pendingQuestions : snapshot.state.pendingQuestions,
+      model: current.state.model ?? snapshot.state.model,
+      lastTurn,
+    },
     session: snapshot.session ? { ...snapshot.session, ...definedFields({ title: current.session?.title ?? snapshot.session.title, updatedAt: Math.max(current.session?.updatedAt ?? 0, snapshot.session.updatedAt ?? 0) || undefined }) } : current.session,
   };
-}
-
-function liveHasActivity(snapshot: ChatV2Snapshot): boolean {
-  return snapshot.state.status !== "idle" || snapshot.messages.length > 0;
 }

@@ -88,6 +88,15 @@ test("renderer store: instant user row, no error flash, terminal status stays te
     const text = assistant[0].parts.filter((part) => part.kind === "text").map((part) => part.text).join("");
     assert.match(text, /PONG/);
 
+    // The phone sync snapshot reads the adapter's message rows (`cachedSession`), not the desktop
+    // store: they must carry the streamed answer as well.
+    const mobileRows = manager.cachedSession(PROJECT, ocSession)?.messages ?? [];
+    const mobileText = mobileRows
+      .filter((message) => message.role === "assistant")
+      .flatMap((message) => message.parts.filter((part) => part.kind === "text").map((part) => part.text ?? ""))
+      .join("");
+    assert.match(mobileText, /PONG/, "adapter rows used by phone sync contain the live answer");
+
     // No duplicate rows and stable part ids (the store is keyed by OpenCode identifiers).
     assert.equal(new Set((store?.messages ?? []).map((message) => message.id)).size, store?.messages.length);
     assert.equal(new Set(assistant[0].parts.map((part) => part.id)).size, assistant[0].parts.length);
