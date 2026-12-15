@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { ChatV2Manager, isMissingSessionMessage, isV2SessionMissingError, type V2Event, type V2RuntimeStatus } from "./chatv2";
-import { type ChatV2Snapshot } from "../src/types";
+import { type ChatV2SessionState, type ChatV2Snapshot } from "../src/types";
 import { DesktopSyncServer, type SyncCommand, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus } from "./sync";
 import { mapV2MessagesToSync, v2RunStatusToSync, V2PartRouter } from "./sync-v2";
 import { buildRestoredContextPrompt } from "./chatv2-events";
@@ -90,6 +90,14 @@ export function setSessionV2Id(session: StoredSession, sandbox: boolean, id: str
 
 function isRunningStatus(status: string | undefined): boolean {
   return status === "starting" || status === "running" || status === "waiting" || status === "needs-input";
+}
+
+/** OpenCode finishes the parent turn while a background subagent is still running. */
+function effectiveV2Status(state: ChatV2SessionState): ChatV2SessionState["status"] {
+  if (state.status === "running" || state.status === "starting" || state.status === "waiting" || state.status === "needs-input") return state.status;
+  return state.subagents?.some((subagent) => subagent.status === "running" || subagent.status === "waiting")
+    ? "running"
+    : state.status;
 }
 
 type V2Target = { projectName: string; sessionId: string };
@@ -370,7 +378,8 @@ export class OpenCodeHost extends EventEmitter {
         this.v2ForwardQueue = this.v2ForwardQueue
           .then(async () => {
             const target = await this.resolveLocalSession(event.projectName, event.sessionId);
-            let mapped = target ? this.mapV2EventToLocalIds(event, target) : event;
+            const subagent = !target && Boolean(this.chatV2?.isSubagentSession(event.projectName, event.sessionId));
+            let mapped: V2Event = target ? this.mapV2EventToLocalIds(event, target) : (subagent ? { ...event, subagent: true } : event);
             if (target) {
               const appTitle = this.sessionTitles.get(`${target.projectName}::${target.sessionId}`);
               if (appTitle) mapped = this.withSessionTitle(mapped, appTitle);
@@ -380,7 +389,7 @@ export class OpenCodeHost extends EventEmitter {
                 await this.recordSessionActivity(target.projectName, target.sessionId);
               }
               this.publishV2EventToSync(mapped);
-            } else {
+            } else if (!subagent) {
               this.publishUnmappedNotificationEvent(event);
             }
             this.emit("v2-event", mapped);
@@ -418,7 +427,7 @@ export class OpenCodeHost extends EventEmitter {
       return {
         messages: mapV2MessagesToSync(cached.messages),
         historyReady,
-        status: cached.state.status,
+        status: effectiveV2Status(cached.state),
         ...(cached.state.lastTurn ? { lastTurn: cached.state.lastTurn } : {}),
         ...(cached.state.model ? { model: cached.state.model } : {}),
         ...(cached.state.pendingQuestions.length ? { pendingQuestions: cached.state.pendingQuestions as SyncQuestion[] } : {}),
@@ -526,7 +535,7 @@ export class OpenCodeHost extends EventEmitter {
       case "snapshot":
         return;
       case "session": {
-        const status = v2RunStatusToSync(event.state.status);
+        const status = v2RunStatusToSync(effectiveV2Status(event.state));
         const message = { ...base, status, sessionStatus: status };
         if (status === "running") server.publish(message);
         else server.publishNotification(message);

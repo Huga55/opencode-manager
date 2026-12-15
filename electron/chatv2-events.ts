@@ -9,6 +9,8 @@ import type {
   ChatV2QuestionRequest,
   ChatV2RunStatus,
   ChatV2SessionState,
+  ChatV2Subagent,
+  ChatV2SubagentStatus,
   ChatV2TurnOutcome,
 } from "../src/types";
 import { mergePart } from "../src/partMerge";
@@ -245,6 +247,29 @@ export function preferredStatus(existing: ChatV2MessageStatus | undefined, incom
   return MESSAGE_STATUS_RANK[incoming] >= MESSAGE_STATUS_RANK[existing] ? incoming : existing;
 }
 
+type SubagentMeta = {
+  parentSessionId: string;
+  agent?: string;
+  description?: string;
+  title?: string;
+  status: ChatV2SubagentStatus;
+  startedAt?: number;
+  updatedAt?: number;
+  completedAt?: number;
+};
+
+function subagentStatusFromRun(status: ChatV2RunStatus): ChatV2SubagentStatus {
+  if (status === "completed") return "completed";
+  if (status === "failed") return "failed";
+  if (status === "cancelled") return "cancelled";
+  if (status === "waiting" || status === "needs-input" || status === "stale") return "waiting";
+  return "running";
+}
+
+function isTerminalSubagentStatus(status: ChatV2SubagentStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
 export class V2EventAdapter {
   private states = new Map<string, ChatV2SessionState>();
   private parts = new Map<string, ChatV2Part>();
@@ -255,6 +280,10 @@ export class V2EventAdapter {
   private executing = new Set<string>();
   /** Earliest server timestamp of the current user turn, per session. */
   private turnStarts = new Map<string, number>();
+  /** OpenCode child sessions (created by the `subagent` tool), keyed by `<project>::<childSessionID>`. */
+  private subagents = new Map<string, SubagentMeta>();
+  /** Parent session key `<project>::<parentSessionID>` -> direct child session ids. */
+  private subagentChildren = new Map<string, Set<string>>();
   private seenEvents = new Set<string>();
   private unhandled = new Set<string>();
   private shells = new Map<string, ShellRef>();
@@ -305,9 +334,168 @@ export class V2EventAdapter {
     const state = this.state(projectName, sessionId);
     return {
       ...state,
+      subagents: this.subagentsFor(projectName, sessionId),
       pendingPermissions: [...state.pendingPermissions],
       pendingQuestions: [...state.pendingQuestions],
     };
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Background subagents (OpenCode child sessions)
+  // ---------------------------------------------------------------------------------------
+
+  /**
+   * Register an OpenCode child session as a subagent of `parentSessionId`.
+   *
+   * OpenCode v2 runs the `subagent` tool in the background: the tool call returns immediately
+   * with the child session id and the parent execution finishes, while the child keeps spending
+   * tokens and emitting its own SSE events. The parent must therefore keep exposing the child's
+   * status instead of looking idle/completed.
+   */
+  registerSubagent(
+    projectName: string,
+    parentSessionId: string,
+    childSessionId: string,
+    info?: {
+      agent?: string;
+      description?: string;
+      title?: string;
+      status?: ChatV2SubagentStatus;
+      startedAt?: number;
+      updatedAt?: number;
+      completedAt?: number;
+    },
+    notify = true,
+  ): void {
+    if (!parentSessionId || !childSessionId || parentSessionId === childSessionId) return;
+    const childKey = this.sessionKey(projectName, childSessionId);
+    const existing = this.subagents.get(childKey);
+    const now = this.now();
+    const status = info?.status ?? existing?.status ?? "running";
+    const meta: SubagentMeta = {
+      ...existing,
+      parentSessionId,
+      ...(info?.agent !== undefined ? { agent: info.agent } : {}),
+      ...(info?.description !== undefined ? { description: info.description } : {}),
+      ...(info?.title !== undefined ? { title: info.title } : {}),
+      status,
+      ...(info?.startedAt !== undefined ? { startedAt: existing?.startedAt ?? info.startedAt } : {}),
+      ...(info?.updatedAt !== undefined ? { updatedAt: Math.max(existing?.updatedAt ?? 0, info.updatedAt) } : { updatedAt: existing?.updatedAt ?? now }),
+      ...(isTerminalSubagentStatus(status) ? { completedAt: info?.completedAt ?? existing?.completedAt ?? now } : { completedAt: undefined }),
+    };
+    if (meta.startedAt === undefined) meta.startedAt = now;
+    if (meta.completedAt === undefined) delete meta.completedAt;
+    this.subagents.set(childKey, meta);
+    let children = this.subagentChildren.get(this.sessionKey(projectName, parentSessionId));
+    if (!children) {
+      children = new Set<string>();
+      this.subagentChildren.set(this.sessionKey(projectName, parentSessionId), children);
+    }
+    children.add(childSessionId);
+
+    const childState = this.state(projectName, childSessionId);
+    if (info?.title) childState.title = info.title;
+    if (info?.updatedAt) childState.updatedAt = Math.max(childState.updatedAt ?? 0, info.updatedAt);
+    if (info?.status) childState.status = info.status === "completed" ? "completed" : info.status === "failed" ? "failed" : info.status === "cancelled" ? "cancelled" : info.status === "waiting" ? "needs-input" : "running";
+
+    if (notify) this.notifySubagentParent(projectName, childSessionId);
+  }
+
+  /** Raw child session ids owned by `parentSessionId` (used to interrupt them with the parent). */
+  subagentSessionIds(projectName: string, parentSessionId: string, activeOnly = false): string[] {
+    const children = this.subagentChildren.get(this.sessionKey(projectName, parentSessionId));
+    if (!children) return [];
+    const ids = [...children];
+    if (!activeOnly) return ids;
+    return ids.filter((childId) => {
+      const meta = this.subagents.get(this.sessionKey(projectName, childId));
+      return meta?.status === "running" || meta?.status === "waiting";
+    });
+  }
+
+  isSubagentSession(projectName: string, sessionId: string): boolean {
+    return this.subagents.has(this.sessionKey(projectName, sessionId));
+  }
+
+  subagentsFor(projectName: string, parentSessionId: string): ChatV2Subagent[] {
+    const children = this.subagentChildren.get(this.sessionKey(projectName, parentSessionId));
+    if (!children?.size) return [];
+    const list: ChatV2Subagent[] = [];
+    for (const sessionId of children) {
+      const key = this.sessionKey(projectName, sessionId);
+      const meta = this.subagents.get(key);
+      if (!meta) continue;
+      const childState = this.states.get(key);
+      list.push({
+        sessionId,
+        parentSessionId: meta.parentSessionId,
+        ...(meta.agent ? { agent: meta.agent } : {}),
+        ...(meta.description ? { description: meta.description } : {}),
+        ...(meta.title ? { title: meta.title } : {}),
+        status: meta.status,
+        ...(meta.startedAt !== undefined ? { startedAt: meta.startedAt } : {}),
+        ...(meta.updatedAt !== undefined || childState?.updatedAt !== undefined
+          ? { updatedAt: Math.max(meta.updatedAt ?? 0, childState?.updatedAt ?? 0) }
+          : {}),
+        ...(meta.completedAt !== undefined ? { completedAt: meta.completedAt } : {}),
+      });
+    }
+    return list.sort((left, right) => (left.startedAt ?? 0) - (right.startedAt ?? 0) || left.sessionId.localeCompare(right.sessionId));
+  }
+
+  private syncSubagentStatus(projectName: string, sessionId: string): void {
+    const key = this.sessionKey(projectName, sessionId);
+    const meta = this.subagents.get(key);
+    if (!meta) return;
+    const childState = this.state(projectName, sessionId);
+    const next = subagentStatusFromRun(childState.status);
+    if (meta.status !== next) {
+      meta.status = next;
+      if (isTerminalSubagentStatus(next)) meta.completedAt = this.now();
+      else delete meta.completedAt;
+    }
+    meta.updatedAt = this.now();
+    this.notifySubagentParent(projectName, sessionId);
+  }
+
+  private notifySubagentParent(projectName: string, sessionId: string): void {
+    const meta = this.subagents.get(this.sessionKey(projectName, sessionId));
+    if (!meta) return;
+    if (!this.states.has(this.sessionKey(projectName, meta.parentSessionId))) return;
+    this.emit({
+      type: "session",
+      projectName,
+      sessionId: meta.parentSessionId,
+      state: this.stateSnapshot(projectName, meta.parentSessionId),
+    });
+  }
+
+  private registerSubagentFromTool(
+    projectName: string,
+    sessionId: string,
+    callId: string,
+    metadata: Json | null,
+  ): void {
+    const childId = str(metadata?.sessionID);
+    if (!childId) return;
+    const part = this.parts.get(this.partKey(projectName, sessionId, callId));
+    const name = (part?.toolName ?? "").toLowerCase();
+    if (name !== "subagent" && name !== "task") return;
+    let agent: string | undefined;
+    let description: string | undefined;
+    if (part?.input) {
+      try {
+        const parsed = asObj(JSON.parse(part.input));
+        agent = str(parsed?.agent) ?? str(parsed?.subagent_type);
+        description = str(parsed?.description);
+      } catch { /* input is still streaming or not JSON */ }
+    }
+    this.registerSubagent(projectName, sessionId, childId, {
+      ...(agent ? { agent } : {}),
+      ...(description ? { description } : {}),
+      status: "running",
+      startedAt: this.now(),
+    });
   }
 
   /**
@@ -338,6 +526,7 @@ export class V2EventAdapter {
     state.error = nextError;
     this.finalizeMessages(projectName, sessionId, next);
     this.emit({ type: "session", projectName, sessionId, state: this.stateSnapshot(projectName, sessionId) });
+    this.syncSubagentStatus(projectName, sessionId);
   }
 
   /**
@@ -403,6 +592,12 @@ export class V2EventAdapter {
     const state = this.state(projectName, sessionId);
     if (title) state.title = title;
     if (updatedAt) state.updatedAt = updatedAt;
+    const meta = this.subagents.get(this.sessionKey(projectName, sessionId));
+    if (meta && title && meta.title !== title) {
+      meta.title = title;
+      meta.updatedAt = this.now();
+      this.notifySubagentParent(projectName, sessionId);
+    }
   }
 
   setActiveMessage(projectName: string, sessionId: string, messageId?: string) {
@@ -735,8 +930,18 @@ export class V2EventAdapter {
       const title = str(payload.title) ?? str(info?.title);
       const updatedAt = num(payload.time) ?? num(asObj(info?.time)?.updated);
       this.setTitle(projectName, sessionId, title, updatedAt);
-      this.setModel(projectName, sessionId, mapModelRef(info?.model), false);
+      this.setModel(projectName, sessionId, mapModelRef(info?.model) ?? mapModelRef(payload.model), false);
       this.emit({ type: "session", projectName, sessionId, state: this.stateSnapshot(projectName, sessionId) });
+      const parentID = str(payload.parentID) ?? str(info?.parentID);
+      if (type === "session.created" && parentID) {
+        this.registerSubagent(projectName, parentID, sessionId, {
+          ...(str(payload.agent) || str(info?.agent) ? { agent: str(payload.agent) ?? str(info?.agent) } : {}),
+          ...(title ? { title } : {}),
+          status: "running",
+          startedAt: num(obj.created),
+          updatedAt,
+        });
+      }
       return;
     }
     // The TUI also switches the model per session; mirror it so the UI never shows a stale one.
@@ -941,6 +1146,7 @@ export class V2EventAdapter {
           ...(metadata ?? {}),
         },
       });
+      this.registerSubagentFromTool(projectName, sessionId, callId, metadata);
       return;
     }
     if (type === "session.tool.success" || type === "session.tool.failed") {
@@ -959,6 +1165,7 @@ export class V2EventAdapter {
         error: ok ? undefined : (str(asObj(payload.error)?.message) ?? short(payload.error)),
         metadata: metadata ? { ...metadata } : undefined,
       });
+      if (ok) this.registerSubagentFromTool(projectName, sessionId, callId, metadata);
       return;
     }
     if (type === "session.tool.durable") {
@@ -1085,6 +1292,7 @@ export class V2EventAdapter {
       state.status = "needs-input";
       this.emit({ type: "permission", projectName, sessionId, request });
       this.emit({ type: "session", projectName, sessionId, state: this.stateSnapshot(projectName, sessionId) });
+      this.syncSubagentStatus(projectName, sessionId);
       return;
     }
     if (type === "permission.replied" || type === "permission.rejected") {
@@ -1110,6 +1318,7 @@ export class V2EventAdapter {
       state.status = "needs-input";
       this.emit({ type: "question", projectName, sessionId, request });
       this.emit({ type: "session", projectName, sessionId, state: this.stateSnapshot(projectName, sessionId) });
+      this.syncSubagentStatus(projectName, sessionId);
       return;
     }
     if (type === "form.replied" || type === "form.cancelled" || type === "form.canceled") {
@@ -1163,6 +1372,7 @@ export class V2EventAdapter {
     }
     this.emit({ type: "permission-resolved", projectName, sessionId, requestId });
     this.emit({ type: "session", projectName, sessionId, state: this.stateSnapshot(projectName, sessionId) });
+    this.syncSubagentStatus(projectName, sessionId);
   }
 
   resolveQuestion(projectName: string, sessionId: string, questionId: string) {
@@ -1173,6 +1383,7 @@ export class V2EventAdapter {
     }
     this.emit({ type: "question-resolved", projectName, sessionId, requestId: questionId });
     this.emit({ type: "session", projectName, sessionId, state: this.stateSnapshot(projectName, sessionId) });
+    this.syncSubagentStatus(projectName, sessionId);
   }
 
   replacePendingQuestions(projectName: string, sessionId: string, questions: ChatV2QuestionRequest[]) {
@@ -1196,6 +1407,16 @@ export class V2EventAdapter {
     for (const [key, part] of this.parts) if (key.startsWith(`${sessionKey}::`)) this.parts.delete(key);
     for (const [key, message] of this.messages) if (message.sessionId === sessionId) this.messages.delete(key);
     for (const [key, message] of this.localEcho) if (message.sessionId === sessionId) this.localEcho.delete(key);
+    for (const childId of this.subagentChildren.get(sessionKey) ?? []) {
+      this.subagents.delete(this.sessionKey(projectName, childId));
+      this.subagentChildren.delete(this.sessionKey(projectName, childId));
+    }
+    this.subagentChildren.delete(sessionKey);
+    const self = this.subagents.get(sessionKey);
+    if (self) {
+      this.subagentChildren.get(this.sessionKey(projectName, self.parentSessionId))?.delete(sessionId);
+      this.subagents.delete(sessionKey);
+    }
     this.executing.delete(sessionKey);
     this.turnStarts.delete(sessionKey);
     this.states.delete(sessionKey);

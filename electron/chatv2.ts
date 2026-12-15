@@ -11,6 +11,7 @@ import type {
   ChatV2RunStatus,
   ChatV2SessionState,
   ChatV2Snapshot,
+  ChatV2SubagentStatus,
 } from "../src/types";
 import {
   V2EventAdapter,
@@ -1523,6 +1524,26 @@ export class ChatV2Manager extends EventEmitter {
   }
 
 
+  /**
+   * Direct child sessions of a session (OpenCode's `subagent` tool creates a child session that runs
+   * in the background). Fetched on every parent snapshot so a reopened chat still knows which
+   * background agents are running and which already finished.
+   */
+  private async fetchChildSessions(server: ServerHandle, sessionId: string): Promise<Json[]> {
+    try {
+      const query = new URLSearchParams();
+      query.set("parentID", sessionId);
+      query.set("limit", "100");
+      query.set("order", "asc");
+      const { res, json } = await this.apiFetch(server, `${server.url}/api/session?${query.toString()}`, { method: "GET", headers: this.authHeaders(server) }, 15000);
+      if (!res.ok) return [];
+      return arr(asObj(json)?.data).map(asObj).filter((item): item is Json => Boolean(item));
+    } catch (error) {
+      this.log(`child session probe failed sessionId=${sessionId}: ${this.errMsg(error)}`);
+      return [];
+    }
+  }
+
   /** Session id → server `time.updated`, used to detect changes made while SSE was down. */
   private async fetchSessionList(server: ServerHandle): Promise<Map<string, number> | null> {
     try {
@@ -1559,6 +1580,16 @@ export class ChatV2Manager extends EventEmitter {
     const messages = this.adapter.sessionMessages(sessionId);
     if (!messages.length) return undefined;
     return { messages, state: this.adapter.stateSnapshot(projectName, sessionId) };
+  }
+
+  /** True when the OpenCode session id belongs to a subagent child session. */
+  isSubagentSession(projectName: string, sessionId: string): boolean {
+    return this.adapter.isSubagentSession(projectName, sessionId);
+  }
+
+  /** Direct child session ids of a parent session (used by Stop to cancel active subagents too). */
+  subagentSessionIds(projectName: string, sessionId: string, activeOnly = false): string[] {
+    return this.adapter.subagentSessionIds(projectName, sessionId, activeOnly);
   }
 
   /**
@@ -1749,7 +1780,40 @@ export class ChatV2Manager extends EventEmitter {
     // exists". `/api/session/active` is the live signal; `outcome` is the terminal outcome.
     // `time.busy > time.idle` is NOT reliable: OpenCode only updates `time.idle` for some runs,
     // so an old completed session can keep busy > idle forever.
-    const active = await this.fetchActiveSessions(server);
+    const [active, childSessions] = await Promise.all([this.fetchActiveSessions(server), this.fetchChildSessions(server, sessionId)]);
+    for (const child of childSessions) {
+      const childId = str(child.id);
+      const parentId = str(child.parentID) ?? sessionId;
+      if (!childId || childId === sessionId) continue;
+      const childTime = asObj(child.time);
+      const outcome = str(child.outcome);
+      const existingStatus = this.adapter.state(projectName, childId).status;
+      const status: ChatV2SubagentStatus = active?.has(childId)
+        ? "running"
+        : outcome === "failed"
+          ? "failed"
+          : outcome === "interrupted"
+            ? "cancelled"
+            : outcome === "succeeded"
+              ? "completed"
+              : num(childTime?.idle) !== undefined
+                ? "completed"
+                : existingStatus === "running" || existingStatus === "starting"
+                  ? "running"
+                  : existingStatus === "needs-input" || existingStatus === "waiting"
+                    ? "waiting"
+                    : "completed";
+      this.adapter.registerSubagent(projectName, parentId, childId, {
+        ...(str(child.agent) ? { agent: str(child.agent) } : {}),
+        ...(str(child.title) ? { title: str(child.title) } : {}),
+        status,
+        ...(num(childTime?.created) !== undefined ? { startedAt: num(childTime?.created) } : {}),
+        ...(num(childTime?.updated) !== undefined ? { updatedAt: num(childTime?.updated) } : {}),
+        ...(num(childTime?.idle) !== undefined ? { completedAt: num(childTime?.idle) } : {}),
+      }, false);
+      // Let reconnect/mark-stale logic include active background children as well.
+      server.sessions.add(childId);
+    }
     // A chat whose OpenCode session had to be recreated (transcript import unavailable) still
     // owns its locally cached rows: keep them in front of the new server history, for the desktop
     // timeline, the phone sync and the disk cache alike.
@@ -2024,6 +2088,16 @@ export class ChatV2Manager extends EventEmitter {
       const { res, bodyText } = await this.apiFetch(server, url, { method: "POST", headers: this.authHeaders(server) }, 10000);
       if (!res.ok && res.status !== 404) {
         throw new Error(`HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 300)}` : ""}`);
+      }
+      // The orchestrator's Stop button must also stop background subagents; otherwise they keep
+      // consuming tokens after the parent session is interrupted.
+      for (const childId of this.adapter.subagentSessionIds(projectName, sessionId, true)) {
+        const childUrl = `${server.url}/api/session/${encodeURIComponent(childId)}/interrupt`;
+        try {
+          await this.apiFetch(server, childUrl, { method: "POST", headers: this.authHeaders(server) }, 10000);
+        } catch (error) {
+          this.log(`interrupt subagent failed sessionId=${childId}: ${this.errMsg(error)}`);
+        }
       }
       const status = this.adapter.state(projectName, sessionId).status;
       if (status === "running" || status === "starting" || status === "waiting") {

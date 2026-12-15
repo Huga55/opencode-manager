@@ -40,7 +40,7 @@ import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate
 import { applyV2Event, mergeV2Snapshot, v2Key as chatV2Key } from "./chatV2Store";
 import { buildV2Sections, formatDurationMs } from "./chatV2Feed";
 import { mergeSessionUpdatedAt, sortSessionsByActivity } from "./sessionOrder";
-import { V2ActivityBlock, V2FeedMessage } from "./chatV2View";
+import { V2ActivityBlock, V2FeedMessage, V2SubagentCard } from "./chatV2View";
 import { ModelPicker } from "./modelPicker";
 import QRCode from "qrcode";
 
@@ -254,8 +254,11 @@ export default function App() {
       return next;
     });
   }, []);
+  // OpenCode runs subagents in background child sessions: the parent execution can already be
+  // `completed` while the child keeps working and spending tokens.
+  const hasRunningSubagents = Boolean(v2SessionState?.subagents?.some((subagent) => subagent.status === "running" || subagent.status === "waiting"));
   // A run is "active" while the prompt request itself is in flight or OpenCode reports progress.
-  const v2RunActive = v2Busy || v2SessionState?.status === "running" || v2SessionState?.status === "starting" || v2SessionState?.status === "waiting";
+  const v2RunActive = v2Busy || hasRunningSubagents || v2SessionState?.status === "running" || v2SessionState?.status === "starting" || v2SessionState?.status === "waiting";
   const t = (key: TranslationKey, values?: Record<string, string | number>) => translate(language, key, values);
 
   useEffect(() => {
@@ -425,25 +428,25 @@ export default function App() {
         && document.hasFocus();
       // A user message or a finished assistant run that arrives while the chat is not visible
       // is unread. Read state is shared with the phone through the host.
-      if (event.type === "message-upsert" && event.message?.role === "user") {
+      if (!event.subagent && event.type === "message-upsert" && event.message?.role === "user") {
         if (visible) markSessionRead(event.projectName, event.sessionId);
         else markSessionUnread(event.projectName, event.sessionId);
-      } else if (
+      } else if (!event.subagent && (
         (event.type === "session" && ["completed", "failed", "cancelled"].includes(event.state?.status ?? "")) ||
         event.type === "question" ||
         event.type === "permission"
-      ) {
+      )) {
         if (visible) markSessionRead(event.projectName, event.sessionId);
         else markSessionUnread(event.projectName, event.sessionId);
       }
       // Mirror session metadata (title/updatedAt) into the sidebar list.
-      const title: string | undefined = event.type === "snapshot" ? event.snapshot?.session?.title
+      const title: string | undefined = event.subagent ? undefined : event.type === "snapshot" ? event.snapshot?.session?.title
         : event.type === "session" ? event.state?.title
           : undefined;
-      const updatedAt: number | undefined = event.type === "snapshot" ? event.snapshot?.session?.updatedAt
+      const updatedAt: number | undefined = event.subagent ? undefined : event.type === "snapshot" ? event.snapshot?.session?.updatedAt
         : event.type === "session" ? event.state?.updatedAt
           : undefined;
-      if (title || updatedAt) {
+      if ((title || updatedAt) && !event.subagent) {
         setState((cur) => {
           if (!cur) return cur;
           return { ...cur, projects: cur.projects.map((p) => p.name !== event.projectName ? p : ({
@@ -2150,6 +2153,18 @@ export default function App() {
                     ))}
                   </section>
                 ))}
+                {v2SessionState?.subagents?.length ? (
+                  <div className="v2-subagents">
+                    {v2SessionState.subagents.map((subagent) => (
+                      <V2SubagentCard
+                        key={subagent.sessionId}
+                        subagent={subagent}
+                        snapshot={project ? v2Snapshots[`${project.name}::${subagent.sessionId}`] : undefined}
+                        language={language}
+                      />
+                    ))}
+                  </div>
+                ) : null}
                 {sendingBubble && (
                   <article className="message user v2-message pending">
                     <div className="message-avatar">Y</div>
@@ -2242,7 +2257,7 @@ export default function App() {
                     ))}
                   </div>
                 ) : null}
-                {v2SessionState?.lastTurn && v2SessionState.lastTurn.outcome !== "failed" && (
+                {v2SessionState?.lastTurn && v2SessionState.lastTurn.outcome !== "failed" && !hasRunningSubagents && (
                   <div className={`v2-turn-summary ${v2SessionState.lastTurn.outcome}`}>
                     {t(
                       v2SessionState.lastTurn.outcome === "completed"
@@ -2250,6 +2265,11 @@ export default function App() {
                         : "turnCancelledAfter",
                       { duration: formatDurationMs(v2SessionState.lastTurn.durationMs) },
                     )}
+                  </div>
+                )}
+                {hasRunningSubagents && !["running", "starting", "waiting", "needs-input", "stale"].includes(v2SessionState?.status ?? "") && (
+                  <div className="v2-session-status running">
+                    <LoaderCircle className="spin" size={12} /> {language === "ru" ? "Фоновые субагенты работают" : "Background subagents are working"}
                   </div>
                 )}
                 {v2SessionState?.status && ["running", "starting", "waiting", "needs-input", "stale"].includes(v2SessionState.status) && (

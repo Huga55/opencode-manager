@@ -511,6 +511,63 @@ test("live parts are visible through sessionMessages before any snapshot", () =>
   assert.equal(row?.parts.find((part) => part.kind === "text")?.text, "streamed so far");
 });
 
+test("background subagent child stays visible on the parent after the parent turn completes", () => {
+  const events: ChatV2Event[] = [];
+  let now = 500;
+  const adapter = new V2EventAdapter({ emit: (event) => events.push(event), now: () => ++now });
+  const parent = "ses_parent";
+  const child = "ses_child";
+  const send = (type: string, data: Record<string, unknown>, sessionID = parent) =>
+    adapter.handleRaw(PROJECT, { id: `evt_${events.length}_${type}_${sessionID}`, type, created: now, data: { sessionID, ...data } });
+
+  send("session.execution.started", {});
+  send("session.tool.input.started", { assistantMessageID: "msg_p", id: "call_sub", name: "subagent" });
+  send("session.tool.input.ended", { assistantMessageID: "msg_p", id: "call_sub", text: "{\"agent\":\"product-analyst\",\"description\":\"Analyze product\"}" });
+  send("session.tool.called", { assistantMessageID: "msg_p", id: "call_sub", input: { agent: "product-analyst" } });
+  // OpenCode's subagent tool returns immediately with the child session id in metadata.
+  send("session.tool.progress", { assistantMessageID: "msg_p", id: "call_sub", metadata: { sessionID: child, status: "running" } });
+  assert.equal(adapter.isSubagentSession(PROJECT, child), true);
+  assert.deepEqual(
+    adapter.stateSnapshot(PROJECT, parent).subagents?.map((item) => ({
+      sessionId: item.sessionId,
+      agent: item.agent,
+      description: item.description,
+      status: item.status,
+    })),
+    [{ sessionId: child, agent: "product-analyst", description: "Analyze product", status: "running" }],
+  );
+
+  // The parent turn finishes, but the child is still working: it must not look completed.
+  send("session.text.started", { assistantMessageID: "msg_p", ordinal: 0 });
+  send("session.execution.succeeded", {});
+  assert.equal(adapter.stateSnapshot(PROJECT, parent).status, "completed");
+  assert.equal(adapter.stateSnapshot(PROJECT, parent).subagents?.[0]?.status, "running");
+
+  send("session.execution.started", {}, child);
+  send("session.execution.succeeded", {}, child);
+  assert.equal(adapter.stateSnapshot(PROJECT, parent).subagents?.[0]?.status, "completed");
+  assert.ok(
+    events.some((event) => event.type === "session" && event.sessionId === parent && event.state.subagents?.some((item) => item.sessionId === child && item.status === "completed")),
+    "the parent session receives a state update when the child finishes",
+  );
+  assert.ok(events.some((event) => event.type === "session" && event.sessionId === child), "child events stay scoped to the child session");
+});
+
+test("a subagent session.created event links the child to its parent", () => {
+  const events: ChatV2Event[] = [];
+  let now = 900;
+  const adapter = new V2EventAdapter({ emit: (event) => events.push(event), now: () => ++now });
+  const parent = "ses_parent2";
+  const child = "ses_child2";
+  adapter.handleRaw(PROJECT, { id: "evt_parent_state", type: "session.created", created: now, data: { sessionID: parent, title: "Orchestrator" } });
+  adapter.handleRaw(PROJECT, { id: "evt_child_created", type: "session.created", created: now, data: { sessionID: child, parentID: parent, title: "Analyze product", agent: "product-analyst" } });
+  const subagent = adapter.stateSnapshot(PROJECT, parent).subagents?.[0];
+  assert.equal(subagent?.sessionId, child);
+  assert.equal(subagent?.agent, "product-analyst");
+  assert.equal(subagent?.title, "Analyze product");
+  assert.equal(subagent?.status, "running");
+});
+
 test("shell events update the owning assistant message instead of creating phantom rows", () => {
   const events: ChatV2Event[] = [];
   const adapter = new V2EventAdapter({ emit: (event) => events.push(event), now: () => 1_000 });

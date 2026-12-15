@@ -86,6 +86,28 @@ test("a slow REST snapshot cannot resurrect `running` over a live `completed`", 
   assert.equal(merged.state.status, "completed");
 });
 
+test("a cache snapshot without subagents does not erase a live running subagent", () => {
+  const subagent = {
+    sessionId: "ses_child",
+    agent: "product-analyst",
+    description: "Analyze product",
+    status: "running" as const,
+    startedAt: 100,
+  };
+  const live = apply([
+    { type: "session", projectName: PROJECT, sessionId: SESSION, state: { ...emptySessionState(SESSION), status: "completed", subagents: [subagent] } },
+  ]);
+  const cacheSnapshot: ChatV2Snapshot = {
+    projectName: PROJECT,
+    sessionId: SESSION,
+    state: { ...emptySessionState(SESSION), status: "stale" },
+    messages: [],
+  };
+  const merged = mergeV2Snapshot(live, cacheSnapshot);
+  assert.equal(merged.state.subagents?.length, 1);
+  assert.equal(merged.state.subagents?.[0]?.status, "running");
+});
+
 test("a cache snapshot without a turn summary does not erase live Agent time", () => {
   const lastTurn = { startedAt: 100, endedAt: 2500, durationMs: 2400, outcome: "completed" as const };
   const live = apply([

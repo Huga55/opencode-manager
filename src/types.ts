@@ -138,6 +138,24 @@ export type ChatV2TurnSummary = {
   outcome: ChatV2TurnOutcome;
 };
 
+export type ChatV2SubagentStatus = "running" | "waiting" | "completed" | "failed" | "cancelled";
+/**
+ * A background subagent (OpenCode `subagent` tool creates a child session and returns immediately).
+ * Kept on the parent session state so the UI can show that work is still happening even when the
+ * orchestrator itself is idle waiting for the child's `<background-result>`.
+ */
+export type ChatV2Subagent = {
+  sessionId: string;
+  parentSessionId?: string;
+  agent?: string;
+  description?: string;
+  title?: string;
+  status: ChatV2SubagentStatus;
+  startedAt?: number;
+  updatedAt?: number;
+  completedAt?: number;
+};
+
 export type ChatV2SessionState = {
   sessionId: string;
   status: ChatV2RunStatus;
@@ -149,6 +167,8 @@ export type ChatV2SessionState = {
   model?: ChatV2ModelRef;
   /** Duration of the last completed user task (one prompt run, not one assistant message). */
   lastTurn?: ChatV2TurnSummary;
+  /** Background subagent sessions owned by this session (running or already finished). */
+  subagents?: ChatV2Subagent[];
   pendingPermissions: ChatV2PermissionRequest[];
   pendingQuestions: ChatV2QuestionRequest[];
 };
@@ -196,7 +216,7 @@ export type OpenCodeAuthInfo = {
   sandboxCredentialsError?: string;
 };
 
-export type ChatV2Event =
+type ChatV2EventUnion =
   | { type: "snapshot"; projectName: string; sessionId: string; source?: "cache" | "server"; snapshot: ChatV2Snapshot }
   | { type: "session"; projectName: string; sessionId: string; state: ChatV2SessionState }
   | { type: "message-upsert"; projectName: string; sessionId: string; message: ChatV2Message }
@@ -207,6 +227,9 @@ export type ChatV2Event =
   | { type: "question"; projectName: string; sessionId: string; request: ChatV2QuestionRequest }
   | { type: "question-resolved"; projectName: string; sessionId: string; requestId: string }
   | { type: "error"; projectName: string; sessionId: string; error: string };
+
+/** `subagent: true` marks events of a child session forwarded separately for its own timeline. */
+export type ChatV2Event = ChatV2EventUnion & { subagent?: boolean };
 
 export type OpenCodeBridge = {
   getState: () => Promise<AppState>;

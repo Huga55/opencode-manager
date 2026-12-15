@@ -1,5 +1,7 @@
+import { useEffect, useMemo, useState } from "react";
 import { ChevronRight, LoaderCircle, Terminal } from "lucide-react";
 import {
+  buildV2Feed,
   formatActivitySummary,
   formatActivityTime,
   formatMessageTime,
@@ -8,7 +10,7 @@ import {
   type ChatV2FeedMessage,
 } from "./chatV2Feed";
 import { translate, type Language } from "./i18n";
-import type { ChatV2Part } from "./types";
+import type { ChatV2Part, ChatV2Snapshot, ChatV2Subagent } from "./types";
 
 /** One normalized OpenCode part. Shared by normal messages, activity groups and actions. */
 export function V2PartContent({ part }: { part: ChatV2Part }) {
@@ -99,6 +101,83 @@ export function V2ActivityBlock({ activity, isOpen, onToggle, language }: {
         </div>
       )}
     </div>
+  );
+}
+
+function subagentStatusLabel(language: Language, status: ChatV2Subagent["status"]): string {
+  if (language === "ru") {
+    switch (status) {
+      case "running": return "работает";
+      case "waiting": return "ждёт";
+      case "completed": return "завершён";
+      case "failed": return "ошибка";
+      case "cancelled": return "остановлен";
+    }
+  }
+  return status;
+}
+
+/**
+ * Background subagent card shown inside the parent chat. OpenCode runs subagents in child sessions
+ * in the background; the parent turn ends immediately, so without this card the chat looks idle
+ * while the child keeps working (and spending tokens).
+ */
+export function V2SubagentCard({ subagent, snapshot, language }: {
+  subagent: ChatV2Subagent;
+  snapshot?: ChatV2Snapshot;
+  language: Language;
+}) {
+  const running = subagent.status === "running" || subagent.status === "waiting";
+  const [expanded, setExpanded] = useState(running);
+  const [openActivities, setOpenActivities] = useState<Set<string>>(new Set());
+  useEffect(() => { if (running) setExpanded(true); }, [running]);
+  const items = useMemo(() => buildV2Feed(snapshot?.messages ?? []), [snapshot?.messages]);
+  const lastActivity = [...items].reverse().find((item): item is ChatV2Activity => item.kind === "activity");
+  const lastSummary = lastActivity ? formatActivitySummary(language, lastActivity.counts) : "";
+  const title = subagent.description ?? subagent.title ?? subagent.agent ?? (language === "ru" ? "Субагент" : "Subagent");
+  const time = formatMessageTime(language, subagent.startedAt);
+  const toggleActivity = (key: string) => {
+    setOpenActivities((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+  return (
+    <details
+      className={`v2-subagent ${subagent.status}`}
+      open={expanded}
+      onToggle={(event) => setExpanded(event.currentTarget.open)}
+    >
+      <summary className="v2-subagent-summary">
+        {running && <LoaderCircle className="spin" size={12} />}
+        <span className="v2-subagent-title">{title}</span>
+        {subagent.agent && subagent.agent !== title && <span className="v2-subagent-agent">{subagent.agent}</span>}
+        <span className={`v2-subagent-status ${subagent.status}`}>{subagentStatusLabel(language, subagent.status)}</span>
+        {lastSummary && <span className="v2-subagent-last">{lastSummary}</span>}
+        {time && <span className="v2-subagent-time">{time}</span>}
+      </summary>
+      <div className="v2-subagent-body">
+        {items.length === 0 ? (
+          <div className="v2-subagent-empty">
+            {language === "ru" ? "Агент запущен, ждём первые события…" : "Agent started, waiting for its first events…"}
+          </div>
+        ) : items.map((item) => (
+          item.kind === "activity" ? (
+            <V2ActivityBlock
+              key={item.key}
+              activity={item}
+              isOpen={(key) => openActivities.has(key)}
+              onToggle={toggleActivity}
+              language={language}
+            />
+          ) : (
+            <V2FeedMessage key={item.key} item={item} language={language} />
+          )
+        ))}
+      </div>
+    </details>
   );
 }
 

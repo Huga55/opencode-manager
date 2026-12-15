@@ -458,6 +458,24 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: #8
 .v2-session-status.needs-input { color:#f3d79a; border-color:#5a4a22; background:#1a160f; }
 .v2-session-status.failed { color:#ffb1ac; border-color:#5a2a2a; background:#1a1212; }
 .v2-session-status.completed { color:#b8d6a2; }
+.v2-subagents { display:flex; flex-direction:column; gap:8px; margin-top:12px; }
+.v2-subagent { border:1px solid #2a3038; border-radius:8px; background:#101419; overflow:hidden; }
+.v2-subagent.running, .v2-subagent.waiting { border-color:#3e4b2b; }
+.v2-subagent.failed { border-color:#5a2d2d; }
+.v2-subagent-summary { display:flex; align-items:center; gap:8px; padding:8px 10px; cursor:pointer; font-size:11px; color:#b7c0cb; list-style:none; }
+.v2-subagent-summary::-webkit-details-marker { display:none; }
+.v2-subagent-summary:hover { background:#141a21; }
+.v2-subagent-title { font-weight:600; color:#d6dde7; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.v2-subagent-agent { font-size:10px; color:#8a929d; border:1px solid #2a3038; border-radius:999px; padding:1px 6px; }
+.v2-subagent-status { margin-left:auto; font-size:10px; text-transform:uppercase; letter-spacing:.3px; color:#8a929d; }
+.v2-subagent-status.running { color:#c7f36b; }
+.v2-subagent-status.waiting { color:#f3d79a; }
+.v2-subagent-status.failed { color:#ff9b96; }
+.v2-subagent-status.cancelled { color:#e0c98a; }
+.v2-subagent-last { font-size:10px; color:#8a929d; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:45%; }
+.v2-subagent-time { font-size:10px; color:#6f7883; font-variant-numeric:tabular-nums; }
+.v2-subagent-body { display:flex; flex-direction:column; gap:8px; padding:8px 10px 10px; border-top:1px solid #232831; max-height:360px; overflow:auto; }
+.v2-subagent-empty { font-size:11px; color:#8a929d; }
 .v2-msg-status { font-size:9px; color:#7f8792; text-transform:uppercase; letter-spacing:.4px; }
 .v2-msg-status.streaming { color:#c7f36b; }
 .v2-msg-status.error { color:#ff9b96; }

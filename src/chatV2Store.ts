@@ -4,6 +4,7 @@ import type {
   ChatV2Part,
   ChatV2SessionState,
   ChatV2Snapshot,
+  ChatV2Subagent,
 } from "./types";
 import { mergeMessageParts, preferredMessageStatus } from "./partMerge";
 
@@ -20,7 +21,17 @@ export function v2Key(projectName: string, sessionId: string): string {
 }
 
 export function emptySessionState(sessionId: string): ChatV2SessionState {
-  return { sessionId, status: "idle", pendingPermissions: [], pendingQuestions: [] };
+  return { sessionId, status: "idle", subagents: [], pendingPermissions: [], pendingQuestions: [] };
+}
+
+function mergeSubagents(current?: ChatV2Subagent[], incoming?: ChatV2Subagent[]): ChatV2Subagent[] | undefined {
+  if (!incoming) return current;
+  if (!current?.length) return incoming;
+  const byId = new Map<string, ChatV2Subagent>();
+  for (const item of current) byId.set(item.sessionId, item);
+  // Authoritative server/live entries win, but keep a live subagent the incoming snapshot missed.
+  for (const item of incoming) byId.set(item.sessionId, item);
+  return [...byId.values()].sort((left, right) => (left.startedAt ?? 0) - (right.startedAt ?? 0) || left.sessionId.localeCompare(right.sessionId));
 }
 
 export function emptySnapshot(projectName: string, sessionId: string): ChatV2Snapshot {
@@ -181,6 +192,7 @@ export function mergeV2Snapshot(current: ChatV2Snapshot | undefined, snapshot: C
       ...snapshot.state,
       status,
       error: statusFromCurrent ? (current.state.error ?? snapshot.state.error) : (snapshot.state.error ?? current.state.error),
+      subagents: mergeSubagents(current.state.subagents, snapshot.state.subagents),
       pendingPermissions: current.state.pendingPermissions.length ? current.state.pendingPermissions : snapshot.state.pendingPermissions,
       pendingQuestions: current.state.pendingQuestions.length ? current.state.pendingQuestions : snapshot.state.pendingQuestions,
       model: current.state.model ?? snapshot.state.model,
