@@ -954,10 +954,11 @@ export class ChatV2Manager extends EventEmitter {
       this.cleanupIfCurrent(key, handle);
     });
 
-    // A brand-new SBX sandbox has to initialize its kit/image/VM before `opencode serve` prints
-    // its URL, which can take noticeably longer than local startup. Keep local startup snappy but
-    // give sandbox creation a realistic budget instead of killing a healthy container at 30s.
-    const startupTimeoutMs = sandboxExe ? 180000 : 30000;
+    // Safety net only: a process that exits/crashes already rejects via `close`/`error`. This
+    // watchdog prevents an endless "starting server" state if `opencode serve` hangs before
+    // printing its listening URL. The same generous budget applies to local and SBX modes — a
+    // cold SBX kit/VM start and a slow local setup must not be killed by an arbitrary 30s timeout.
+    const startupTimeoutMs = 180000;
     const startupWatchdog = setTimeout(() => {
       if (!resolvedUrl) {
         const tail = recent.length ? ` Recent output: ${recent.slice(-8).join(" | ")}` : "";
