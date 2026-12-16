@@ -175,6 +175,9 @@ type ShellCommandOptions = {
   idleTimeout?: boolean;
   /** Receive complete output lines (never enable for commands that may print secrets). */
   onLine?: (line: string, stream: "stdout" | "stderr") => void;
+  /** Periodic progress callback while the command is running. */
+  heartbeatMs?: number;
+  onHeartbeat?: (elapsedSeconds: number, lastLine: string | undefined) => void;
 };
 
 type V1AuthEntry = { type?: string; key?: string; access?: string; refresh?: string; expires?: number };
@@ -381,6 +384,21 @@ export class ChatV2Manager extends EventEmitter {
   }
 
   /**
+   * Kill a spawned Git Bash process AND its children. On Windows `child.kill()` only kills bash:
+   * the nested `sbx.exe` process stayed alive after a timeout, kept working on the same sandbox
+   * name and made every later attempt hang behind the orphan.
+   */
+  private killChildTree(child: { pid?: number; killed?: boolean; kill: () => boolean }): void {
+    if (process.platform === "win32" && child.pid) {
+      try {
+        const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+        killer.once("error", () => { /* fall back to child.kill below */ });
+      } catch { /* fall back to child.kill below */ }
+    }
+    try { if (!child.killed) child.kill(); } catch { /* already gone */ }
+  }
+
+  /**
    * Run a command through Git Bash and return stdout. `input` is written to stdin (never logged).
    * Output is never logged by default because auth export/import commands print credentials; pass
    * `options.onLine` only for safe commands like sandbox preparation.
@@ -393,6 +411,8 @@ export class ChatV2Manager extends EventEmitter {
       let err = "";
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let heartbeat: ReturnType<typeof setInterval> | undefined;
+      const startedAt = Date.now();
       let tail = "";
       const lineBuffers: Record<"stdout" | "stderr", string> = { stdout: "", stderr: "" };
       const emitLine = (stream: "stdout" | "stderr", line: string) => {
@@ -417,12 +437,13 @@ export class ChatV2Manager extends EventEmitter {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
+        if (heartbeat) clearInterval(heartbeat);
         fn();
       };
       const armTimer = () => {
         if (timer) clearTimeout(timer);
         timer = setTimeout(() => {
-          try { if (!child.killed) child.kill(); } catch { /* */ }
+          this.killChildTree(child);
           const detail = options?.idleTimeout && tail.trim() ? ` Latest output: ${tail.trim().slice(-400)}` : "";
           const kind = options?.idleTimeout ? " without new output" : "";
           finish(() => reject(new Error(`timed out after ${timeoutMs}ms${kind}${detail}`)));
@@ -430,6 +451,15 @@ export class ChatV2Manager extends EventEmitter {
         timer.unref?.();
       };
       armTimer();
+      if (options?.heartbeatMs && options.onHeartbeat) {
+        const beat = () => {
+          const lines = tail.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+          const lastLine = lines.length ? lines[lines.length - 1] : undefined;
+          try { options.onHeartbeat!(Math.round((Date.now() - startedAt) / 1000), lastLine); } catch { /* */ }
+        };
+        heartbeat = setInterval(beat, options.heartbeatMs);
+        heartbeat.unref?.();
+      }
       const onChunk = (stream: "stdout" | "stderr", chunk: Buffer) => {
         const text = chunk.toString();
         if (stream === "stdout") out += text;
@@ -624,6 +654,10 @@ export class ChatV2Manager extends EventEmitter {
         await this.runShellCommand(createCommand, cwd, 180000, undefined, {
           idleTimeout: true,
           onLine: (line) => this.log(`sbx prepare [${sandboxName}]: ${line.slice(0, 500)}`),
+          heartbeatMs: 30_000,
+          onHeartbeat: (elapsed, lastLine) => {
+            this.log(`sbx prepare [${sandboxName}]: still preparing (${elapsed}s, no new output)${lastLine ? ` last=${lastLine.slice(0, 200)}` : ""}`);
+          },
         });
       } catch (error) {
         this.log(`sandbox auth: sandbox preparation failed name=${sandboxName}: ${this.errMsg(error)}`);
@@ -959,13 +993,20 @@ export class ChatV2Manager extends EventEmitter {
     // the timer, so a healthy long initialization is not killed by an arbitrary total deadline.
     const startupTimeoutMs = 180000;
     let startupWatchdog: ReturnType<typeof setTimeout> | undefined;
+    const startedAt = Date.now();
+    const startupHeartbeat = setInterval(() => {
+      if (resolvedUrl) return;
+      const last = recent.length ? recent[recent.length - 1] : "(no output)";
+      this.log(`[serve:${mode}:pid=${child.pid ?? "?"}] still waiting for listening URL (${Math.round((Date.now() - startedAt) / 1000)}s), last=${last.slice(0, 200)}`);
+    }, 30_000);
+    startupHeartbeat.unref?.();
     const armStartupWatchdog = () => {
       if (startupWatchdog) clearTimeout(startupWatchdog);
       startupWatchdog = setTimeout(() => {
         if (resolvedUrl) return;
         const tail = recent.length ? ` Recent output: ${recent.slice(-8).join(" | ")}` : "";
         failReady(new Error(`Timed out waiting for OpenCode serve to report listening URL (${mode}, pid=${child.pid ?? "unknown"}, cwd=${cwd}, no output for ${Math.round(startupTimeoutMs / 1000)}s).${tail}`));
-        try { if (!child.killed) child.kill(); } catch { /* */ }
+        this.killChildTree(child);
       }, startupTimeoutMs);
       startupWatchdog.unref?.();
     };
@@ -990,6 +1031,8 @@ export class ChatV2Manager extends EventEmitter {
         const urlMatch = /listening on (https?:\/\/[^\s]+)/i.exec(line);
         if (urlMatch && !resolvedUrl) {
           resolvedUrl = urlMatch[1].replace(/\/+$/, "");
+          clearInterval(startupHeartbeat);
+          if (startupWatchdog) { clearTimeout(startupWatchdog); startupWatchdog = undefined; }
           handle.url = resolvedUrl;
           this.log(`server reported url=${resolvedUrl} pid=${child.pid ?? "unknown"} mode=${mode}`);
           void this.waitForHealthy(handle, mode).then(() => {
@@ -1022,8 +1065,11 @@ export class ChatV2Manager extends EventEmitter {
       this.cleanupIfCurrent(key, handle);
     });
 
-    // Clear the startup watchdog when the process closes.
-    handle.child.once("close", () => { if (startupWatchdog) clearTimeout(startupWatchdog); });
+    // Clear the startup watchdog/heartbeat when the process closes.
+    handle.child.once("close", () => {
+      clearInterval(startupHeartbeat);
+      if (startupWatchdog) clearTimeout(startupWatchdog);
+    });
     return handle;
   }
 
@@ -1056,7 +1102,7 @@ export class ChatV2Manager extends EventEmitter {
       // Kill the whole process group (shell + `opencode serve`) so no server is orphaned.
       try { process.kill(-server.child.pid, "SIGTERM"); } catch { /* already gone */ }
     }
-    try { if (!server.child.killed) server.child.kill(); } catch { /* */ }
+    this.killChildTree(server.child);
     // Stop the managed sandbox so we do not leave the in-sandbox OpenCode server running
     // after the host-side `sbx exec` child is gone. `sbx exec` will restart it on demand.
     if (server.sandboxExe && server.sandboxName && this.opts.gitBashPath) {
