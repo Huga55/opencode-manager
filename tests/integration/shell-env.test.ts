@@ -135,7 +135,8 @@ exit 0
       await assert.rejects(() => manager.ensureSession("p", workspace, fakeSbx, undefined, "auth test"));
     });
     const log = await readFile(sbxLog, "utf8");
-    assert.match(log, /^create --name /m, "the sandbox is created without launching the agent");
+    assert.doesNotMatch(log, /^create /m, "the hanging `sbx create` command must not be used");
+    assert.doesNotMatch(log, /--detach/, "the hanging `sbx run --detach` fallback must not be used");
     assert.match(log, /exec .* auth export/, "the sandbox credential store is inspected first");
     assert.match(log, /exec -i .* auth import/, "host credentials are imported into the sandbox");
     assert.deepEqual(JSON.parse(await readFile(imported, "utf8")), JSON.parse(credentials), "the exact host export reaches the sandbox");

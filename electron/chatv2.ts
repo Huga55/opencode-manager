@@ -170,6 +170,13 @@ type ServerHandle = {
 
 type ApiResult = { res: Response; bodyText: string; json: unknown };
 
+type ShellCommandOptions = {
+  /** Reset the timeout on every output chunk (inactivity timeout instead of total runtime). */
+  idleTimeout?: boolean;
+  /** Receive complete output lines (never enable for commands that may print secrets). */
+  onLine?: (line: string, stream: "stdout" | "stderr") => void;
+};
+
 type V1AuthEntry = { type?: string; key?: string; access?: string; refresh?: string; expires?: number };
 
 export class ChatV2Manager extends EventEmitter {
@@ -375,29 +382,67 @@ export class ChatV2Manager extends EventEmitter {
 
   /**
    * Run a command through Git Bash and return stdout. `input` is written to stdin (never logged).
+   * Output is never logged by default because auth export/import commands print credentials; pass
+   * `options.onLine` only for safe commands like sandbox preparation.
    */
-  private runShellCommand(command: string, cwd: string, timeoutMs: number, input?: string): Promise<string> {
+  private runShellCommand(command: string, cwd: string, timeoutMs: number, input?: string, options?: ShellCommandOptions): Promise<string> {
     if (!this.opts.gitBashPath) return Promise.reject(new Error("Git Bash is not installed. Install Git for Windows to continue."));
     return this.shellEnv.launch(command, true).then((launch) => new Promise<string>((resolve, reject) => {
       const child = spawn(this.opts.gitBashPath!, launch.args, { cwd, env: launch.env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
       let out = "";
       let err = "";
       let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let tail = "";
+      const lineBuffers: Record<"stdout" | "stderr", string> = { stdout: "", stderr: "" };
+      const emitLine = (stream: "stdout" | "stderr", line: string) => {
+        const text = line.trim();
+        if (!text) return;
+        try { options?.onLine?.(text, stream); } catch { /* logging must never break the command */ }
+      };
+      const feedLines = (stream: "stdout" | "stderr", text: string) => {
+        if (!options?.onLine) return;
+        const parts = (lineBuffers[stream] + text).split(/\r\n|\n|\r/);
+        lineBuffers[stream] = parts.pop() ?? "";
+        for (const part of parts) emitLine(stream, part);
+      };
+      const flushLines = () => {
+        if (!options?.onLine) return;
+        for (const stream of ["stdout", "stderr"] as const) {
+          if (lineBuffers[stream]) emitLine(stream, lineBuffers[stream]);
+          lineBuffers[stream] = "";
+        }
+      };
       const finish = (fn: () => void) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         fn();
       };
-      const timer = setTimeout(() => {
-        try { if (!child.killed) child.kill(); } catch { /* */ }
-        finish(() => reject(new Error(`timed out after ${timeoutMs}ms`)));
-      }, timeoutMs);
-      timer.unref?.();
-      child.stdout.on("data", (chunk: Buffer) => { out += chunk.toString(); });
-      child.stderr.on("data", (chunk: Buffer) => { err += chunk.toString(); });
+      const armTimer = () => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          try { if (!child.killed) child.kill(); } catch { /* */ }
+          const detail = options?.idleTimeout && tail.trim() ? ` Latest output: ${tail.trim().slice(-400)}` : "";
+          const kind = options?.idleTimeout ? " without new output" : "";
+          finish(() => reject(new Error(`timed out after ${timeoutMs}ms${kind}${detail}`)));
+        }, timeoutMs);
+        timer.unref?.();
+      };
+      armTimer();
+      const onChunk = (stream: "stdout" | "stderr", chunk: Buffer) => {
+        const text = chunk.toString();
+        if (stream === "stdout") out += text;
+        else err += text;
+        if (options?.idleTimeout) tail = (tail + text).slice(-800);
+        feedLines(stream, text);
+        if (options?.idleTimeout) armTimer();
+      };
+      child.stdout.on("data", (chunk: Buffer) => onChunk("stdout", chunk));
+      child.stderr.on("data", (chunk: Buffer) => onChunk("stderr", chunk));
       child.once("error", (error) => finish(() => reject(error)));
       child.once("close", (code) => finish(() => {
+        flushLines();
         if (code === 0) resolve(out);
         else reject(new Error((err.trim() || out.trim() || `exited with code ${code ?? "unknown"}`).slice(0, 400)));
       }));
@@ -525,6 +570,13 @@ export class ChatV2Manager extends EventEmitter {
     throw lastError instanceof Error ? lastError : new Error(String(lastError));
   }
 
+  private sandboxLimitArgs(): string {
+    return [
+      this.sandboxCpus > 0 ? `--cpus ${this.sandboxCpus}` : "",
+      this.sandboxMemory ? `--memory ${this.shellQuote(this.sandboxMemory)}` : "",
+    ].filter(Boolean).join(" ");
+  }
+
   /**
    * Give the sandbox the OpenCode credentials the user already has in Git Bash.
    *
@@ -537,26 +589,6 @@ export class ChatV2Manager extends EventEmitter {
   private async prepareSandboxAuth(sandboxExe: string, sandboxName: string, cwd: string): Promise<void> {
     const exe = this.sandboxExeCommand(sandboxExe);
     const name = this.shellQuote(sandboxName);
-    // Create the sandbox WITHOUT launching the agent (`sbx create` mounts this workspace as PATH).
-    // `sbx run --detach` stays as a fallback for older sbx builds that predate `create`.
-    const limits = [
-      this.sandboxCpus > 0 ? `--cpus ${this.sandboxCpus}` : "",
-      this.sandboxMemory ? `--memory ${this.shellQuote(this.sandboxMemory)}` : "",
-    ].filter(Boolean).join(" ");
-    try {
-      await this.runShellCommand(`${exe} create ${limits} --name ${name} opencode ${this.shellQuote(cwd)}`, cwd, 180000);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (!/already exists|exists already|already running/i.test(message)) {
-        this.log(`sandbox auth: create failed name=${sandboxName}: ${message.slice(0, 300)}`);
-        // Older/kit-based sbx builds may not support `create` (or its arguments). Creating through
-        // `run ... -- --version` uses the same proven invocation as the server launch and exits
-        // immediately instead of leaving an attached TUI/agent behind (which made `--detach` hang).
-        await this.runShellCommand(`${exe} run --name ${name} opencode -- '--version'`, cwd, 180000).catch((fallbackError) => {
-          this.log(`sandbox auth: sandbox preparation failed name=${sandboxName}: ${this.errMsg(fallbackError)}`);
-        });
-      }
-    }
     const host = await this.exportHostCredentials(cwd);
     const v1 = await this.readHostV1Auth(cwd);
     let credentialsPayload = host.integrations.length ? host.output : undefined;
@@ -579,7 +611,25 @@ export class ChatV2Manager extends EventEmitter {
       }
       return;
     }
-    const existing = await this.exportSandboxCredentials(sandboxExe, sandboxName, cwd);
+    let existing = await this.exportSandboxCredentials(sandboxExe, sandboxName, cwd);
+    if (existing.error) {
+      // The sandbox does not exist yet (or cannot be probed). Create it through the same
+      // `sbx run ... -- <args>` path as the server launch: `sbx create` hangs silently on current
+      // kit-based sbx builds, and `run --detach` kept an attached agent alive. `--version` exits
+      // immediately while leaving the sandbox initialized for the auth import below.
+      const limits = this.sandboxLimitArgs();
+      const createCommand = `${exe} run --name ${name}${limits ? ` ${limits}` : ""} opencode -- '--version'`;
+      this.log(`sandbox auth: preparing sandbox name=${sandboxName} cpus=${this.sandboxCpus || "auto"} memory=${this.sandboxMemory || "auto"}`);
+      try {
+        await this.runShellCommand(createCommand, cwd, 180000, undefined, {
+          idleTimeout: true,
+          onLine: (line) => this.log(`sbx prepare [${sandboxName}]: ${line.slice(0, 500)}`),
+        });
+      } catch (error) {
+        this.log(`sandbox auth: sandbox preparation failed name=${sandboxName}: ${this.errMsg(error)}`);
+      }
+      existing = await this.exportSandboxCredentials(sandboxExe, sandboxName, cwd);
+    }
     if (existing.error) this.log(`sandbox auth: sandbox export failed name=${sandboxName} error=${existing.error}`);
     const missing = hostIds.filter((id) => !existing.integrations.includes(id));
     if (!missing.length) {
@@ -856,8 +906,9 @@ export class ChatV2Manager extends EventEmitter {
     }
     const sandboxEnvArgs = sandboxExe && hostOpencodeKey ? " -e OPENCODE_API_KEY" : "";
     if (sandboxEnvArgs) this.log(`sandbox env passthrough: OPENCODE_API_KEY (from ${keySource})`);
+    const sandboxLimits = sandboxExe ? this.sandboxLimitArgs() : "";
     const command = sandboxExe && sandboxName
-      ? `${this.sandboxExeCommand(sandboxExe)} run --name ${this.shellQuote(sandboxName)}${sandboxEnvArgs} opencode -- ${quotedArgs}`
+      ? `${this.sandboxExeCommand(sandboxExe)} run --name ${this.shellQuote(sandboxName)}${sandboxLimits ? ` ${sandboxLimits}` : ""}${sandboxEnvArgs} opencode -- ${quotedArgs}`
       : serverInner;
 
     this.log(`starting server mode=${mode} project=${projectName} cwd=${cwd} cmd=${command}`);
@@ -903,7 +954,24 @@ export class ChatV2Manager extends EventEmitter {
       recent.push(safe.slice(0, 500));
       if (recent.length > 20) recent.shift();
     };
+    // Safety net only: a hung process with no progress for 3 minutes fails instead of leaving the
+    // UI in "Starting server…" forever. Progress output (new SBX kit/VM setup can be slow) resets
+    // the timer, so a healthy long initialization is not killed by an arbitrary total deadline.
+    const startupTimeoutMs = 180000;
+    let startupWatchdog: ReturnType<typeof setTimeout> | undefined;
+    const armStartupWatchdog = () => {
+      if (startupWatchdog) clearTimeout(startupWatchdog);
+      startupWatchdog = setTimeout(() => {
+        if (resolvedUrl) return;
+        const tail = recent.length ? ` Recent output: ${recent.slice(-8).join(" | ")}` : "";
+        failReady(new Error(`Timed out waiting for OpenCode serve to report listening URL (${mode}, pid=${child.pid ?? "unknown"}, cwd=${cwd}, no output for ${Math.round(startupTimeoutMs / 1000)}s).${tail}`));
+        try { if (!child.killed) child.kill(); } catch { /* */ }
+      }, startupTimeoutMs);
+      startupWatchdog.unref?.();
+    };
+    armStartupWatchdog();
     const onData = (chunk: Buffer) => {
+      if (!resolvedUrl) armStartupWatchdog();
       const text = chunk.toString();
       buf += text;
       const lines = buf.split(/\r?\n/);
@@ -954,21 +1022,8 @@ export class ChatV2Manager extends EventEmitter {
       this.cleanupIfCurrent(key, handle);
     });
 
-    // Safety net only: a process that exits/crashes already rejects via `close`/`error`. This
-    // watchdog prevents an endless "starting server" state if `opencode serve` hangs before
-    // printing its listening URL. The same generous budget applies to local and SBX modes — a
-    // cold SBX kit/VM start and a slow local setup must not be killed by an arbitrary 30s timeout.
-    const startupTimeoutMs = 180000;
-    const startupWatchdog = setTimeout(() => {
-      if (!resolvedUrl) {
-        const tail = recent.length ? ` Recent output: ${recent.slice(-8).join(" | ")}` : "";
-        failReady(new Error(`Timed out waiting for OpenCode serve to report listening URL (${mode}, pid=${child.pid ?? "unknown"}, cwd=${cwd}).${tail}`));
-        try { if (!child.killed) child.kill(); } catch { /* */ }
-      }
-    }, startupTimeoutMs);
-    // Do not keep the event loop alive once the server is up (and let `unref` keep tests snappy).
-    startupWatchdog.unref?.();
-    handle.child.once("close", () => clearTimeout(startupWatchdog));
+    // Clear the startup watchdog when the process closes.
+    handle.child.once("close", () => { if (startupWatchdog) clearTimeout(startupWatchdog); });
     return handle;
   }
 
