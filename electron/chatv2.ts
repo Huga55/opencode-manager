@@ -548,7 +548,11 @@ export class ChatV2Manager extends EventEmitter {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (!/already exists|exists already|already running/i.test(message)) {
-        await this.runShellCommand(`${exe} run --detach --name ${name} opencode`, cwd, 180000).catch((fallbackError) => {
+        this.log(`sandbox auth: create failed name=${sandboxName}: ${message.slice(0, 300)}`);
+        // Older/kit-based sbx builds may not support `create` (or its arguments). Creating through
+        // `run ... -- --version` uses the same proven invocation as the server launch and exits
+        // immediately instead of leaving an attached TUI/agent behind (which made `--detach` hang).
+        await this.runShellCommand(`${exe} run --name ${name} opencode -- '--version'`, cwd, 180000).catch((fallbackError) => {
           this.log(`sandbox auth: sandbox preparation failed name=${sandboxName}: ${this.errMsg(fallbackError)}`);
         });
       }
@@ -950,12 +954,17 @@ export class ChatV2Manager extends EventEmitter {
       this.cleanupIfCurrent(key, handle);
     });
 
+    // A brand-new SBX sandbox has to initialize its kit/image/VM before `opencode serve` prints
+    // its URL, which can take noticeably longer than local startup. Keep local startup snappy but
+    // give sandbox creation a realistic budget instead of killing a healthy container at 30s.
+    const startupTimeoutMs = sandboxExe ? 180000 : 30000;
     const startupWatchdog = setTimeout(() => {
       if (!resolvedUrl) {
-        failReady(new Error(`Timed out waiting for OpenCode serve to report listening URL (${mode}, pid=${child.pid ?? "unknown"}, cwd=${cwd}).`));
+        const tail = recent.length ? ` Recent output: ${recent.slice(-8).join(" | ")}` : "";
+        failReady(new Error(`Timed out waiting for OpenCode serve to report listening URL (${mode}, pid=${child.pid ?? "unknown"}, cwd=${cwd}).${tail}`));
         try { if (!child.killed) child.kill(); } catch { /* */ }
       }
-    }, 30000);
+    }, startupTimeoutMs);
     // Do not keep the event loop alive once the server is up (and let `unref` keep tests snappy).
     startupWatchdog.unref?.();
     handle.child.once("close", () => clearTimeout(startupWatchdog));
