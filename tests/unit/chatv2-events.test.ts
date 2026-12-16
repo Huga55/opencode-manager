@@ -568,6 +568,40 @@ test("a subagent session.created event links the child to its parent", () => {
   assert.equal(subagent?.status, "running");
 });
 
+test("an active subagent keeps the server busy and stopping it clears the running state", () => {
+  const events: ChatV2Event[] = [];
+  let now = 1_200;
+  const adapter = new V2EventAdapter({ emit: (event) => events.push(event), now: () => ++now });
+  const parent = "ses_parent3";
+  const child = "ses_child3";
+  adapter.handleRaw(PROJECT, { id: "evt_p3", type: "session.created", created: now, data: { sessionID: parent, title: "Orchestrator" } });
+  adapter.handleRaw(PROJECT, { id: "evt_c3", type: "session.created", created: now, data: { sessionID: child, parentID: parent, title: "Product Analyst", agent: "product-analyst" } });
+  assert.equal(adapter.hasActiveSubagents(PROJECT), true);
+  assert.equal(adapter.hasActiveSubagents("other-project"), false);
+
+  adapter.markSubagentsStopped(PROJECT, new Set([child]));
+  assert.equal(adapter.hasActiveSubagents(PROJECT), false);
+  assert.equal(adapter.stateSnapshot(PROJECT, parent).subagents?.[0]?.status, "cancelled");
+  assert.ok(
+    events.some((event) => event.type === "session" && event.sessionId === parent && event.state.subagents?.some((item) => item.sessionId === child && item.status === "cancelled")),
+    "the parent receives the cancelled subagent state",
+  );
+});
+
+test("a failed child execution clears the active subagent flag", () => {
+  const events: ChatV2Event[] = [];
+  let now = 1_500;
+  const adapter = new V2EventAdapter({ emit: (event) => events.push(event), now: () => ++now });
+  const parent = "ses_parent4";
+  const child = "ses_child4";
+  adapter.handleRaw(PROJECT, { id: "evt_p4", type: "session.created", created: now, data: { sessionID: parent, title: "Orchestrator" } });
+  adapter.handleRaw(PROJECT, { id: "evt_c4", type: "session.created", created: now, data: { sessionID: child, parentID: parent, title: "Old child", agent: "product-analyst" } });
+  // Simulate the child session info coming back from the restarted server without an active run.
+  adapter.handleRaw(PROJECT, { id: "evt_c4_state", type: "session.execution.failed", created: now + 5, data: { sessionID: child, error: "killed" } });
+  assert.equal(adapter.stateSnapshot(PROJECT, parent).subagents?.[0]?.status, "failed");
+  assert.equal(adapter.hasActiveSubagents(PROJECT), false);
+});
+
 test("shell events update the owning assistant message instead of creating phantom rows", () => {
   const events: ChatV2Event[] = [];
   const adapter = new V2EventAdapter({ emit: (event) => events.push(event), now: () => 1_000 });

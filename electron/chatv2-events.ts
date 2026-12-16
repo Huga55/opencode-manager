@@ -417,6 +417,44 @@ export class V2EventAdapter {
     return this.subagents.has(this.sessionKey(projectName, sessionId));
   }
 
+  /** True while at least one child session of this project (optionally scoped) is running or waiting. */
+  hasActiveSubagents(projectName: string, sessionIds?: Set<string>): boolean {
+    const prefix = `${projectName}::`;
+    for (const [key, meta] of this.subagents) {
+      if (!key.startsWith(prefix)) continue;
+      if (sessionIds && !sessionIds.has(key.slice(prefix.length))) continue;
+      if (meta.status === "running" || meta.status === "waiting") return true;
+    }
+    return false;
+  }
+
+  /**
+   * The server process/sandbox is gone, so any child that still looked running has stopped with
+   * it. Mark it cancelled and notify the parent; otherwise the UI would keep an endless subagent
+   * loader after the container died.
+   */
+  markSubagentsStopped(projectName: string, sessionIds?: Set<string>): void {
+    const prefix = `${projectName}::`;
+    const now = this.now();
+    for (const [key, meta] of this.subagents) {
+      if (!key.startsWith(prefix)) continue;
+      const childId = key.slice(prefix.length);
+      if (sessionIds && !sessionIds.has(childId)) continue;
+      if (meta.status !== "running" && meta.status !== "waiting") continue;
+      meta.status = "cancelled";
+      meta.completedAt = now;
+      meta.updatedAt = now;
+      const childState = this.states.get(key);
+      if (childState) childState.status = "cancelled";
+      this.notifySubagentParent(projectName, childId);
+    }
+  }
+
+  /** Re-read a child session's state after an HTTP snapshot and propagate it to its parent. */
+  noteSessionState(projectName: string, sessionId: string): void {
+    this.syncSubagentStatus(projectName, sessionId);
+  }
+
   subagentsFor(projectName: string, parentSessionId: string): ChatV2Subagent[] {
     const children = this.subagentChildren.get(this.sessionKey(projectName, parentSessionId));
     if (!children?.size) return [];

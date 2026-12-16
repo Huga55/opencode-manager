@@ -256,12 +256,26 @@ export class ChatV2Manager extends EventEmitter {
   }
 
   private serverHasActiveWork(server: ServerHandle): boolean {
+    this.trackSubagentSessions(server);
+    // A running subagent is a child session, and the parent session may already be `completed`.
+    // Check both the tracked child sessions and the per-parent subagent list so an idle sweep can
+    // never stop the SBX container while a subagent is still working.
+    if (this.adapter.hasActiveSubagents(server.projectName, server.sessions)) return true;
     for (const sessionId of server.sessions) {
       const state = this.adapter.stateSnapshot(server.projectName, sessionId);
       if (state.status === "running" || state.status === "starting" || state.status === "waiting" || state.status === "needs-input") return true;
       if (state.pendingPermissions.length || state.pendingQuestions.length) return true;
+      if (state.subagents?.some((subagent) => subagent.status === "running" || subagent.status === "waiting")) return true;
     }
     return false;
+  }
+
+  /** Make sure child sessions referenced by local state are tracked on the server handle too. */
+  private trackSubagentSessions(server: ServerHandle): void {
+    for (const sessionId of [...server.sessions]) {
+      const state = this.adapter.stateSnapshot(server.projectName, sessionId);
+      for (const subagent of state.subagents ?? []) server.sessions.add(subagent.sessionId);
+    }
   }
 
   private async sweepIdleServers(): Promise<void> {
@@ -274,10 +288,22 @@ export class ChatV2Manager extends EventEmitter {
         continue;
       }
       if (now - last < this.idleTimeoutMs) continue;
-      if (this.serverHasActiveWork(server)) continue;
+      // OpenCode's active list is authoritative for running agents AND their background subagent
+      // child sessions. Ask the server before trusting local status: a stale local "running" must
+      // not keep the container alive forever, and a real background subagent must keep it alive.
       const active = await this.fetchActiveSessions(server).catch(() => null);
-      // Keep the server when the probe fails or OpenCode still reports an active session.
-      if (active === null || active.size > 0) continue;
+      if (this.servers.get(key) !== server) continue;
+      if (active === null) continue;
+      if (active.size > 0) continue;
+      if (this.serverHasActiveWork(server)) {
+        // The local session/subagent status may be stale (missed SSE event or old server handle).
+        // Reconcile it with the server; if it is still genuinely active/pending after that, keep
+        // the container.
+        this.trackSubagentSessions(server);
+        await this.resyncServer(server, server.projectName);
+        if (this.servers.get(key) !== server) continue;
+        if (this.serverHasActiveWork(server)) continue;
+      }
       this.log(`idle stop ${key} after ${Math.round((now - last) / 60000)}m`);
       this.setRuntime(key, server.projectName, server.sandboxExe ? "sandbox" : "local", "stopping");
       this.cleanupServer(key);
@@ -958,6 +984,8 @@ export class ChatV2Manager extends EventEmitter {
     for (const mapKey of [...this.appliedModels.keys()]) {
       if (mapKey.startsWith(`${key}::`)) this.appliedModels.delete(mapKey);
     }
+    // If the server died while a background subagent was active, its child process died with it.
+    this.adapter.markSubagentsStopped(server.projectName, server.sessions);
     try { server.sseAbort?.abort(); } catch { /* */ }
     if (process.platform !== "win32" && server.child.pid) {
       // Kill the whole process group (shell + `opencode serve`) so no server is orphaned.
@@ -1073,6 +1101,7 @@ export class ChatV2Manager extends EventEmitter {
   private async resyncServer(server: ServerHandle, projectName: string): Promise<void> {
     if (server.resyncing) return;
     server.resyncing = true;
+    this.trackSubagentSessions(server);
     try {
       // Only sessions that may have changed while the stream was down need a full fetch.
       // Re-fetching every idle history was the main source of repeated `sbx exec curl` load.
@@ -1221,6 +1250,20 @@ export class ChatV2Manager extends EventEmitter {
     }
 
     this.adapter.handleRaw(projectNameHint, obj);
+    // Remember child sessions on the server handle as soon as they are created, so reconnect
+    // resync and idle-work checks treat them as first-class sessions without waiting for a
+    // parent snapshot.
+    const payload = asObj(obj.data) ?? obj;
+    const eventSessionId = str(payload.sessionID)
+      ?? str(asObj(payload.form)?.sessionID)
+      ?? str(asObj(asObj(payload.info)?.metadata)?.sessionID);
+    if (eventSessionId && this.adapter.isSubagentSession(projectNameHint, eventSessionId)) {
+      server.sessions.add(eventSessionId);
+    }
+    const metadataChildId = str(asObj(payload.metadata)?.sessionID);
+    if (metadataChildId && this.adapter.isSubagentSession(projectNameHint, metadataChildId)) {
+      server.sessions.add(metadataChildId);
+    }
   }
 
   // ---------------------------------------------------------------------------------------
@@ -1781,6 +1824,7 @@ export class ChatV2Manager extends EventEmitter {
     // `time.busy > time.idle` is NOT reliable: OpenCode only updates `time.idle` for some runs,
     // so an old completed session can keep busy > idle forever.
     const [active, childSessions] = await Promise.all([this.fetchActiveSessions(server), this.fetchChildSessions(server, sessionId)]);
+    const now = Date.now();
     for (const child of childSessions) {
       const childId = str(child.id);
       const parentId = str(child.parentID) ?? sessionId;
@@ -1788,6 +1832,11 @@ export class ChatV2Manager extends EventEmitter {
       const childTime = asObj(child.time);
       const outcome = str(child.outcome);
       const existingStatus = this.adapter.state(projectName, childId).status;
+      const childUpdatedAt = num(childTime?.updated) ?? num(childTime?.created) ?? 0;
+      // OpenCode's active list is authoritative; a recent child may not be listed yet for a few
+      // seconds right after creation. Do not keep an old "running" status alive after a container
+      // restart, or the UI shows a permanently spinning subagent.
+      const recent = childUpdatedAt > 0 && now - childUpdatedAt < 60_000;
       const status: ChatV2SubagentStatus = active?.has(childId)
         ? "running"
         : outcome === "failed"
@@ -1798,11 +1847,13 @@ export class ChatV2Manager extends EventEmitter {
               ? "completed"
               : num(childTime?.idle) !== undefined
                 ? "completed"
-                : existingStatus === "running" || existingStatus === "starting"
+                : recent && (existingStatus === "running" || existingStatus === "starting")
                   ? "running"
-                  : existingStatus === "needs-input" || existingStatus === "waiting"
+                  : recent && (existingStatus === "needs-input" || existingStatus === "waiting")
                     ? "waiting"
-                    : "completed";
+                    : existingStatus === "completed" || existingStatus === "failed" || existingStatus === "cancelled"
+                      ? existingStatus
+                      : "cancelled";
       this.adapter.registerSubagent(projectName, parentId, childId, {
         ...(str(child.agent) ? { agent: str(child.agent) } : {}),
         ...(str(child.title) ? { title: str(child.title) } : {}),
@@ -1856,15 +1907,28 @@ export class ChatV2Manager extends EventEmitter {
     if (historyAuthoritative) this.historyLoaded.add(`${projectName}::${sessionId}`);
     const hasStreaming = reconciled.some((message) => message.role === "assistant" && message.status === "streaming");
     let status: ChatV2RunStatus;
-    if (running) status = "running";
-    else if (hasPending) status = "needs-input";
-    else if (outcome === "failed") status = "failed";
-    else if (outcome === "interrupted") status = "cancelled";
-    else if (outcome === "succeeded") status = "completed";
-    else if (awaitingDelivery) status = "starting";
-    else if (hasStreaming) status = "running";
-    else if (reconciled.some((message) => message.role === "assistant")) status = "completed";
-    else status = "idle";
+    if (active !== null) {
+      // `/api/session/active` is authoritative: a session missing from the list is idle, even if
+      // its last persisted assistant row still looks "streaming" after a killed/interrupted run.
+      if (active.has(sessionId)) status = "running";
+      else if (hasPending) status = "needs-input";
+      else if (outcome === "failed") status = "failed";
+      else if (outcome === "interrupted") status = "cancelled";
+      else if (outcome === "succeeded") status = "completed";
+      else if (awaitingDelivery) status = "starting";
+      else if (reconciled.some((message) => message.role === "assistant")) status = "completed";
+      else status = "idle";
+    } else {
+      if (running) status = "running";
+      else if (hasPending) status = "needs-input";
+      else if (outcome === "failed") status = "failed";
+      else if (outcome === "interrupted") status = "cancelled";
+      else if (outcome === "succeeded") status = "completed";
+      else if (awaitingDelivery) status = "starting";
+      else if (hasStreaming) status = "running";
+      else if (reconciled.some((message) => message.role === "assistant")) status = "completed";
+      else status = "idle";
+    }
 
     const nextState: ChatV2SessionState = {
       ...this.adapter.stateSnapshot(projectName, sessionId),
@@ -1887,6 +1951,9 @@ export class ChatV2Manager extends EventEmitter {
     }
     // The adapter now holds the reconciled timeline (history + live overlay).
     Object.assign(this.adapter.state(projectName, sessionId), nextState);
+    // A direct snapshot of a child session (e.g. reconnect resync) must also refresh its status
+    // inside the parent's subagent list.
+    this.adapter.noteSessionState(projectName, sessionId);
 
     const snapshot: ChatV2Snapshot = {
       projectName,
