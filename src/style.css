@@ -24,12 +24,12 @@
   --accent: #c7f36b;
   --accent-strong: #b7e65b;
   --danger: #ff817c;
-  /* Typography scale: compact chrome (10-13px), comfortable reading text (15px). */
+  /* Typography scale: compact chrome (10-13px), comfortable reading text (14px). */
   --fs-micro: 10px;
   --fs-xs: 11px;
   --fs-sm: 12px;
   --fs-ui: 13px;
-  --fs-chat: 15px;
+  --fs-chat: 14px;
   --lh-ui: 1.45;
   --lh-chat: 1.72;
   --fw-regular: 450;

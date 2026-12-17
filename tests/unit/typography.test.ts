@@ -14,7 +14,7 @@ test("chat typography keeps a comfortable reading scale and line height", async 
     assert.ok(match, `missing typography token ${name}`);
     return match[1]!.trim();
   };
-  assert.ok(parseFloat(token("--fs-chat")) >= 15, "chat text must be at least 15px");
+  assert.ok(parseFloat(token("--fs-chat")) >= 14, "chat text must be at least 14px");
   assert.ok(parseFloat(token("--lh-chat")) >= 1.65, "long messages need generous line height");
   assert.ok(parseFloat(token("--fs-ui")) >= 13, "primary UI text must be at least 13px");
   assert.ok(parseFloat(token("--fs-sm")) >= 12, "secondary UI text must be at least 12px");
