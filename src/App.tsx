@@ -10,6 +10,7 @@ import {
   ClipboardPaste,
   Copy,
   FilePlus2,
+  FileText,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -152,6 +153,10 @@ export default function App() {
     return window.navigator.language.toLowerCase().startsWith("ru") ? "ru" : "en";
   });
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
+  const [renderMarkdown, setRenderMarkdown] = useState(() => {
+    const saved = window.localStorage.getItem("opencode-manager-render-markdown");
+    return saved !== "0";
+  });
   const [sandbox, setSandbox] = useState(false);
   const [models, setModels] = useState<string[]>([]);
   const [modelsRefresh, setModelsRefresh] = useState(0);
@@ -472,6 +477,10 @@ export default function App() {
   useEffect(() => {
     window.localStorage.setItem("opencode-manager-language", language);
   }, [language]);
+
+  useEffect(() => {
+    window.localStorage.setItem("opencode-manager-render-markdown", renderMarkdown ? "1" : "0");
+  }, [renderMarkdown]);
 
   useEffect(() => {
     window.localStorage.setItem(UNREAD_SESSIONS_STORAGE_KEY, JSON.stringify([...unreadSessions]));
@@ -2071,6 +2080,13 @@ export default function App() {
           </span>
           <div className="toolbar-controls">
             {view === "chat" && <>
+              <button
+                type="button"
+                className={`markdown-toggle ${renderMarkdown ? "active" : ""}`}
+                title={t("renderMarkdownHint")}
+                aria-pressed={renderMarkdown}
+                onClick={() => setRenderMarkdown((value) => !value)}
+              ><FileText size={13} /> MD</button>
               <ModelPicker
                 value={project.model}
                 models={models}
@@ -2142,6 +2158,7 @@ export default function App() {
                           key={item.key}
                           item={item}
                           language={language}
+                          renderMarkdown={renderMarkdown}
                           sending={v2SessionState?.status === "starting" && item.message.role === "user" && item.message.status === "pending"}
                         />
                       )
@@ -2156,6 +2173,7 @@ export default function App() {
                         subagent={subagent}
                         snapshot={project ? v2Snapshots[`${project.name}::${subagent.sessionId}`] : undefined}
                         language={language}
+                        renderMarkdown={renderMarkdown}
                       />
                     ))}
                   </div>

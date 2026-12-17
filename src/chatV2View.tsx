@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ChevronRight, LoaderCircle, Terminal } from "lucide-react";
+import { Check, ChevronRight, Copy, LoaderCircle, Terminal } from "lucide-react";
 import {
   buildV2Feed,
   formatActivitySummary,
@@ -11,12 +11,16 @@ import {
 } from "./chatV2Feed";
 import { translate, type Language } from "./i18n";
 import type { ChatV2Part, ChatV2Snapshot, ChatV2Subagent } from "./types";
+import { ChatMarkdown } from "./chatMarkdown";
+import { rawMarkdownText } from "./markdownParser";
 
 /** One normalized OpenCode part. Shared by normal messages, activity groups and actions. */
-export function V2PartContent({ part }: { part: ChatV2Part }) {
+export function V2PartContent({ part, markdown = false }: { part: ChatV2Part; markdown?: boolean }) {
   return (
     <div className={`v2-part v2-part-${part.kind} ${part.toolState ?? part.status ?? ""}`}>
-      {part.kind === "text" && <pre className="v2-text">{part.text}</pre>}
+      {part.kind === "text" && (markdown
+        ? <ChatMarkdown text={part.text ?? ""} />
+        : <pre className="v2-text">{part.text}</pre>)}
       {part.kind === "reasoning" && <details className="v2-reasoning"><summary>Reasoning</summary><pre>{part.text}</pre></details>}
       {part.kind === "tool" && (
         <div className={`v2-tool-card ${part.toolState ?? "pending"}`}>
@@ -122,10 +126,11 @@ function subagentStatusLabel(language: Language, status: ChatV2Subagent["status"
  * in the background; the parent turn ends immediately, so without this card the chat looks idle
  * while the child keeps working (and spending tokens).
  */
-export function V2SubagentCard({ subagent, snapshot, language }: {
+export function V2SubagentCard({ subagent, snapshot, language, renderMarkdown = true }: {
   subagent: ChatV2Subagent;
   snapshot?: ChatV2Snapshot;
   language: Language;
+  renderMarkdown?: boolean;
 }) {
   const running = subagent.status === "running" || subagent.status === "waiting";
   const [expanded, setExpanded] = useState(running);
@@ -173,7 +178,7 @@ export function V2SubagentCard({ subagent, snapshot, language }: {
               language={language}
             />
           ) : (
-            <V2FeedMessage key={item.key} item={item} language={language} />
+            <V2FeedMessage key={item.key} item={item} language={language} renderMarkdown={renderMarkdown} />
           )
         ))}
       </div>
@@ -181,15 +186,29 @@ export function V2SubagentCard({ subagent, snapshot, language }: {
   );
 }
 
-export function V2FeedMessage({ item, language, sending }: {
+export function V2FeedMessage({ item, language, sending, renderMarkdown = true }: {
   item: ChatV2FeedMessage;
   language: Language;
   /** The optimistic user row is still being delivered to OpenCode. */
   sending?: boolean;
+  /** Render assistant text as Markdown; false shows raw Markdown source for exact copying. */
+  renderMarkdown?: boolean;
 }) {
   const { message } = item;
   const label = message.role === "user" ? translate(language, "you") : message.role === "assistant" ? translate(language, "openCode") : message.role;
   const time = formatMessageTime(language, message.createdAt);
+  const [copied, setCopied] = useState(false);
+  const copySource = message.role === "assistant" ? rawMarkdownText(item.parts) : "";
+  const copyResponse = async () => {
+    if (!copySource) return;
+    try {
+      await window.opencode.copyText(copySource);
+    } catch {
+      try { await navigator.clipboard.writeText(copySource); } catch { /* clipboard unavailable */ }
+    }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1600);
+  };
   if (!item.parts.length) return null;
   return (
     <article className={`message ${message.role === "user" ? "user" : "assistant"} v2-message ${sending ? "pending" : ""}`}>
@@ -207,10 +226,23 @@ export function V2FeedMessage({ item, language, sending }: {
             {message.role === "assistant" && (
               <span className={`v2-msg-status ${message.status ?? "completed"}`}>{message.status ?? "completed"}</span>
             )}
+            {message.role === "assistant" && copySource && (
+              <button
+                type="button"
+                className={`copy-answer-button ${copied ? "copied" : ""}`}
+                title={translate(language, "copyAnswer")}
+                aria-label={translate(language, "copyAnswer")}
+                onClick={() => void copyResponse()}
+              >
+                {copied ? <Check size={13} /> : <Copy size={13} />}
+              </button>
+            )}
           </div>
         </div>
         <div className="v2-parts">
-          {item.parts.map((part) => <V2PartContent key={part.id} part={part} />)}
+          {item.parts.map((part) => (
+            <V2PartContent key={part.id} part={part} markdown={renderMarkdown && message.role === "assistant"} />
+          ))}
         </div>
       </div>
     </article>
