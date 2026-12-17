@@ -234,6 +234,9 @@ function createWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // Keep CSS pixels at 1:1 with the OS display scale (Chromium still applies devicePixelRatio).
+      // Readability is tuned in src/style.css tokens, not by an implicit zoom factor.
+      zoomFactor: 1,
     },
   });
 
