@@ -100,12 +100,13 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .new-project-button { display: flex; align-items: center; justify-content: center; gap: 7px; margin: 11px 2px; padding: 8px; border: 1px dashed #353940; border-radius: 7px; color: var(--subtle); background: transparent; font-size: var(--fs-sm); cursor: pointer; }
 .new-project-button:hover { color: var(--accent); border-color: #6a7e4a; background: #171b14; }
 .sidebar-bottom { margin-top: auto; padding: 13px 8px 2px; border-top: 1px solid var(--line); }
-.execution-mode { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 5px; color: var(--meta); font-size: var(--fs-xs); }
-.execution-mode strong { color: var(--subtle); font-family: var(--mono); font-size: var(--fs-xs); letter-spacing: .2px; }
+.execution-mode { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; color: var(--meta); font-size: 10px; white-space: nowrap; }
+.execution-mode > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.execution-mode strong { flex: 0 0 auto; color: var(--subtle); font-family: var(--mono); font-size: 10px; letter-spacing: .1px; }
 .execution-mode.sandbox strong { color: #c7f36b; }
 .execution-mode.checking strong { color: var(--subtle); }
 .execution-mode.unavailable strong { color: #e5a099; }
-.sandbox-toggle { width: 100%; display: flex; align-items: center; gap: 9px; padding: 7px 0; border: 0; color: var(--subtle); background: transparent; font-size: var(--fs-sm); text-align: left; cursor: pointer; }
+.sandbox-toggle { width: 100%; display: flex; align-items: center; gap: 9px; padding: 7px 0; border: 0; color: var(--subtle); background: transparent; font-size: var(--fs-sm); text-align: left; white-space: nowrap; cursor: pointer; }
 .sandbox-toggle:disabled, .sandbox-config:disabled { opacity: .5; cursor: not-allowed; }
 .switch { width: 26px; height: 15px; position: relative; border-radius: 9px; background: #373b43; transition: background .15s ease; }
 .switch span { width: 11px; height: 11px; position: absolute; top: 2px; left: 2px; border-radius: 50%; background: #b1b5bc; transition: transform .15s ease; }
@@ -628,5 +629,6 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .runtime-info-body p { margin: 0; color: var(--muted); font-size: 12px; line-height: 18px; }
 .runtime-info-output, .runtime-info-error { flex: 1; min-height: 260px; margin: 0; padding: 12px; overflow: auto; border: 1px solid #252a31; border-radius: 8px; color: #d2d7e0; background: #0d1013; font-family: var(--mono); font-size: 12px; line-height: 1.6; white-space: pre-wrap; }
 .runtime-info-error { color: #e7a198; }
-.sandbox-config-row { display: flex; gap: 6px; }
-.sandbox-config-row .sandbox-config { flex: 1; }
+.sandbox-config-row { display: flex; gap: 6px; margin-bottom: 2px; }
+.sandbox-config-row .sandbox-config { width: auto; min-width: 0; flex: 1; padding: 5px 6px; border: 1px solid #2a2e35; border-radius: 5px; color: var(--subtle); background: #14171b; font-size: var(--fs-xs); text-align: center; white-space: nowrap; }
+.sandbox-config-row .sandbox-config:hover { color: var(--accent); border-color: #4a5a33; background: #171b14; }

@@ -22,6 +22,8 @@ test("chat typography keeps a comfortable reading scale and line height", async 
   assert.match(css, /\.message-body pre \{[^}]*font-size:\s*var\(--fs-chat\)/);
   assert.match(css, /\.message-body pre \{[^}]*line-height:\s*var\(--lh-chat\)/);
   assert.match(css, /\.v2-text \{[^}]*font-size:\s*var\(--fs-chat\)/);
+  assert.match(css, /\.execution-mode \{[^}]*white-space:\s*nowrap/);
+  assert.match(css, /\.sandbox-config-row \.sandbox-config \{[^}]*white-space:\s*nowrap/);
 });
 
 test("text palette avoids low-contrast muted colors on dark panels", async () => {
