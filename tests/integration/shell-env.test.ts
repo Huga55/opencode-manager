@@ -243,6 +243,206 @@ exit 0
   }
 });
 
+test("sandbox server omits creation-only limits when the sandbox already exists", { skip, timeout: 120_000 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "chatv2-sbx-existing-"));
+  const home = path.join(root, "home");
+  const bin = path.join(root, "bin");
+  const workspace = path.join(root, "workspace");
+  const sbxLog = path.join(root, "sbx-log.txt");
+  const state = path.join(root, "sandbox-exists");
+  const imported = path.join(root, "imported.json");
+  const hostCreds = path.join(root, "host-creds.json");
+  const serverJs = path.join(root, "fake-sbx-server.cjs");
+  await mkdir(home, { recursive: true });
+  await mkdir(bin, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+
+  const credentials = JSON.stringify([{
+    id: "cred_test",
+    integrationID: "opencode",
+    label: "Personal",
+    active: true,
+    value: { type: "key", key: "secret-value" },
+  }]);
+  await writeFile(hostCreds, credentials, "utf8");
+
+  await writeFile(serverJs, `const http = require("node:http");
+const server = http.createServer((req, res) => {
+  if (req.url === "/api/event") {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('data: {"type":"server.connected"}\\n\\n');
+    return;
+  }
+  if (req.method === "POST" && req.url === "/api/session") {
+    req.resume();
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: { id: "ses_sandbox_existing", title: "existing" } }));
+    return;
+  }
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ data: [] }));
+});
+server.listen(0, "127.0.0.1", () => {
+  console.log("server listening on http://127.0.0.1:" + server.address().port);
+  console.log("server password test-password");
+});
+`, "utf8");
+
+  const fakeOpencode = path.join(bin, "opencode");
+  await writeFile(fakeOpencode, `#!/usr/bin/env bash\nif [[ "$*" == *"auth export"* ]]; then\n  cat ${JSON.stringify(hostCreds)}\n  exit 0\nfi\nexit 1\n`, "utf8");
+  await chmod(fakeOpencode, 0o755);
+
+  const fakeSbx = path.join(root, "sbx-fake");
+  await writeFile(fakeSbx, `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(sbxLog)}
+state=${JSON.stringify(state)}
+imported=${JSON.stringify(imported)}
+if [ "$1" = "exec" ]; then
+  if [ "$2" = "-i" ] && [ "$4" = "bash" ] && [ "$5" = "-lc" ]; then exec bash -c "$6"; fi
+  if [ "$3" = "bash" ] && [ "$4" = "-lc" ]; then exec bash -c "$5"; fi
+fi
+case "$*" in
+  *"auth export"*)
+    if [ ! -f "$state" ]; then exit 1; fi
+    if [ -f "$imported" ]; then cat ${JSON.stringify(hostCreds)}; else echo "[]"; fi
+    ;;
+  *"auth import"*)
+    cat > "$imported"
+    ;;
+  *"--version"*)
+    if [[ "$*" == *"--memory"* || "$*" == *"--cpus"* ]] && [ -f "$state" ]; then
+      echo "error: sandbox 'existing' already exists; --memory, --cpus can only be used when creating a new sandbox" >&2
+      exit 1
+    fi
+    touch "$state"
+    ;;
+  *"serve"*)
+    if [[ "$*" == *"--memory"* || "$*" == *"--cpus"* ]] && [ -f "$state" ]; then
+      echo "error: sandbox 'existing' already exists; --memory, --cpus can only be used when creating a new sandbox" >&2
+      exit 1
+    fi
+    touch "$state"
+    exec ${JSON.stringify(process.execPath)} ${JSON.stringify(serverJs)}
+    ;;
+esac
+exit 0
+`, "utf8");
+  await chmod(fakeSbx, 0o755);
+  await writeFile(path.join(home, ".bashrc"), `export PATH=${JSON.stringify(`${bin}:`)}"$PATH"\n`, "utf8");
+
+  const manager = new ChatV2Manager({ gitBashPath: BASH });
+  manager.setSandboxLimits("800m", 1);
+  try {
+    await withHome(home, async () => {
+      const created = await manager.ensureSession("p", workspace, fakeSbx, undefined, "limits test");
+      assert.equal(created.id, "ses_sandbox_existing");
+    });
+    const log = await readFile(sbxLog, "utf8");
+    const lines = log.split(/\r?\n/).filter(Boolean);
+    assert.ok(lines.some((line) => /^run /.test(line) && /--version/.test(line) && /--cpus 1/.test(line) && /--memory 800m/.test(line)), "creation still receives the configured limits");
+    const serveLines = lines.filter((line) => /^run /.test(line) && /\bserve\b/.test(line));
+    assert.ok(serveLines.length > 0, "the server was launched through sbx run");
+    for (const line of serveLines) {
+      assert.doesNotMatch(line, /--cpus|--memory/, "an existing sandbox must not receive creation-only limits");
+    }
+    assert.match(log, /exec .* auth import/, "host credentials are still imported into the sandbox");
+  } finally {
+    manager.shutdown();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test("sandbox server retries without limits when the sandbox exists but the probe failed", { skip, timeout: 120_000 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "chatv2-sbx-retry-"));
+  const home = path.join(root, "home");
+  const bin = path.join(root, "bin");
+  const workspace = path.join(root, "workspace");
+  const sbxLog = path.join(root, "sbx-log.txt");
+  const state = path.join(root, "sandbox-exists");
+  const serverJs = path.join(root, "fake-sbx-retry-server.cjs");
+  await mkdir(home, { recursive: true });
+  await mkdir(bin, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+  await writeFile(state, "exists", "utf8");
+
+  await writeFile(serverJs, `const http = require("node:http");
+const server = http.createServer((req, res) => {
+  if (req.url === "/api/event") {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('data: {"type":"server.connected"}\\n\\n');
+    return;
+  }
+  if (req.method === "POST" && req.url === "/api/session") {
+    req.resume();
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: { id: "ses_sandbox_retry", title: "retry" } }));
+    return;
+  }
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ data: [] }));
+});
+server.listen(0, "127.0.0.1", () => {
+  console.log("server listening on http://127.0.0.1:" + server.address().port);
+  console.log("server password test-password");
+});
+`, "utf8");
+
+  const fakeOpencode = path.join(bin, "opencode");
+  await writeFile(fakeOpencode, `#!/usr/bin/env bash\nexit 1\n`, "utf8");
+  await chmod(fakeOpencode, 0o755);
+
+  const fakeSbx = path.join(root, "sbx-fake");
+  await writeFile(fakeSbx, `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(sbxLog)}
+state=${JSON.stringify(state)}
+if [ "$1" = "exec" ]; then
+  if [ "$2" = "-i" ] && [ "$4" = "bash" ] && [ "$5" = "-lc" ]; then exec bash -c "$6"; fi
+  if [ "$3" = "bash" ] && [ "$4" = "-lc" ]; then exec bash -c "$5"; fi
+fi
+case "$*" in
+  *"auth export"*) exit 1 ;;
+  *"--version"*)
+    if [[ "$*" == *"--memory"* || "$*" == *"--cpus"* ]] && [ -f "$state" ]; then
+      echo "error: sandbox 'existing' already exists; --memory, --cpus can only be used when creating a new sandbox" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  *"serve"*)
+    if [[ "$*" == *"--memory"* || "$*" == *"--cpus"* ]] && [ -f "$state" ]; then
+      echo "error: sandbox 'existing' already exists; --memory, --cpus can only be used when creating a new sandbox" >&2
+      exit 1
+    fi
+    exec ${JSON.stringify(process.execPath)} ${JSON.stringify(serverJs)}
+    ;;
+esac
+exit 0
+`, "utf8");
+  await chmod(fakeSbx, 0o755);
+  await writeFile(path.join(home, ".bashrc"), `export PATH=${JSON.stringify(`${bin}:`)}"$PATH"\n`, "utf8");
+
+  const logs: string[] = [];
+  const manager = new ChatV2Manager({ gitBashPath: BASH, log: (message) => logs.push(message) });
+  manager.setSandboxLimits("800m", 1);
+  try {
+    await withHome(home, async () => {
+      const created = await manager.ensureSession("p", workspace, fakeSbx, undefined, "retry test");
+      assert.equal(created.id, "ses_sandbox_retry");
+    });
+    const log = await readFile(sbxLog, "utf8");
+    const serveLines = log.split(/\r?\n/).filter((line) => /^run /.test(line) && /\bserve\b/.test(line));
+    assert.equal(serveLines.length, 2, "the failed limited launch is retried once without limits");
+    assert.match(serveLines[0]!, /--cpus 1/);
+    assert.doesNotMatch(serveLines[1]!, /--cpus|--memory/);
+    assert.ok(logs.some((line) => /retrying server launch without resource limits/.test(line)), "the fallback is logged");
+  } finally {
+    manager.shutdown();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
 test("the OpenCode server is spawned with the terminal environment and PATH", { skip, timeout: 120_000 }, async () => {
   const root = await mkdtemp(path.join(tmpdir(), "chatv2-routing-"));
   const home = path.join(root, "home");

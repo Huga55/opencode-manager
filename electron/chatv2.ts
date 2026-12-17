@@ -59,6 +59,14 @@ export function sandboxNameForCwd(cwd: string): string {
   return `opencode-manager-${base}-${hash}`;
 }
 
+/**
+ * `sbx run --name <existing> --cpus … --memory …` exits with this error: resource limits may
+ * only be passed when creating a sandbox. Recovery is to rerun `sbx run` without the limits.
+ */
+export function isSandboxAlreadyExistsError(message: string): boolean {
+  return /already exists/i.test(message) && /can only be used when creating|--(?:memory|cpus)\b/i.test(message);
+}
+
 export type V2RuntimeStatus = {
   projectName: string;
   mode: "local" | "sandbox";
@@ -166,6 +174,8 @@ type ServerHandle = {
   /** Delayed retry for a failed resync, so a session cannot stay `stale` forever. */
   resyncRetry?: ReturnType<typeof setTimeout>;
   resyncRetries?: number;
+  /** True while replacing a failed `sbx run` child with one that omits resource limits. */
+  retrying?: boolean;
 };
 
 type ApiResult = { res: Response; bodyText: string; json: unknown };
@@ -616,7 +626,7 @@ export class ChatV2Manager extends EventEmitter {
    * the in-sandbox server starts, and only adds integrations the sandbox does not have yet, so a
    * token refreshed inside the sandbox is never overwritten by a stale host copy.
    */
-  private async prepareSandboxAuth(sandboxExe: string, sandboxName: string, cwd: string): Promise<void> {
+  private async prepareSandboxAuth(sandboxExe: string, sandboxName: string, cwd: string): Promise<boolean> {
     const exe = this.sandboxExeCommand(sandboxExe);
     const name = this.shellQuote(sandboxName);
     const host = await this.exportHostCredentials(cwd);
@@ -631,22 +641,13 @@ export class ChatV2Manager extends EventEmitter {
         hostIds = ["opencode"];
       }
     }
-    if (!hostIds.length) {
-      if (v1 && Object.keys(v1).length) {
-        this.log(`sandbox auth: host 1.x auth.json providers=${Object.keys(v1).join(",")} apiKey=${Boolean(this.v1ApiKey(v1))}`);
-      } else if (host.error) {
-        this.log(`sandbox auth: host export failed name=${sandboxName} error=${host.error}`);
-      } else {
-        this.log(`sandbox auth: host has no stored credentials name=${sandboxName}`);
-      }
-      return;
-    }
     let existing = await this.exportSandboxCredentials(sandboxExe, sandboxName, cwd);
-    if (existing.error) {
+    let sandboxExists = !existing.error;
+    if (!sandboxExists) {
       // The sandbox does not exist yet (or cannot be probed). Create it through the same
       // `sbx run ... -- <args>` path as the server launch: `sbx create` hangs silently on current
       // kit-based sbx builds, and `run --detach` kept an attached agent alive. `--version` exits
-      // immediately while leaving the sandbox initialized for the auth import below.
+      // immediately while leaving the sandbox initialized for the server and auth import below.
       const limits = this.sandboxLimitArgs();
       const createCommand = `${exe} run --name ${name}${limits ? ` ${limits}` : ""} opencode -- '--version'`;
       this.log(`sandbox auth: preparing sandbox name=${sandboxName} cpus=${this.sandboxCpus || "auto"} memory=${this.sandboxMemory || "auto"}`);
@@ -660,19 +661,37 @@ export class ChatV2Manager extends EventEmitter {
           },
         });
       } catch (error) {
-        this.log(`sandbox auth: sandbox preparation failed name=${sandboxName}: ${this.errMsg(error)}`);
+        const message = this.errMsg(error);
+        if (isSandboxAlreadyExistsError(message)) {
+          // The sandbox already exists, so it simply does not accept creation-only limits.
+          this.log(`sandbox auth: sandbox already exists, continuing name=${sandboxName}`);
+        } else {
+          this.log(`sandbox auth: sandbox preparation failed name=${sandboxName}: ${message}`);
+        }
       }
       existing = await this.exportSandboxCredentials(sandboxExe, sandboxName, cwd);
+      sandboxExists = !existing.error;
+    }
+    if (!hostIds.length) {
+      if (v1 && Object.keys(v1).length) {
+        this.log(`sandbox auth: host 1.x auth.json providers=${Object.keys(v1).join(",")} apiKey=${Boolean(this.v1ApiKey(v1))}`);
+      } else if (host.error) {
+        this.log(`sandbox auth: host export failed name=${sandboxName} error=${host.error}`);
+      } else {
+        this.log(`sandbox auth: host has no stored credentials name=${sandboxName}`);
+      }
+      return sandboxExists;
     }
     if (existing.error) this.log(`sandbox auth: sandbox export failed name=${sandboxName} error=${existing.error}`);
     const missing = hostIds.filter((id) => !existing.integrations.includes(id));
     if (!missing.length) {
       this.log(`sandbox auth: credentials already present name=${sandboxName} integrations=${existing.integrations.join(",")}`);
-      return;
+      return sandboxExists;
     }
     await this.importSandboxCredentials(sandboxExe, sandboxName, cwd, credentialsPayload!);
     const after = await this.exportSandboxCredentials(sandboxExe, sandboxName, cwd);
     this.log(`sandbox auth: imported host credentials name=${sandboxName} added=${missing.join(",")} ok=${missing.every((id) => after.integrations.includes(id))}`);
+    return sandboxExists;
   }
 
   private async readCredentials(server: ServerHandle): Promise<string[]> {
@@ -885,7 +904,7 @@ export class ChatV2Manager extends EventEmitter {
     const key = `${mode}::${cwd.toLowerCase()}`;
     const existing = this.servers.get(key);
     if (existing) {
-      if (existing.child.exitCode === null && !existing.child.killed) {
+      if (existing.retrying || (existing.child.exitCode === null && !existing.child.killed)) {
         this.setRuntime(key, projectName, mode, "running");
         this.touchServer(key);
         return existing;
@@ -920,9 +939,12 @@ export class ChatV2Manager extends EventEmitter {
     // Sandbox mode: `sbx run --name <name> opencode -- serve ...` creates (or restarts) a
     // dedicated sandbox for this workspace and runs the OpenCode server INSIDE it.
     const sandboxName = sandboxExe ? this.sandboxName(cwd) : undefined;
+    let sandboxReady = false;
     if (sandboxExe && sandboxName) {
       // Host credentials are not visible inside the sandbox; bridge them before the server starts.
-      try { await this.prepareSandboxAuth(sandboxExe, sandboxName, cwd); }
+      // This also tells us whether the sandbox already exists: `sbx run` only accepts `--cpus`
+      // and `--memory` while creating a new sandbox, and rejects them for an existing one.
+      try { sandboxReady = await this.prepareSandboxAuth(sandboxExe, sandboxName, cwd); }
       catch (error) { this.log(`sandbox auth prep failed name=${sandboxName}: ${this.errMsg(error)}`); }
     }
     // Pass the OpenCode API key from the user's Git Bash into the agent session (`-e KEY` takes the
@@ -940,26 +962,35 @@ export class ChatV2Manager extends EventEmitter {
     }
     const sandboxEnvArgs = sandboxExe && hostOpencodeKey ? " -e OPENCODE_API_KEY" : "";
     if (sandboxEnvArgs) this.log(`sandbox env passthrough: OPENCODE_API_KEY (from ${keySource})`);
-    const sandboxLimits = sandboxExe ? this.sandboxLimitArgs() : "";
-    const command = sandboxExe && sandboxName
-      ? `${this.sandboxExeCommand(sandboxExe)} run --name ${this.shellQuote(sandboxName)}${sandboxLimits ? ` ${sandboxLimits}` : ""}${sandboxEnvArgs} opencode -- ${quotedArgs}`
-      : serverInner;
-
-    this.log(`starting server mode=${mode} project=${projectName} cwd=${cwd} cmd=${command}`);
+    const buildCommand = (includeLimits: boolean): string => {
+      const sandboxLimits = sandboxExe && includeLimits ? this.sandboxLimitArgs() : "";
+      return sandboxExe && sandboxName
+        ? `${this.sandboxExeCommand(sandboxExe)} run --name ${this.shellQuote(sandboxName)}${sandboxLimits ? ` ${sandboxLimits}` : ""}${sandboxEnvArgs} opencode -- ${quotedArgs}`
+        : serverInner;
+    };
     // On POSIX hosts the launcher is a shell, so the real `opencode serve` process is a
     // grandchild. Make the launcher a process-group leader so cleanup can stop the whole tree
     // instead of leaving orphaned servers behind. Windows keeps the plain spawn (the app target).
     const posix = process.platform !== "win32";
-    const launch = await this.shellEnv.launch(command, Boolean(sandboxExe));
-    const spawnEnv = hostOpencodeKey ? { ...(launch.env ?? process.env), OPENCODE_API_KEY: hostOpencodeKey } : launch.env;
-    const child = spawn(this.opts.gitBashPath, launch.args, {
-      cwd,
-      env: spawnEnv,
-      windowsHide: true,
-      detached: posix,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    this.log(`server spawned pid=${child.pid ?? "unknown"} mode=${mode} cwd=${cwd}`);
+    const spawnServerChild = async (includeLimits: boolean) => {
+      const command = buildCommand(includeLimits);
+      this.log(`starting server mode=${mode} project=${projectName} cwd=${cwd} cmd=${command}`);
+      const launch = await this.shellEnv.launch(command, Boolean(sandboxExe));
+      const spawnEnv = hostOpencodeKey ? { ...(launch.env ?? process.env), OPENCODE_API_KEY: hostOpencodeKey } : launch.env;
+      const child = spawn(this.opts.gitBashPath!, launch.args, {
+        cwd,
+        env: spawnEnv,
+        windowsHide: true,
+        detached: posix,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      this.log(`server spawned pid=${child.pid ?? "unknown"} mode=${mode} cwd=${cwd}`);
+      return child;
+    };
+    // Only pass creation-only limits when the sandbox did not exist yet. If the probe failed and
+    // it turns out to exist after all, the close handler retries once without limits.
+    const initialLimits = Boolean(sandboxExe && sandboxName) && !sandboxReady;
+    const child = await spawnServerChild(initialLimits);
 
     let resolvedUrl = "";
     let readySettled = false;
@@ -993,83 +1024,118 @@ export class ChatV2Manager extends EventEmitter {
     // the timer, so a healthy long initialization is not killed by an arbitrary total deadline.
     const startupTimeoutMs = 180000;
     let startupWatchdog: ReturnType<typeof setTimeout> | undefined;
+    let startupHeartbeat: ReturnType<typeof setInterval> | undefined;
     const startedAt = Date.now();
-    const startupHeartbeat = setInterval(() => {
-      if (resolvedUrl) return;
-      const last = recent.length ? recent[recent.length - 1] : "(no output)";
-      this.log(`[serve:${mode}:pid=${child.pid ?? "?"}] still waiting for listening URL (${Math.round((Date.now() - startedAt) / 1000)}s), last=${last.slice(0, 200)}`);
-    }, 30_000);
-    startupHeartbeat.unref?.();
+    const stopStartupTimers = () => {
+      if (startupHeartbeat) { clearInterval(startupHeartbeat); startupHeartbeat = undefined; }
+      if (startupWatchdog) { clearTimeout(startupWatchdog); startupWatchdog = undefined; }
+    };
+    const startStartupHeartbeat = () => {
+      if (startupHeartbeat) clearInterval(startupHeartbeat);
+      startupHeartbeat = setInterval(() => {
+        if (resolvedUrl) return;
+        const last = recent.length ? recent[recent.length - 1] : "(no output)";
+        this.log(`[serve:${mode}:pid=${handle.child.pid ?? "?"}] still waiting for listening URL (${Math.round((Date.now() - startedAt) / 1000)}s), last=${last.slice(0, 200)}`);
+      }, 30_000);
+      startupHeartbeat.unref?.();
+    };
     const armStartupWatchdog = () => {
       if (startupWatchdog) clearTimeout(startupWatchdog);
       startupWatchdog = setTimeout(() => {
         if (resolvedUrl) return;
         const tail = recent.length ? ` Recent output: ${recent.slice(-8).join(" | ")}` : "";
-        failReady(new Error(`Timed out waiting for OpenCode serve to report listening URL (${mode}, pid=${child.pid ?? "unknown"}, cwd=${cwd}, no output for ${Math.round(startupTimeoutMs / 1000)}s).${tail}`));
-        this.killChildTree(child);
+        failReady(new Error(`Timed out waiting for OpenCode serve to report listening URL (${mode}, pid=${handle.child.pid ?? "unknown"}, cwd=${cwd}, no output for ${Math.round(startupTimeoutMs / 1000)}s).${tail}`));
+        this.killChildTree(handle.child);
       }, startupTimeoutMs);
       startupWatchdog.unref?.();
     };
-    armStartupWatchdog();
-    const onData = (chunk: Buffer) => {
-      if (!resolvedUrl) armStartupWatchdog();
-      const text = chunk.toString();
-      buf += text;
-      const lines = buf.split(/\r?\n/);
-      buf = lines.pop() ?? "";
-      for (const line of lines) {
-        if (line.trim()) {
-          const safe = line.trim().replace(/(server password\s+)\S+/i, "$1[redacted]");
-          this.log(`[serve:${mode}:pid=${child.pid ?? "?"}] ${safe.slice(0, 500)}`);
-          pushRecent(line);
+    let retriedWithoutLimits = false;
+    const retryWithoutLimits = () => {
+      retriedWithoutLimits = true;
+      handle.retrying = true;
+      stopStartupTimers();
+      this.log(`sandbox already exists name=${sandboxName}; retrying server launch without resource limits`);
+      void spawnServerChild(false).then((next) => {
+        if (this.servers.get(key) !== handle) {
+          this.killChildTree(next);
+          return;
         }
-        const passwordMatch = /server password\s+(\S+)/i.exec(line);
-        if (passwordMatch && !handle.password) {
-          handle.password = passwordMatch[1];
-          this.log(`server password captured pid=${child.pid ?? "unknown"} mode=${mode}`);
-        }
-        const urlMatch = /listening on (https?:\/\/[^\s]+)/i.exec(line);
-        if (urlMatch && !resolvedUrl) {
-          resolvedUrl = urlMatch[1].replace(/\/+$/, "");
-          clearInterval(startupHeartbeat);
-          if (startupWatchdog) { clearTimeout(startupWatchdog); startupWatchdog = undefined; }
-          handle.url = resolvedUrl;
-          this.log(`server reported url=${resolvedUrl} pid=${child.pid ?? "unknown"} mode=${mode}`);
-          void this.waitForHealthy(handle, mode).then(() => {
-            this.log(`server healthy url=${resolvedUrl} pid=${child.pid ?? "unknown"} mode=${mode}`);
-            void this.logServerCredentials(handle);
-            succeedReady();
-            this.startSse(handle, projectName).catch((error) => this.log(`sse start failed: ${this.errMsg(error)}`));
-          }).catch((error) => {
-            const err = error instanceof Error ? error : new Error(String(error));
-            this.log(`server health check failed url=${resolvedUrl} pid=${child.pid ?? "unknown"} mode=${mode}: ${this.errMsg(err)}`);
-            failReady(err);
-            this.cleanupIfCurrent(key, handle);
-          });
-        }
-      }
+        handle.child = next;
+        handle.retrying = false;
+        attachChild(next, false);
+      }).catch((error: unknown) => {
+        const err = error instanceof Error ? error : new Error(String(error));
+        handle.retrying = false;
+        failReady(new Error(`Failed to start OpenCode serve without sandbox limits (${mode}, cwd=${cwd}): ${this.errMsg(err)}`));
+        this.cleanupIfCurrent(key, handle);
+      });
     };
-    child.stdout.on("data", onData);
-    child.stderr.on("data", onData);
-    child.on("error", (error) => {
-      const err = error instanceof Error ? error : new Error(String(error));
-      if (!resolvedUrl) failReady(new Error(`Failed to start OpenCode serve (${mode}, cwd=${cwd}): ${this.errMsg(err)}`));
-      this.cleanupIfCurrent(key, handle);
-    });
-    child.on("close", (code, signal) => {
-      this.log(`server exited pid=${child.pid ?? "unknown"} mode=${mode} code=${code ?? "null"} signal=${signal ?? "null"} url=${resolvedUrl || "(none)"}`);
-      if (!resolvedUrl) {
-        const tail = recent.length ? ` Recent output: ${recent.slice(-8).join(" | ")}` : "";
-        failReady(new Error(`OpenCode serve exited before becoming ready (${mode}, code ${code ?? "unknown"}, signal ${signal ?? "unknown"}, cwd=${cwd}).${tail} Check that 'opencode serve' works in this project.`));
-      }
-      this.cleanupIfCurrent(key, handle);
-    });
-
-    // Clear the startup watchdog/heartbeat when the process closes.
-    handle.child.once("close", () => {
-      clearInterval(startupHeartbeat);
-      if (startupWatchdog) clearTimeout(startupWatchdog);
-    });
+    const attachChild = (child: ChildProcessWithoutNullStreams, includeLimits: boolean) => {
+      buf = "";
+      startStartupHeartbeat();
+      armStartupWatchdog();
+      const onData = (chunk: Buffer) => {
+        if (!resolvedUrl) armStartupWatchdog();
+        const text = chunk.toString();
+        buf += text;
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() ?? "";
+        for (const line of lines) {
+          if (line.trim()) {
+            const safe = line.trim().replace(/(server password\s+)\S+/i, "$1[redacted]");
+            this.log(`[serve:${mode}:pid=${child.pid ?? "?"}] ${safe.slice(0, 500)}`);
+            pushRecent(line);
+          }
+          const passwordMatch = /server password\s+(\S+)/i.exec(line);
+          if (passwordMatch && !handle.password) {
+            handle.password = passwordMatch[1];
+            this.log(`server password captured pid=${child.pid ?? "unknown"} mode=${mode}`);
+          }
+          const urlMatch = /listening on (https?:\/\/[^\s]+)/i.exec(line);
+          if (urlMatch && !resolvedUrl) {
+            resolvedUrl = urlMatch[1].replace(/\/+$/, "");
+            stopStartupTimers();
+            handle.url = resolvedUrl;
+            this.log(`server reported url=${resolvedUrl} pid=${child.pid ?? "unknown"} mode=${mode}`);
+            void this.waitForHealthy(handle, mode).then(() => {
+              this.log(`server healthy url=${resolvedUrl} pid=${child.pid ?? "unknown"} mode=${mode}`);
+              void this.logServerCredentials(handle);
+              succeedReady();
+              this.startSse(handle, projectName).catch((error) => this.log(`sse start failed: ${this.errMsg(error)}`));
+            }).catch((error) => {
+              const err = error instanceof Error ? error : new Error(String(error));
+              this.log(`server health check failed url=${resolvedUrl} pid=${child.pid ?? "unknown"} mode=${mode}: ${this.errMsg(err)}`);
+              failReady(err);
+              this.cleanupIfCurrent(key, handle);
+            });
+          }
+        }
+      };
+      child.stdout.on("data", onData);
+      child.stderr.on("data", onData);
+      child.on("error", (error) => {
+        if (handle.child !== child) return;
+        stopStartupTimers();
+        const err = error instanceof Error ? error : new Error(String(error));
+        if (!resolvedUrl) failReady(new Error(`Failed to start OpenCode serve (${mode}, cwd=${cwd}): ${this.errMsg(err)}`));
+        this.cleanupIfCurrent(key, handle);
+      });
+      child.on("close", (code, signal) => {
+        if (handle.child !== child) return;
+        stopStartupTimers();
+        this.log(`server exited pid=${child.pid ?? "unknown"} mode=${mode} code=${code ?? "null"} signal=${signal ?? "null"} url=${resolvedUrl || "(none)"}`);
+        if (!resolvedUrl) {
+          if (includeLimits && !retriedWithoutLimits && isSandboxAlreadyExistsError(recent.join("\n"))) {
+            retryWithoutLimits();
+            return;
+          }
+          const tail = recent.length ? ` Recent output: ${recent.slice(-8).join(" | ")}` : "";
+          failReady(new Error(`OpenCode serve exited before becoming ready (${mode}, code ${code ?? "unknown"}, signal ${signal ?? "unknown"}, cwd=${cwd}).${tail} Check that 'opencode serve' works in this project.`));
+        }
+        this.cleanupIfCurrent(key, handle);
+      });
+    };
+    attachChild(child, initialLimits);
     return handle;
   }
 
