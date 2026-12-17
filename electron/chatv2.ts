@@ -398,12 +398,16 @@ export class ChatV2Manager extends EventEmitter {
    * the nested `sbx.exe` process stayed alive after a timeout, kept working on the same sandbox
    * name and made every later attempt hang behind the orphan.
    */
-  private killChildTree(child: { pid?: number; killed?: boolean; kill: () => boolean }): void {
+  private killChildTree(child: { pid?: number; killed?: boolean; kill: () => boolean }, processGroup = false): void {
     if (process.platform === "win32" && child.pid) {
       try {
         const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
         killer.once("error", () => { /* fall back to child.kill below */ });
       } catch { /* fall back to child.kill below */ }
+    } else if (process.platform !== "win32" && processGroup && child.pid) {
+      // The launcher was spawned detached, so its pid is the process-group id: kill bash + sbx + curl
+      // instead of leaving a hung `sbx exec` holding the sandbox connection.
+      try { process.kill(-child.pid, "SIGKILL"); } catch { /* group already gone */ }
     }
     try { if (!child.killed) child.kill(); } catch { /* already gone */ }
   }
@@ -818,16 +822,24 @@ export class ChatV2Manager extends EventEmitter {
     const safeCmd = command.replace(/(Authorization:\s*Basic\s+)[A-Za-z0-9+/=]+/gi, "$1[redacted]");
     this.log(`sandbox http ${method} ${url} cmd=${safeCmd}`);
     const launch = await this.shellEnv.launch(command, true);
+    const posix = process.platform !== "win32";
     const output = await new Promise<string>((resolve, reject) => {
-      const child = spawn(this.opts.gitBashPath!, launch.args, { cwd: server.cwd, env: launch.env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+      const child = spawn(this.opts.gitBashPath!, launch.args, {
+        cwd: server.cwd,
+        env: launch.env,
+        windowsHide: true,
+        detached: posix,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
       if (body !== undefined) {
+        child.stdin.on("error", () => { /* child may exit before consuming stdin */ });
         child.stdin.write(body);
         child.stdin.end();
       }
       let buf = "";
       let err = "";
       const timer = setTimeout(() => {
-        try { if (!child.killed) child.kill(); } catch { /* */ }
+        this.killChildTree(child, posix);
         const detail = [err.trim() ? `stderr=${err.trim().slice(0, 400)}` : "", buf.trim() ? `stdout=${buf.trim().slice(0, 400)}` : ""].filter(Boolean).join(" | ");
         reject(new Error(`timeout after ${timeoutMs}ms${detail ? ` (${detail})` : ""}`));
       }, timeoutMs);
@@ -1345,8 +1357,15 @@ export class ChatV2Manager extends EventEmitter {
     this.log(`sse sandbox connect ${url} cmd=${safeCmd}`);
 
     const launch = await this.shellEnv.launch(command, true);
+    const posix = process.platform !== "win32";
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(this.opts.gitBashPath!, launch.args, { cwd: server.cwd, env: launch.env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+      const child = spawn(this.opts.gitBashPath!, launch.args, {
+        cwd: server.cwd,
+        env: launch.env,
+        windowsHide: true,
+        detached: posix,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
       let buf = "";
       let err = "";
       let dataLines: string[] = [];
@@ -1359,14 +1378,15 @@ export class ChatV2Manager extends EventEmitter {
         this.handleSseData(projectNameHint, server, data);
       };
       const onAbort = () => {
-        try { if (!child.killed) child.kill(); } catch { /* */ }
+        this.killChildTree(child, posix);
       };
       signal.addEventListener("abort", onAbort, { once: true });
       // A stalled `sbx exec curl` never exits on its own; without this watchdog the desktop would
       // silently stop receiving events for the whole project.
       const stallTimer = setInterval(() => {
-        if (Date.now() - lastDataAt <= SSE_STALL_TIMEOUT_MS) return;
+        if (stalled || Date.now() - lastDataAt <= SSE_STALL_TIMEOUT_MS) return;
         stalled = true;
+        clearInterval(stallTimer);
         this.log(`sse sandbox stalled for ${Math.round(SSE_STALL_TIMEOUT_MS / 1000)}s; reconnecting`);
         onAbort();
       }, 5_000);

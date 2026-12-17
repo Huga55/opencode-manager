@@ -493,3 +493,51 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(serverJs)}
     await rm(root, { recursive: true, force: true }).catch(() => undefined);
   }
 });
+
+test("a timed-out sandbox exec kills its whole process tree", { skip, timeout: 60_000 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "chatv2-sbx-timeout-"));
+  const workspace = path.join(root, "workspace");
+  const pidFile = path.join(root, "child.pid");
+  await mkdir(workspace, { recursive: true });
+
+  const fakeSbx = path.join(root, "sbx-fake");
+  await writeFile(fakeSbx, `#!/usr/bin/env bash
+if [ "$1" = "exec" ]; then
+  bash -c 'echo $$ > ${JSON.stringify(pidFile)}; exec sleep 60' &
+  wait $!
+  exit 0
+fi
+exit 0
+`, "utf8");
+  await chmod(fakeSbx, 0o755);
+
+  const manager = new ChatV2Manager({ gitBashPath: BASH });
+  try {
+    const fetchViaSandbox = (manager as unknown as {
+      fetchViaSandbox: (server: unknown, url: string, init: undefined, timeoutMs: number) => Promise<unknown>;
+    }).fetchViaSandbox.bind(manager);
+    const handle = { key: "sandbox::p", projectName: "p", cwd: workspace, sandboxExe: fakeSbx, sandboxName: "sandbox-test", url: "http://127.0.0.1:1" };
+    await assert.rejects(
+      () => fetchViaSandbox(handle, "http://127.0.0.1:1/api/session", undefined, 1500),
+      /timeout after 1500ms/,
+    );
+    const childPid = Number((await readFile(pidFile, "utf8")).trim());
+    assert.ok(childPid > 0, "the fake sbx reached its nested child process");
+    let alive = true;
+    for (let attempt = 0; attempt < 20 && alive; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      try {
+        const stat = await readFile(`/proc/${childPid}/stat`, "utf8");
+        const state = stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3);
+        alive = state !== "Z";
+      } catch {
+        alive = false;
+      }
+    }
+    assert.equal(alive, false, "the nested sbx/curl/sleep process must not survive a client timeout");
+  } finally {
+    manager.shutdown();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
