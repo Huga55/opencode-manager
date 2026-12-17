@@ -198,7 +198,7 @@ export function V2FeedMessage({ item, language, sending, renderMarkdown = true }
   const label = message.role === "user" ? translate(language, "you") : message.role === "assistant" ? translate(language, "openCode") : message.role;
   const time = formatMessageTime(language, message.createdAt);
   const [copied, setCopied] = useState(false);
-  const copySource = message.role === "assistant" ? rawMarkdownText(item.parts) : "";
+  const copySource = rawMarkdownText(item.parts);
   const copyResponse = async () => {
     if (!copySource) return;
     try {
@@ -226,7 +226,7 @@ export function V2FeedMessage({ item, language, sending, renderMarkdown = true }
             {message.role === "assistant" && (
               <span className={`v2-msg-status ${message.status ?? "completed"}`}>{message.status ?? "completed"}</span>
             )}
-            {message.role === "assistant" && copySource && (
+            {copySource && (
               <button
                 type="button"
                 className={`copy-answer-button ${copied ? "copied" : ""}`}
@@ -241,7 +241,7 @@ export function V2FeedMessage({ item, language, sending, renderMarkdown = true }
         </div>
         <div className="v2-parts">
           {item.parts.map((part) => (
-            <V2PartContent key={part.id} part={part} markdown={renderMarkdown && message.role === "assistant"} />
+            <V2PartContent key={part.id} part={part} markdown={renderMarkdown} />
           ))}
         </div>
       </div>
