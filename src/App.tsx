@@ -40,6 +40,7 @@ import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate
 import { applyV2Event, mergeV2Snapshot, v2Key as chatV2Key } from "./chatV2Store";
 import { buildV2Sections, formatDurationMs } from "./chatV2Feed";
 import { mergeSessionUpdatedAt, sortSessionsByActivity } from "./sessionOrder";
+import { directoryCacheEntriesForProject, directoryCacheKey } from "./directoryCache";
 import { V2ActivityBlock, V2FeedMessage, V2SubagentCard } from "./chatV2View";
 import { ModelPicker } from "./modelPicker";
 import QRCode from "qrcode";
@@ -92,10 +93,6 @@ function loadUnreadSessions(): Set<string> {
   } catch {
     return new Set();
   }
-}
-
-function directoryCacheKey(projectName: string, directoryPath: string) {
-  return JSON.stringify([projectName, directoryPath]);
 }
 
 function formatProjectCount(count: number, language: Language) {
@@ -558,10 +555,8 @@ export default function App() {
   const refreshFileTree = useCallback(async () => {
     if (!selectedProject) return;
     await refresh();
-    const prefix = `${selectedProject}::`;
-    const loaded = Object.keys(directoryEntriesRef.current).filter((key) => key.startsWith(prefix));
-    await Promise.all(loaded.map(async (key) => {
-      const directory = key.slice(prefix.length);
+    const loaded = directoryCacheEntriesForProject(Object.keys(directoryEntriesRef.current), selectedProject);
+    await Promise.all(loaded.map(async ({ key, directory }) => {
       try {
         const entries = await window.opencode.listDirectory(selectedProject, directory);
         setDirectoryEntries((current) => ({ ...current, [key]: entries }));
