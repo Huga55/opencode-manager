@@ -44,6 +44,15 @@ import { mergeSessionUpdatedAt, sortSessionsByActivity } from "./sessionOrder";
 import { directoryCacheEntriesForProject, directoryCacheKey } from "./directoryCache";
 import { V2ActivityBlock, V2FeedMessage, V2SubagentCard } from "./chatV2View";
 import { ModelPicker } from "./modelPicker";
+import {
+  buildFormAnswer,
+  formCustomDraftKey,
+  formFieldTitle,
+  formOptionLabel,
+  isFormFieldActive,
+  parseFormFields,
+  type FormDraft,
+} from "./formAnswer";
 import QRCode from "qrcode";
 
 type OpenFile = { path: string; content: string; editable: boolean; dirty: boolean };
@@ -174,7 +183,8 @@ export default function App() {
   const [v2Loading, setV2Loading] = useState(false);
   const [v2SlowLoading, setV2SlowLoading] = useState(false);
   const [v2Error, setV2Error] = useState("");
-  const [v2QuestionDrafts, setV2QuestionDrafts] = useState<Record<string, string>>({});
+  const [v2QuestionDrafts, setV2QuestionDrafts] = useState<Record<string, FormDraft>>({});
+  const [v2QuestionErrors, setV2QuestionErrors] = useState<Record<string, string>>({});
   const [expandedV2Activities, setExpandedV2Activities] = useState<Set<string>>(new Set());
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(0);
@@ -2213,61 +2223,206 @@ export default function App() {
                         </div>
                       </div>
                     ))}
-                    {v2SessionState?.pendingQuestions?.map((q) => (
-                      <div key={q.id} className="v2-interaction-card question">
-                        <div className="v2-interaction-title">Question / form</div>
-                        <div className="v2-interaction-body">
-                          <strong>{q.title ?? "Question"}</strong>
-                          <div className="v2-question-fields">
-                            {(Array.isArray(q.fields) ? q.fields : []).map((field: any, index: number) => (
-                              <div key={field?.key ?? index} className="v2-question-field">
-                                <span>{field?.title ?? field?.key ?? "field"}</span>
-                                {field?.type && <em>{field.type}</em>}
-                                {Array.isArray(field?.options) && field.options.length > 0 && (
-                                  <span className="v2-question-options">
-                                    {field.options.map((option: any) => option?.value ?? option?.label ?? String(option)).join(" · ")}
-                                  </span>
-                                )}
+                    {v2SessionState?.pendingQuestions?.map((q) => {
+                      const fields = parseFormFields(q.fields);
+                      const drafts = v2QuestionDrafts[q.id] ?? {};
+                      const fallbackRaw = typeof drafts.__raw__ === "string" ? drafts.__raw__ : "";
+                      const activeFields = fields.filter((field) => !field.hidden && isFormFieldActive(field, fields, drafts));
+                      const updateDraft = (key: string, value: unknown) => {
+                        setV2QuestionErrors((current) => {
+                          if (!(q.id in current)) return current;
+                          const next = { ...current };
+                          delete next[q.id];
+                          return next;
+                        });
+                        setV2QuestionDrafts((current) => ({ ...current, [q.id]: { ...(current[q.id] ?? {}), [key]: value } }));
+                      };
+                      const submitQuestion = () => {
+                        if (!project || !session) return;
+                        let answer: Record<string, unknown>;
+                        if (fields.length) {
+                          const built = buildFormAnswer(fields, drafts);
+                          if (built.errors.length) {
+                            setV2QuestionErrors((current) => ({ ...current, [q.id]: built.errors[0]!.message }));
+                            return;
+                          }
+                          answer = built.answer;
+                        } else {
+                          let parsed: unknown;
+                          let hasParsed = false;
+                          try { parsed = JSON.parse(fallbackRaw); hasParsed = true; } catch { /* plain text */ }
+                          if (hasParsed && parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                            answer = parsed as Record<string, unknown>;
+                          } else {
+                            answer = { answer: hasParsed ? parsed : fallbackRaw };
+                          }
+                        }
+                        setV2QuestionErrors((current) => {
+                          if (!(q.id in current)) return current;
+                          const next = { ...current };
+                          delete next[q.id];
+                          return next;
+                        });
+                        void window.opencode.v2ReplyQuestion(project.name, session.id, q.id, answer, sandbox)
+                          .then(() => {
+                            setV2QuestionDrafts((current) => {
+                              if (!(q.id in current)) return current;
+                              const next = { ...current };
+                              delete next[q.id];
+                              return next;
+                            });
+                            return window.opencode.v2GetSnapshot(project.name, session.id, sandbox);
+                          })
+                          .then((snap) => setV2Snapshots((c) => {
+                            const k = `${project.name}::${session.id}`;
+                            return { ...c, [k]: mergeV2Snapshot(c[k], snap) };
+                          }))
+                          .catch((e) => setV2Error(String(e)));
+                      };
+                      return (
+                        <div key={q.id} className="v2-interaction-card question">
+                          <div className="v2-interaction-title">Question / form</div>
+                          <div className="v2-interaction-body">
+                            <strong>{q.title ?? "Question"}</strong>
+                            {fields.length > 0 ? (
+                              <div className="v2-question-form">
+                                {activeFields.map((field) => {
+                                  const title = formFieldTitle(field);
+                                  const value = drafts[field.key] ?? field.default;
+                                  const customValue = typeof drafts[formCustomDraftKey(field.key)] === "string"
+                                    ? drafts[formCustomDraftKey(field.key)] as string
+                                    : "";
+                                  const stringValue = typeof value === "string" || typeof value === "number" ? String(value) : "";
+                                  const selected = field.type === "multiselect"
+                                    ? (Array.isArray(drafts[field.key])
+                                      ? (drafts[field.key] as unknown[]).map(String)
+                                      : Array.isArray(field.default) ? field.default.map(String) : [])
+                                    : [];
+                                  return (
+                                    <div key={field.key} className="v2-question-form-field">
+                                      <label className="v2-question-label">
+                                        <span>{title}{field.required ? <span className="v2-question-required"> *</span> : null}</span>
+                                        {field.type && <em>{field.type}</em>}
+                                      </label>
+                                      {field.description && <p className="v2-question-description">{field.description}</p>}
+                                      {field.type === "external" ? (
+                                        <div className="v2-question-external">
+                                          <label className="v2-question-option">
+                                            <input
+                                              type="checkbox"
+                                              checked={drafts[field.key] === true}
+                                              onChange={(event) => updateDraft(field.key, event.target.checked)}
+                                            />
+                                            <span>I completed this step</span>
+                                          </label>
+                                          {field.url && <code className="v2-question-url">{field.url}</code>}
+                                        </div>
+                                      ) : field.type === "boolean" ? (
+                                        <select
+                                          className="v2-question-select"
+                                          value={typeof value === "boolean" ? String(value) : value === "true" || value === "false" ? value : ""}
+                                          onChange={(event) => updateDraft(field.key, event.target.value === "" ? "" : event.target.value === "true")}
+                                        >
+                                          <option value="">{field.required ? "Select…" : "Not set"}</option>
+                                          <option value="true">Yes</option>
+                                          <option value="false">No</option>
+                                        </select>
+                                      ) : field.type === "multiselect" ? (
+                                        <>
+                                          <div className="v2-question-options-list">
+                                            {(field.options ?? []).map((option) => {
+                                              const checked = selected.includes(option.value);
+                                              return (
+                                                <label key={option.value} className="v2-question-option">
+                                                  <input
+                                                    type="checkbox"
+                                                    checked={checked}
+                                                    onChange={(event) => updateDraft(
+                                                      field.key,
+                                                      event.target.checked
+                                                        ? [...selected, option.value]
+                                                        : selected.filter((item) => item !== option.value),
+                                                    )}
+                                                  />
+                                                  <span>{formOptionLabel(option)}</span>
+                                                  {option.description && <small>{option.description}</small>}
+                                                </label>
+                                              );
+                                            })}
+                                          </div>
+                                          {field.custom && (
+                                            <input
+                                              className="v2-question-text"
+                                              value={customValue}
+                                              placeholder="Other options, comma-separated"
+                                              onChange={(event) => updateDraft(formCustomDraftKey(field.key), event.target.value)}
+                                            />
+                                          )}
+                                        </>
+                                      ) : field.type === "string" && field.options?.length ? (
+                                        <>
+                                          <select
+                                            className="v2-question-select"
+                                            value={stringValue}
+                                            onChange={(event) => updateDraft(field.key, event.target.value)}
+                                          >
+                                            <option value="">{field.required ? "Select…" : "Not set"}</option>
+                                            {field.options.map((option) => (
+                                              <option key={option.value} value={option.value}>{formOptionLabel(option)}</option>
+                                            ))}
+                                          </select>
+                                          {field.custom && (
+                                            <input
+                                              className="v2-question-text"
+                                              value={customValue}
+                                              placeholder="Or type your own answer"
+                                              onChange={(event) => updateDraft(formCustomDraftKey(field.key), event.target.value)}
+                                            />
+                                          )}
+                                        </>
+                                      ) : field.type === "number" || field.type === "integer" ? (
+                                        <input
+                                          className="v2-question-text"
+                                          type="number"
+                                          step={field.type === "integer" ? 1 : "any"}
+                                          min={field.minimum}
+                                          max={field.maximum}
+                                          value={stringValue}
+                                          placeholder={field.placeholder}
+                                          onChange={(event) => updateDraft(field.key, event.target.value)}
+                                        />
+                                      ) : (
+                                        <input
+                                          className="v2-question-text"
+                                          type={field.format === "date" ? "date"
+                                            : field.format === "date-time" ? "datetime-local"
+                                              : field.format === "email" ? "email"
+                                                : field.format === "uri" ? "url" : "text"}
+                                          value={stringValue}
+                                          placeholder={field.placeholder}
+                                          onChange={(event) => updateDraft(field.key, event.target.value)}
+                                        />
+                                      )}
+                                    </div>
+                                  );
+                                })}
                               </div>
-                            ))}
+                            ) : (
+                              <textarea
+                                className="v2-question-input"
+                                placeholder='Answer as JSON (e.g. {"field":"value"}) or plain text'
+                                value={fallbackRaw}
+                                onChange={(event) => updateDraft("__raw__", event.target.value)}
+                              />
+                            )}
+                            {v2QuestionErrors[q.id] && <p className="v2-question-error">{v2QuestionErrors[q.id]}</p>}
+                          </div>
+                          <div className="v2-interaction-actions">
+                            <button className="primary-button" onClick={submitQuestion}>Submit answer</button>
                           </div>
                         </div>
-                        <textarea
-                          className="v2-question-input"
-                          placeholder='Answer as JSON (e.g. {"field":"value"}) or plain text'
-                          value={v2QuestionDrafts[q.id] ?? ""}
-                          onChange={(e) => setV2QuestionDrafts((c) => ({ ...c, [q.id]: e.target.value }))}
-                        />
-                        <div className="v2-interaction-actions">
-                          <button className="primary-button" onClick={() => {
-                            if (!project || !session) return;
-                            const raw = v2QuestionDrafts[q.id] ?? "";
-                            const fields = Array.isArray(q.fields) ? q.fields : [];
-                            const first = fields[0] && typeof fields[0] === "object" ? (fields[0] as Record<string, unknown>) : null;
-                            const key = first && typeof first.key === "string" ? first.key : undefined;
-                            const fieldType = first && typeof first.type === "string" ? first.type : undefined;
-                            let parsedAnswer: unknown;
-                            let hasParsedAnswer = false;
-                            try { parsedAnswer = JSON.parse(raw); hasParsedAnswer = true; } catch { /* plain text */ }
-                            // The API expects a map of field keys to typed values (`Form.Answer`).
-                            let value: unknown = hasParsedAnswer ? parsedAnswer : raw;
-                            if (!hasParsedAnswer && (fieldType === "number" || fieldType === "integer")) {
-                              const numeric = Number(raw);
-                              if (Number.isFinite(numeric)) value = numeric;
-                            } else if (!hasParsedAnswer && fieldType === "boolean") {
-                              value = /^(true|1|yes|y)$/i.test(raw.trim());
-                            }
-                            const answer = parsedAnswer && typeof parsedAnswer === "object" && !Array.isArray(parsedAnswer)
-                              ? parsedAnswer
-                              : { [key ?? "answer"]: value };
-                            void window.opencode.v2ReplyQuestion(project.name, session.id, q.id, answer, sandbox)
-                              .then(() => window.opencode.v2GetSnapshot(project.name, session.id, sandbox))
-                              .then((snap) => setV2Snapshots((c)=>{const k=`${project.name}::${session.id}`;return {...c,[k]:mergeV2Snapshot(c[k],snap)};}))
-                              .catch((e)=>setV2Error(String(e)));
-                          }}>Submit answer</button>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 ) : null}
                 {v2SessionState?.lastTurn && v2SessionState.lastTurn.outcome !== "failed" && !hasRunningSubagents && (

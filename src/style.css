@@ -597,6 +597,21 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .v2-question-field { display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; font-size:14px; color:#e0e4ea; }
 .v2-question-field em { font-style:normal; font-size:var(--fs-xs); color:#9db6cc; text-transform:uppercase; letter-spacing:.3px; }
 .v2-question-options { color:#9ec8f2; font-size:12px; }
+.v2-question-form { display:flex; flex-direction:column; gap:10px; margin-top:10px; }
+.v2-question-form-field { display:flex; flex-direction:column; gap:5px; }
+.v2-question-label { display:flex; align-items:baseline; gap:6px; color:#e0e4ea; font-size:13px; font-weight:500; }
+.v2-question-required { color:#f0d78a; }
+.v2-question-label em { font-style:normal; color:#9db6cc; font-family:var(--mono); font-size:var(--fs-xs); letter-spacing:.3px; text-transform:uppercase; }
+.v2-question-description { margin:0; color:var(--meta); font-size:12px; line-height:1.5; }
+.v2-question-select, .v2-question-text { width:100%; padding:7px 9px; border:1px solid #334355; border-radius:6px; outline:none; color:#e8edf2; background:#0d1218; font-family:var(--font-ui); font-size:13px; }
+.v2-question-select:focus, .v2-question-text:focus { border-color:#5d7693; box-shadow:0 0 0 1px #9ec8f230; }
+.v2-question-options-list { display:flex; flex-direction:column; gap:4px; }
+.v2-question-option { display:flex; align-items:center; gap:7px; padding:5px 7px; border:1px solid #2a3644; border-radius:5px; background:#0f151c; color:#dce1e8; font-size:13px; cursor:pointer; }
+.v2-question-option input { accent-color:var(--accent); }
+.v2-question-option small { color:var(--meta); font-size:var(--fs-xs); }
+.v2-question-external { display:flex; flex-direction:column; gap:5px; }
+.v2-question-url { overflow-wrap:anywhere; color:#9ec8f2; font-family:var(--mono); font-size:var(--fs-xs); }
+.v2-question-error { margin:8px 0 0; padding:7px 9px; border:1px solid #583733; border-radius:6px; color:#eaa29a; background:#271a19; font-size:12px; line-height:1.45; }
 .secondary-button { padding:7px 10px; border:1px solid #3a4048; border-radius:7px; background:#171b20; color:var(--text-soft); cursor:pointer; font-size:var(--fs-sm); }
 .secondary-button:hover { background:#1f252c; }
 .primary-button { padding:7px 10px; border:1px solid #4a5a2f; border-radius:7px; background:#263019; color:#dce8c8; cursor:pointer; font-size:var(--fs-sm); }
