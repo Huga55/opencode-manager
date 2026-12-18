@@ -42,7 +42,7 @@ import {
 import type { AppLogLine, AppState, ChatV2Snapshot, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, OpenCodeAuthInfo, Project, TerminalOutput, V2RuntimeStatus } from "./types";
 import type { SyncStatus } from "./types";
 import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
-import { applyV2Event, mergeV2Snapshot, v2Key as chatV2Key } from "./chatV2Store";
+import { applyV2Event, mergeV2Snapshot, sessionWeight, v2Key as chatV2Key } from "./chatV2Store";
 import { buildV2Sections, formatDurationMs } from "./chatV2Feed";
 import { mergeSessionUpdatedAt, sortSessionsByActivity } from "./sessionOrder";
 import { directoryCacheEntriesForProject, directoryCacheEntry, directoryCacheKey } from "./directoryCache";
@@ -71,6 +71,13 @@ const MEDIA_EXTENSIONS: Record<string, MediaKind> = {
 };
 function mediaKind(fileName: string): MediaKind | null {
   return MEDIA_EXTENSIONS[fileName.split(".").pop()?.toLowerCase() ?? ""] ?? null;
+}
+
+function formatSessionBytes(bytes: number, language: Language): string {
+  const unit = language === "ru" ? "МБ" : "MB";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} ${unit}`;
+  if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} ${language === "ru" ? "КБ" : "KB"}`;
+  return `${bytes} ${language === "ru" ? "Б" : "B"}`;
 }
 type DeleteDialog =
   | { kind: "session"; sessionId: string; name: string }
@@ -268,6 +275,10 @@ export default function App() {
   const [sandboxLimitsOpen, setSandboxLimitsOpen] = useState(false);
   const [sandboxMemoryDraft, setSandboxMemoryDraft] = useState("");
   const [sandboxCpusDraft, setSandboxCpusDraft] = useState("0");
+  const [recreateSbxOpen, setRecreateSbxOpen] = useState(false);
+  const [recreateMemoryDraft, setRecreateMemoryDraft] = useState("");
+  const [recreateCpusDraft, setRecreateCpusDraft] = useState("0");
+  const [recreatingSbx, setRecreatingSbx] = useState(false);
   const directoryEntriesRef = useRef(directoryEntries);
   useEffect(() => { directoryEntriesRef.current = directoryEntries; }, [directoryEntries]);
   useEffect(() => { v2SnapshotsRef.current = v2Snapshots; }, [v2Snapshots]);
@@ -297,6 +308,7 @@ export default function App() {
     : null;
   const v2Sections = useMemo(() => buildV2Sections(v2Snapshot?.messages ?? [], language), [v2Snapshot?.messages, language]);
   const v2HasErrorPart = useMemo(() => (v2Snapshot?.messages ?? []).some((message) => message.parts.some((part) => part.kind === "error")), [v2Snapshot?.messages]);
+  const sessionWeightInfo = useMemo(() => sessionWeight(v2Snapshot?.messages ?? []), [v2Snapshot?.messages]);
   const keepAliveProjects = useMemo(
     () => (state?.projects ?? []).filter((item) => item.keepSandboxAlive === true),
     [state?.projects],
@@ -1668,6 +1680,61 @@ export default function App() {
     });
   };
 
+  const openRecreateSbx = () => {
+    if (!project) return;
+    if (v2RunActive) {
+      setError(t("recreateSbxRunning"));
+      return;
+    }
+    setRecreateMemoryDraft(project.sandboxMemory !== undefined ? project.sandboxMemory : state?.sandboxMemory ?? "");
+    setRecreateCpusDraft(String(project.sandboxCpus !== undefined ? project.sandboxCpus : state?.sandboxCpus ?? 0));
+    setRecreateSbxOpen(true);
+  };
+
+  const recreateSbx = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!project || recreatingSbx) return;
+    if (v2RunActive) {
+      setError(t("recreateSbxRunning"));
+      return;
+    }
+    const projectName = project.name;
+    const sessionId = session?.id;
+    setRecreatingSbx(true);
+    setError("");
+    try {
+      await window.opencode.recreateProjectSandbox(projectName, recreateMemoryDraft.trim(), Number(recreateCpusDraft) || 0);
+      await refresh();
+      setModelsRefresh((value) => value + 1);
+      if (sessionId) {
+        const key = chatV2Key(projectName, sessionId);
+        setV2Snapshots((current) => {
+          const next = { ...current };
+          delete next[key];
+          return next;
+        });
+        setV2Loading(true);
+        setV2Error("");
+        try {
+          const snap = await window.opencode.v2GetSnapshot(projectName, sessionId, true);
+          v2SnapshotModes.current[key] = "sandbox";
+          v2SnapshotFetchedAt.current[key] = Date.now();
+          setV2Snapshots((current) => ({ ...current, [key]: snap }));
+        } catch (reason) {
+          setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+        } finally {
+          setV2Loading(false);
+        }
+      }
+      setRecreateSbxOpen(false);
+      setStatus(t("sbxRecreated"));
+    } catch (reason) {
+      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+    } finally {
+      setRecreatingSbx(false);
+    }
+  };
+
   const openSbxInfo = async () => {
     if (!project) return;
     setSbxInfoLoading(true);
@@ -2373,6 +2440,14 @@ export default function App() {
             <button className="sandbox-config" onClick={() => void openSbxInfo()}>{t("sbxInfo")}</button>
             <button className="sandbox-config" onClick={openSandboxLimits}>{t("sbxLimits")}</button>
           </div>
+          <button
+            className="sandbox-config sandbox-recreate"
+            onClick={openRecreateSbx}
+            disabled={!sandbox || v2RunActive || !environment?.sandbox || recreatingSbx}
+            title={v2RunActive ? t("recreateSbxRunning") : t("recreateSbxHint")}
+          >
+            {recreatingSbx ? <LoaderCircle className="spin" size={12} /> : <RefreshCw size={12} />} {t("recreateSbx")}
+          </button>
           <button className="keep-alive-link" onClick={() => setKeepAliveDialog(true)} title={t("keepSbxAliveListHint")}>
             <Pin size={13} />
             <span>{t("keepSbxAliveList")}</span>
@@ -2434,7 +2509,21 @@ export default function App() {
       </section>
       <main className="work-area">
         <div className="work-toolbar">
-          <div className="toolbar-context"><span className="context-dot" />{session?.title ?? t("newSession")}</div>
+          <div className="toolbar-context" title={session?.title ?? t("newSession")}>
+            <span className="context-dot" />
+            <span className="toolbar-title">{session?.title ?? t("newSession")}</span>
+            {sessionWeightInfo.messages > 0 && (
+              <span
+                className={`session-weight ${sessionWeightInfo.level}`}
+                title={t("sessionWeightHint", {
+                  count: sessionWeightInfo.messages,
+                  size: formatSessionBytes(sessionWeightInfo.bytes, language),
+                })}
+              >
+                {sessionWeightInfo.messages} · ~{formatSessionBytes(sessionWeightInfo.bytes, language)}
+              </span>
+            )}
+          </div>
           <div className="view-switch">
             <button className={view === "chat" ? "selected" : ""} onClick={() => setView("chat")}><MessageSquareText size={14} /> {t("chat")}</button>
             <button className={view === "terminal" ? "selected" : ""} onClick={() => setView("terminal")}><Terminal size={14} /> {t("terminal")}</button>
@@ -3117,6 +3206,39 @@ export default function App() {
             <div className="name-dialog-actions">
               <button type="button" className="secondary-button" onClick={() => setSandboxLimitsOpen(false)}>{t("cancel")}</button>
               <button type="submit" className="primary-button"><Save size={13} /> {t("save")}</button>
+            </div>
+          </form>
+        </div>
+      )}
+      {recreateSbxOpen && (
+        <div className="name-dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !recreatingSbx) setRecreateSbxOpen(false); }}>
+          <form className="name-dialog" role="dialog" aria-modal="true" aria-labelledby="recreate-sbx-title" onSubmit={(event) => void recreateSbx(event)}>
+            <h2 id="recreate-sbx-title">{t("recreateSbxTitle")}</h2>
+            <p>{t("recreateSbxDescription")}</p>
+            <p className="name-dialog-warning">{t("recreateSbxWarning")}</p>
+            <label htmlFor="recreate-sbx-memory-input">{t("sbxMemory")}</label>
+            <input
+              id="recreate-sbx-memory-input"
+              value={recreateMemoryDraft}
+              placeholder="4g"
+              autoFocus
+              disabled={recreatingSbx}
+              onChange={(event) => setRecreateMemoryDraft(event.target.value)}
+            />
+            <label htmlFor="recreate-sbx-cpus-input">{t("sbxCpus")}</label>
+            <input
+              id="recreate-sbx-cpus-input"
+              value={recreateCpusDraft}
+              inputMode="numeric"
+              disabled={recreatingSbx}
+              onChange={(event) => setRecreateCpusDraft(event.target.value.replace(/[^\d]/g, "").slice(0, 2))}
+            />
+            <p className="name-dialog-hint">{t("recreateSbxLimitsHint")}</p>
+            <div className="name-dialog-actions">
+              <button type="button" className="secondary-button" disabled={recreatingSbx} onClick={() => setRecreateSbxOpen(false)}>{t("cancel")}</button>
+              <button type="submit" className="danger-button" disabled={recreatingSbx}>
+                {recreatingSbx ? <LoaderCircle className="spin" size={13} /> : <RefreshCw size={13} />} {recreatingSbx ? t("recreatingSbx") : t("recreateSbxConfirm")}
+              </button>
             </div>
           </form>
         </div>

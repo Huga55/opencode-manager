@@ -579,3 +579,121 @@ exit 0
     await rm(root, { recursive: true, force: true }).catch(() => undefined);
   }
 });
+
+test("per-project limits are stored and applied when recreating an existing sandbox", { skip, timeout: 120_000 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "chatv2-sbx-recreate-"));
+  const home = path.join(root, "home");
+  const bin = path.join(root, "bin");
+  const workspace = path.join(root, "workspace");
+  const sbxLog = path.join(root, "sbx-log.txt");
+  const state = path.join(root, "sandbox-exists");
+  const imported = path.join(root, "imported.json");
+  const hostCreds = path.join(root, "host-creds.json");
+  const serverJs = path.join(root, "fake-recreate-server.cjs");
+  await mkdir(home, { recursive: true });
+  await mkdir(bin, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+
+  await writeFile(hostCreds, JSON.stringify([{
+    id: "cred_recreate",
+    integrationID: "opencode",
+    label: "Personal",
+    active: true,
+    value: { type: "key", key: "secret-value" },
+  }]), "utf8");
+
+  await writeFile(serverJs, `const http = require("node:http");
+let created = 0;
+const server = http.createServer((req, res) => {
+  if (req.url === "/api/event") {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('data: {"type":"server.connected"}\\n\\n');
+    return;
+  }
+  if (req.method === "POST" && req.url === "/api/session") {
+    req.resume();
+    created += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: { id: "ses_recreate_" + created, title: "recreate" } }));
+    return;
+  }
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ data: [] }));
+});
+server.listen(0, "127.0.0.1", () => {
+  console.log("server listening on http://127.0.0.1:" + server.address().port);
+  console.log("server password test-password");
+});
+`, "utf8");
+
+  const fakeOpencode = path.join(bin, "opencode");
+  await writeFile(fakeOpencode, `#!/usr/bin/env bash\nif [[ "$*" == *"auth export"* ]]; then\n  cat ${JSON.stringify(hostCreds)}\n  exit 0\nfi\nexit 1\n`, "utf8");
+  await chmod(fakeOpencode, 0o755);
+
+  const fakeSbx = path.join(root, "sbx-fake");
+  await writeFile(fakeSbx, `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(sbxLog)}
+state=${JSON.stringify(state)}
+imported=${JSON.stringify(imported)}
+if [ "$1" = "exec" ]; then
+  if [ "$2" = "-i" ] && [ "$4" = "bash" ] && [ "$5" = "-lc" ]; then exec bash -c "$6"; fi
+  if [ "$3" = "bash" ] && [ "$4" = "-lc" ]; then exec bash -c "$5"; fi
+fi
+case "$*" in
+  *"auth export"*)
+    if [ ! -f "$state" ]; then exit 1; fi
+    if [ -f "$imported" ]; then cat ${JSON.stringify(hostCreds)}; else echo "[]"; fi
+    ;;
+  *"auth import"*)
+    cat > "$imported"
+    ;;
+  stop*|"stop "*) exit 0 ;;
+  rm*)
+    rm -f "$state"
+    exit 0
+    ;;
+  *"--version"*)
+    if [[ "$*" == *"--memory"* || "$*" == *"--cpus"* ]] && [ -f "$state" ]; then
+      echo "error: sandbox 'existing' already exists; --memory, --cpus can only be used when creating a new sandbox" >&2
+      exit 1
+    fi
+    touch "$state"
+    ;;
+  *"serve"*)
+    if [[ "$*" == *"--memory"* || "$*" == *"--cpus"* ]] && [ -f "$state" ]; then
+      echo "error: sandbox 'existing' already exists; --memory, --cpus can only be used when creating a new sandbox" >&2
+      exit 1
+    fi
+    touch "$state"
+    exec ${JSON.stringify(process.execPath)} ${JSON.stringify(serverJs)}
+    ;;
+esac
+exit 0
+`, "utf8");
+  await chmod(fakeSbx, 0o755);
+  await writeFile(path.join(home, ".bashrc"), `export PATH=${JSON.stringify(`${bin}:`)}"$PATH"\n`, "utf8");
+
+  const manager = new ChatV2Manager({ gitBashPath: BASH });
+  manager.setSandboxLimits("800m", 1);
+  try {
+    await withHome(home, async () => {
+      const created = await manager.ensureSession("p", workspace, fakeSbx, undefined, "initial");
+      assert.match(created.id, /^ses_recreate_/);
+      manager.setProjectSandboxLimits(workspace, "2g", 2);
+      await manager.recreateSandbox("p", workspace, fakeSbx);
+    });
+    const log = await readFile(sbxLog, "utf8");
+    const versionRuns = log.split(/\r?\n/).filter((line) => /^run /.test(line) && /--version/.test(line));
+    assert.equal(versionRuns.length, 2, "initial creation and recreation both use the --version path");
+    assert.match(versionRuns[0]!, /--cpus 1/);
+    assert.match(versionRuns[0]!, /--memory 800m/);
+    assert.match(versionRuns[1]!, /--cpus 2/, "recreation uses the per-project CPU limit");
+    assert.match(versionRuns[1]!, /--memory 2g/, "recreation uses the per-project memory limit");
+    assert.match(log, /^rm --force /m, "the old sandbox is removed before recreating");
+    assert.match(log, /^stop /m, "the old sandbox is stopped before removal");
+  } finally {
+    manager.shutdown();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
+});

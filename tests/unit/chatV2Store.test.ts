@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyV2Event, mergeV2Snapshot, emptySessionState, emptySnapshot } from "../../src/chatV2Store";
+import { applyV2Event, mergeV2Snapshot, emptySessionState, emptySnapshot, sessionWeight, SESSION_WEIGHT_DANGER_BYTES, SESSION_WEIGHT_WARN_BYTES } from "../../src/chatV2Store";
 import type { ChatV2Event, ChatV2Message, ChatV2Part, ChatV2Snapshot } from "../../src/types";
 
 const PROJECT = "demo";
@@ -417,4 +417,23 @@ test("merging a full snapshot over a stalled live stream restores the answer, to
     assert.equal(assistant?.parts.find((part) => part.kind === "tool")?.toolState, "completed", "stale live spinner must not win");
     assert.equal(merged.state.status, "completed", "a terminal snapshot clears a stuck live running status");
   }
+});
+
+test("session weight turns yellow and red when history gets large", () => {
+  const empty = sessionWeight([]);
+  assert.deepEqual({ messages: empty.messages, level: empty.level }, { messages: 0, level: "ok" });
+
+  // Message count thresholds work even when each message is tiny.
+  assert.equal(sessionWeight(Array.from({ length: 149 }, (_, index) => userMessage(`msg_${index}`, "hi", index))).level, "ok");
+  assert.equal(sessionWeight(Array.from({ length: 150 }, (_, index) => userMessage(`msg_${index}`, "hi", index))).level, "warn");
+  assert.equal(sessionWeight(Array.from({ length: 350 }, (_, index) => userMessage(`msg_${index}`, "hi", index))).level, "danger");
+
+  // Byte thresholds trigger without hundreds of messages (large tool outputs/attachments).
+  const bigText = "x".repeat(SESSION_WEIGHT_WARN_BYTES);
+  assert.equal(sessionWeight([userMessage("msg_big_warn", bigText)]).level, "warn");
+  const hugeText = "x".repeat(SESSION_WEIGHT_DANGER_BYTES);
+  const danger = sessionWeight([userMessage("msg_big_danger", hugeText)]);
+  assert.equal(danger.level, "danger");
+  assert.ok(danger.bytes >= SESSION_WEIGHT_DANGER_BYTES);
+  assert.equal(danger.messages, 1);
 });

@@ -38,6 +38,48 @@ export function emptySnapshot(projectName: string, sessionId: string): ChatV2Sna
   return { projectName, sessionId, messages: [], state: emptySessionState(sessionId) };
 }
 
+/** Rough serialized-history thresholds used by the toolbar badge (not exact token counts). */
+export const SESSION_WEIGHT_WARN_BYTES = 2 * 1024 * 1024;
+export const SESSION_WEIGHT_DANGER_BYTES = 8 * 1024 * 1024;
+export const SESSION_WEIGHT_WARN_MESSAGES = 150;
+export const SESSION_WEIGHT_DANGER_MESSAGES = 350;
+
+export type SessionWeightLevel = "ok" | "warn" | "danger";
+export type SessionWeight = {
+  messages: number;
+  bytes: number;
+  level: SessionWeightLevel;
+};
+
+// Messages are mostly immutable between store updates (only the streaming message gets a new
+// object), so serializing each message once keeps the badge cheap even for multi-megabyte chats.
+const messageWeights = new WeakMap<ChatV2Message, number>();
+
+function messageWeight(message: ChatV2Message): number {
+  const cached = messageWeights.get(message);
+  if (cached !== undefined) return cached;
+  let size = 0;
+  try { size = JSON.stringify(message).length; } catch { size = 0; }
+  messageWeights.set(message, size);
+  return size;
+}
+
+/**
+ * Estimate how heavy a session's loaded transcript is. The toolbar badge turns yellow/red so
+ * large histories are visible before they hurt context windows or constrained SBX sandboxes.
+ */
+export function sessionWeight(messages: ChatV2Message[]): SessionWeight {
+  let bytes = 0;
+  for (const message of messages) bytes += messageWeight(message);
+  const count = messages.length;
+  const level: SessionWeightLevel = count >= SESSION_WEIGHT_DANGER_MESSAGES || bytes >= SESSION_WEIGHT_DANGER_BYTES
+    ? "danger"
+    : count >= SESSION_WEIGHT_WARN_MESSAGES || bytes >= SESSION_WEIGHT_WARN_BYTES
+      ? "warn"
+      : "ok";
+  return { messages: count, bytes, level };
+}
+
 function definedFields<T extends object>(value: T): Partial<T> {
   return Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined)) as Partial<T>;
 }

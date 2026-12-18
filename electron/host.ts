@@ -50,6 +50,9 @@ export type StoredProject = {
   activeSessionId: string;
   /** Keep this project's SBX sandbox running instead of stopping it after the idle timeout. */
   keepSandboxAlive?: boolean;
+  /** Per-project SBX limits override (applied when the sandbox is recreated). */
+  sandboxMemory?: string;
+  sandboxCpus?: number;
 };
 
 export type AppState = {
@@ -145,6 +148,7 @@ export class OpenCodeHost extends EventEmitter {
   private syncServer?: DesktopSyncServer;
   private sandboxMemory = "";
   private sandboxCpus = 0;
+  private projectSandboxLimits = new Map<string, { memory: string; cpus: number }>();
   private readonly pendingPrompts = new Set<string>();
   /** Recovered conversation text to attach to the next prompt when it could not be injected. */
   private readonly restoredContext = new Map<string, string>();
@@ -180,27 +184,55 @@ export class OpenCodeHost extends EventEmitter {
 
   async loadState(): Promise<AppState> {
     try {
-      const state = JSON.parse(await readFile(this.statePath, "utf8")) as Partial<AppState>;
+      const parsed = JSON.parse(await readFile(this.statePath, "utf8")) as Partial<AppState>;
       const workspaceProjects: Record<string, StoredProject[]> = {};
-      if (state.workspaceProjects && typeof state.workspaceProjects === "object") {
-        for (const [workspace, projects] of Object.entries(state.workspaceProjects)) {
+      if (parsed.workspaceProjects && typeof parsed.workspaceProjects === "object") {
+        for (const [workspace, projects] of Object.entries(parsed.workspaceProjects)) {
           workspaceProjects[workspace] = Array.isArray(projects) ? withDefaultModel(projects) : [];
         }
       }
-      return {
-        workspacePath: typeof state.workspacePath === "string" ? state.workspacePath : "",
-        projects: Array.isArray(state.projects) ? withDefaultModel(state.projects) : [],
+      const state: AppState = {
+        workspacePath: typeof parsed.workspacePath === "string" ? parsed.workspacePath : "",
+        projects: Array.isArray(parsed.projects) ? withDefaultModel(parsed.projects) : [],
         workspaceProjects,
-        sandbox: state.sandbox === true,
-        sandboxPath: typeof state.sandboxPath === "string" ? state.sandboxPath : "",
-        sandboxMemory: typeof state.sandboxMemory === "string" ? state.sandboxMemory : "",
-        sandboxCpus: typeof state.sandboxCpus === "number" && Number.isFinite(state.sandboxCpus) ? state.sandboxCpus : 0,
-        syncEnabled: state.syncEnabled === true,
+        sandbox: parsed.sandbox === true,
+        sandboxPath: typeof parsed.sandboxPath === "string" ? parsed.sandboxPath : "",
+        sandboxMemory: typeof parsed.sandboxMemory === "string" ? parsed.sandboxMemory : "",
+        sandboxCpus: typeof parsed.sandboxCpus === "number" && Number.isFinite(parsed.sandboxCpus) ? parsed.sandboxCpus : 0,
+        syncEnabled: parsed.syncEnabled === true,
       };
+      this.applyProjectSandboxLimits(state);
+      return state;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       return { workspacePath: "", projects: [], workspaceProjects: {}, sandbox: false, sandboxPath: "", sandboxMemory: "", sandboxCpus: 0, syncEnabled: false };
     }
+  }
+
+  /** Mirror persisted per-project SBX limits into the server manager. */
+  private applyProjectSandboxLimits(state: AppState): void {
+    const next = new Map<string, { memory: string; cpus: number }>();
+    for (const project of state.projects) {
+      if (project.sandboxMemory === undefined && project.sandboxCpus === undefined) continue;
+      if (!state.workspacePath) continue;
+      const cwd = projectPath(state.workspacePath, project.name);
+      next.set(cwd.toLowerCase(), {
+        memory: typeof project.sandboxMemory === "string" ? project.sandboxMemory : "",
+        cpus: typeof project.sandboxCpus === "number" && Number.isFinite(project.sandboxCpus) ? project.sandboxCpus : 0,
+      });
+    }
+    this.projectSandboxLimits = next;
+    this.chatV2?.replaceProjectSandboxLimits(next);
+  }
+
+  private normalizeSandboxLimits(memory: string, cpus: number): { memory: string; cpus: number } {
+    const normalizedMemory = memory.trim().toLowerCase();
+    if (normalizedMemory && !/^\d+(?:\.\d+)?[mg]$/.test(normalizedMemory)) {
+      throw new Error("Enter the SBX memory limit like 800m or 2g.");
+    }
+    const normalizedCpus = Number.isFinite(cpus) ? Math.max(0, Math.trunc(cpus)) : 0;
+    if (normalizedCpus > 64) throw new Error("Enter at most 64 CPUs (0 = auto).");
+    return { memory: normalizedMemory, cpus: normalizedCpus };
   }
 
   async saveState(state: AppState): Promise<void> {
@@ -303,19 +335,32 @@ export class OpenCodeHost extends EventEmitter {
   }
 
   async setSandboxLimits(memory: string, cpus: number): Promise<void> {
-    const normalizedMemory = memory.trim().toLowerCase();
-    if (normalizedMemory && !/^\d+(?:\.\d+)?[mg]$/.test(normalizedMemory)) {
-      throw new Error("Enter the SBX memory limit like 800m or 2g.");
-    }
-    const normalizedCpus = Number.isFinite(cpus) ? Math.max(0, Math.trunc(cpus)) : 0;
-    if (normalizedCpus > 64) throw new Error("Enter at most 64 CPUs (0 = auto).");
+    const limits = this.normalizeSandboxLimits(memory, cpus);
     const state = await this.loadState();
-    state.sandboxMemory = normalizedMemory;
-    state.sandboxCpus = normalizedCpus;
+    state.sandboxMemory = limits.memory;
+    state.sandboxCpus = limits.cpus;
     await this.saveState(state);
-    this.sandboxMemory = normalizedMemory;
-    this.sandboxCpus = normalizedCpus;
-    this.chatV2?.setSandboxLimits(normalizedMemory, normalizedCpus);
+    this.sandboxMemory = limits.memory;
+    this.sandboxCpus = limits.cpus;
+    this.chatV2?.setSandboxLimits(limits.memory, limits.cpus);
+  }
+
+  /** Recreate one project's SBX sandbox with its own saved memory/CPU limits. */
+  async recreateProjectSandbox(projectName: string, memory: string, cpus: number): Promise<void> {
+    const limits = this.normalizeSandboxLimits(memory, cpus);
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project) throw new Error("Project not found.");
+    if (!state.workspacePath) throw new Error("Choose a projects folder first.");
+    if (!state.sandbox) throw new Error("SBX mode is disabled. Switch the project to SBX mode first.");
+    const cwd = projectPath(state.workspacePath, projectName);
+    project.sandboxMemory = limits.memory;
+    project.sandboxCpus = limits.cpus;
+    await this.saveState(state);
+    this.applyProjectSandboxLimits(state);
+    this.logLine(`[chatv2] recreating project sandbox project=${projectName} memory=${limits.memory || "auto"} cpus=${limits.cpus || "auto"}`);
+    await this.getChatV2().recreateSandbox(projectName, cwd, sandboxExecutable(state));
+    this.publishSyncSnapshot();
   }
 
   async setProjectModel(projectName: string, model: string, waitForSync = false): Promise<void> {
@@ -412,6 +457,7 @@ export class OpenCodeHost extends EventEmitter {
         },
       });
       this.chatV2.setSandboxLimits(this.sandboxMemory, this.sandboxCpus);
+      this.chatV2.replaceProjectSandboxLimits(this.projectSandboxLimits);
       this.chatV2.on("runtime", (status: V2RuntimeStatus) => {
         this.emit("runtime", status);
         this.syncServer?.publish({

@@ -156,3 +156,40 @@ test("initialize and shutdown are idempotent (single host, no double registratio
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("per-project SBX limits persist and load from host state", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "opencode-host-"));
+  const host = new OpenCodeHost({ userDataPath: dir });
+  try {
+    await host.saveState({
+      workspacePath: "/tmp/workspace",
+      projects: [{
+        name: "limits",
+        model: "opencode/big-pickle",
+        activeSessionId: "s1",
+        sessions: [{ id: "s1", title: "Session", updatedAt: 1, messages: [] }],
+        sandboxMemory: "2g",
+        sandboxCpus: 2,
+      }, {
+        name: "defaults",
+        model: "opencode/big-pickle",
+        activeSessionId: "s2",
+        sessions: [{ id: "s2", title: "Session", updatedAt: 1, messages: [] }],
+      }],
+      workspaceProjects: {},
+      sandbox: true,
+      sandboxPath: "",
+      sandboxMemory: "800m",
+      sandboxCpus: 1,
+      syncEnabled: false,
+    });
+    const loaded = await host.loadState();
+    assert.equal(loaded.projects[0].sandboxMemory, "2g");
+    assert.equal(loaded.projects[0].sandboxCpus, 2);
+    assert.equal(loaded.projects[1].sandboxMemory, undefined);
+    assert.equal(loaded.projects[1].sandboxCpus, undefined);
+  } finally {
+    await host.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

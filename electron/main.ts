@@ -559,6 +559,10 @@ ipcMain.handle("app:set-sandbox-limits", async (_event, memory: string, cpus: nu
   await getHost().setSandboxLimits(memory, cpus);
 });
 
+ipcMain.handle("project:recreate-sandbox", async (_event, projectName: string, memory: string, cpus: number) => {
+  await getHost().recreateProjectSandbox(projectName, memory, cpus);
+});
+
 ipcMain.handle("sandbox:choose-executable", async () => {
   const result = await dialog.showOpenDialog({
     title: "Select the SBX executable",

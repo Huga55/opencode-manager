@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld("opencode", {
   setWorkspace: (path: string) => ipcRenderer.invoke("workspace:set", path),
   setSandbox: (sandbox: boolean) => ipcRenderer.invoke("app:set-sandbox", sandbox),
   setSandboxLimits: (memory: string, cpus: number) => ipcRenderer.invoke("app:set-sandbox-limits", memory, cpus),
+  recreateProjectSandbox: (project: string, memory: string, cpus: number) =>
+    ipcRenderer.invoke("project:recreate-sandbox", project, memory, cpus),
   createProject: (name: string) => ipcRenderer.invoke("project:create", name),
   openProject: (name: string) => ipcRenderer.invoke("project:open", name),
   createSession: (project: string) => ipcRenderer.invoke("session:create", project),

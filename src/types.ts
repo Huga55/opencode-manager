@@ -8,6 +8,9 @@ export type Project = {
   sessions: Session[];
   activeSessionId: string;
   keepSandboxAlive?: boolean;
+  /** Per-project SBX limits (override the global defaults; applied on sandbox creation). */
+  sandboxMemory?: string;
+  sandboxCpus?: number;
   files: FileEntry[];
 };
 export type ChatActivity = {
@@ -239,6 +242,7 @@ export type OpenCodeBridge = {
   setWorkspace: (path: string) => Promise<string>;
   setSandbox: (sandbox: boolean) => Promise<void>;
   setSandboxLimits: (memory: string, cpus: number) => Promise<void>;
+  recreateProjectSandbox: (project: string, memory: string, cpus: number) => Promise<void>;
   createProject: (name: string) => Promise<Project>;
   openProject: (name: string) => Promise<Project>;
   createSession: (project: string) => Promise<Session>;

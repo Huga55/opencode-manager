@@ -201,6 +201,8 @@ export class ChatV2Manager extends EventEmitter {
   private snapshotRequests = new Map<string, Promise<ChatV2Snapshot>>();
   private sandboxMemory = "";
   private sandboxCpus = 0;
+  /** Per-project overrides keyed by lower-cased workspace cwd; persist in host state. */
+  private projectSandboxLimits = new Map<string, { memory: string; cpus: number }>();
   /** In-flight server starts, so two concurrent snapshots cannot spawn two servers (and two sandboxes). */
   private starting = new Map<string, Promise<ServerHandle>>();
   /** In-flight `ensureSession` calls, so a snapshot and the first prompt cannot create two sessions. */
@@ -265,6 +267,37 @@ export class ChatV2Manager extends EventEmitter {
   setSandboxLimits(memory: string, cpus: number): void {
     this.sandboxMemory = memory.trim().toLowerCase();
     this.sandboxCpus = Math.max(0, Math.trunc(cpus));
+  }
+
+  /** Set/clear the per-project limits override (used when the sandbox is recreated). */
+  setProjectSandboxLimits(cwd: string, memory?: string, cpus?: number): void {
+    const key = cwd.toLowerCase();
+    if (memory === undefined && cpus === undefined) {
+      this.projectSandboxLimits.delete(key);
+      return;
+    }
+    this.projectSandboxLimits.set(key, {
+      memory: (memory ?? "").trim().toLowerCase(),
+      cpus: Math.max(0, Math.trunc(cpus ?? 0)),
+    });
+  }
+
+  /** Replace all per-project overrides from persisted host state. */
+  replaceProjectSandboxLimits(limits: Map<string, { memory: string; cpus: number }>): void {
+    this.projectSandboxLimits.clear();
+    for (const [cwd, value] of limits) {
+      this.projectSandboxLimits.set(cwd.toLowerCase(), {
+        memory: value.memory.trim().toLowerCase(),
+        cpus: Math.max(0, Math.trunc(value.cpus)),
+      });
+    }
+  }
+
+  private sandboxLimitsFor(cwd: string): { memory: string; cpus: number } {
+    return this.projectSandboxLimits.get(cwd.toLowerCase()) ?? {
+      memory: this.sandboxMemory,
+      cpus: this.sandboxCpus,
+    };
   }
 
   getRuntime(projectName: string, cwd: string, sandboxExe: string | null): V2RuntimeStatus {
@@ -629,10 +662,11 @@ export class ChatV2Manager extends EventEmitter {
     throw lastError instanceof Error ? lastError : new Error(String(lastError));
   }
 
-  private sandboxLimitArgs(): string {
+  private sandboxLimitArgs(cwd?: string): string {
+    const limits = cwd ? this.sandboxLimitsFor(cwd) : { memory: this.sandboxMemory, cpus: this.sandboxCpus };
     return [
-      this.sandboxCpus > 0 ? `--cpus ${this.sandboxCpus}` : "",
-      this.sandboxMemory ? `--memory ${this.shellQuote(this.sandboxMemory)}` : "",
+      limits.cpus > 0 ? `--cpus ${limits.cpus}` : "",
+      limits.memory ? `--memory ${this.shellQuote(limits.memory)}` : "",
     ].filter(Boolean).join(" ");
   }
 
@@ -667,9 +701,10 @@ export class ChatV2Manager extends EventEmitter {
       // `sbx run ... -- <args>` path as the server launch: `sbx create` hangs silently on current
       // kit-based sbx builds, and `run --detach` kept an attached agent alive. `--version` exits
       // immediately while leaving the sandbox initialized for the server and auth import below.
-      const limits = this.sandboxLimitArgs();
+      const limits = this.sandboxLimitArgs(cwd);
+      const effectiveLimits = this.sandboxLimitsFor(cwd);
       const createCommand = `${exe} run --name ${name}${limits ? ` ${limits}` : ""} opencode -- '--version'`;
-      this.log(`sandbox auth: preparing sandbox name=${sandboxName} cpus=${this.sandboxCpus || "auto"} memory=${this.sandboxMemory || "auto"}`);
+      this.log(`sandbox auth: preparing sandbox name=${sandboxName} cpus=${effectiveLimits.cpus || "auto"} memory=${effectiveLimits.memory || "auto"}`);
       try {
         await this.runShellCommand(createCommand, cwd, 180000, undefined, {
           idleTimeout: true,
@@ -809,6 +844,48 @@ export class ChatV2Manager extends EventEmitter {
       await this.tryShell(`${this.sandboxExeCommand(sandboxExe)} stop ${this.shellQuote(name)}`, cwd, 60000);
     }
     await this.ensureServer(projectName, cwd, sandboxExe);
+  }
+
+  /**
+   * Stop and remove the project's SBX sandbox, then start a fresh one with the project's limits.
+   * SBX accepts `--memory`/`--cpus` only while creating a sandbox, so changing limits on an
+   * existing one requires this full recreate. Host workspace files survive; sandbox-internal
+   * state is wiped and cached chats are restored by the normal session recovery path.
+   */
+  async recreateSandbox(projectName: string, cwd: string, sandboxExe: string | null): Promise<void> {
+    if (!sandboxExe) throw new Error("SBX mode is disabled. Switch the project to SBX mode first.");
+    if (!this.opts.gitBashPath) throw new Error("Git Bash is not installed. Install Git for Windows to continue.");
+    const key = `sandbox::${cwd.toLowerCase()}`;
+    if (this.starting.has(key)) {
+      throw new Error("The SBX sandbox is still starting. Wait for it to finish before recreating.");
+    }
+    const name = this.sandboxName(cwd);
+    const limits = this.sandboxLimitsFor(cwd);
+    const server = this.servers.get(key);
+    if (server) {
+      this.setRuntime(key, projectName, "sandbox", "stopping");
+      // The explicit `sbx stop`/`rm` below owns teardown; avoid cleanupServer spawning its own
+      // fire-and-forget stop that could race with recreate.
+      this.cleanupServer(key, undefined, { stopSandbox: false });
+    }
+    const exe = this.sandboxExeCommand(sandboxExe);
+    const quotedName = this.shellQuote(name);
+    this.log(`recreating sandbox name=${name} memory=${limits.memory || "auto"} cpus=${limits.cpus || "auto"}`);
+    await this.tryShell(`${exe} stop ${quotedName}`, cwd, 60000);
+    const removed = await this.tryShell(`${exe} rm --force ${quotedName}`, cwd, 180000);
+    if (removed.error && !/not found|no such|does not exist/i.test(removed.error)) {
+      this.setRuntime(key, projectName, "sandbox", "stopped");
+      throw new Error(`Failed to remove SBX sandbox ${name}: ${removed.error}`);
+    }
+    this.shellEnv.reset();
+    const next = await this.ensureServer(projectName, cwd, sandboxExe);
+    try {
+      await next.ready;
+    } catch (error) {
+      if (this.servers.get(key) === next) this.cleanupServer(key);
+      throw error;
+    }
+    this.log(`sandbox recreated name=${name} memory=${limits.memory || "auto"} cpus=${limits.cpus || "auto"}`);
   }
 
   private async fetchViaSandbox(server: ServerHandle, url: string, init: RequestInit | undefined, timeoutMs: number): Promise<ApiResult> {
@@ -1004,7 +1081,7 @@ export class ChatV2Manager extends EventEmitter {
     const sandboxEnvArgs = sandboxExe && hostOpencodeKey ? " -e OPENCODE_API_KEY" : "";
     if (sandboxEnvArgs) this.log(`sandbox env passthrough: OPENCODE_API_KEY (from ${keySource})`);
     const buildCommand = (includeLimits: boolean): string => {
-      const sandboxLimits = sandboxExe && includeLimits ? this.sandboxLimitArgs() : "";
+      const sandboxLimits = sandboxExe && includeLimits ? this.sandboxLimitArgs(cwd) : "";
       return sandboxExe && sandboxName
         ? `${this.sandboxExeCommand(sandboxExe)} run --name ${this.shellQuote(sandboxName)}${sandboxLimits ? ` ${sandboxLimits}` : ""}${sandboxEnvArgs} opencode -- ${quotedArgs}`
         : serverInner;
@@ -1201,7 +1278,7 @@ export class ChatV2Manager extends EventEmitter {
     if (this.servers.get(key) === handle) this.cleanupServer(key, failureReason);
   }
 
-  private cleanupServer(key: string, failureReason?: string) {
+  private cleanupServer(key: string, failureReason?: string, options?: { stopSandbox?: boolean }) {
     const server = this.servers.get(key);
     if (!server) return;
     this.servers.delete(key);
@@ -1229,7 +1306,7 @@ export class ChatV2Manager extends EventEmitter {
     this.killChildTree(server.child);
     // Stop the managed sandbox so we do not leave the in-sandbox OpenCode server running
     // after the host-side `sbx exec` child is gone. `sbx exec` will restart it on demand.
-    if (server.sandboxExe && server.sandboxName && this.opts.gitBashPath) {
+    if (options?.stopSandbox !== false && server.sandboxExe && server.sandboxName && this.opts.gitBashPath) {
       const command = `${this.sandboxExeCommand(server.sandboxExe)} stop ${this.shellQuote(server.sandboxName)}`;
       this.log(`stopping sandbox name=${server.sandboxName} cmd=${command}`);
       try {
