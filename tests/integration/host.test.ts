@@ -98,6 +98,45 @@ test("shared read markers and manual session titles persist in host state", asyn
   }
 });
 
+test("per-session SBX keep-alive flag persists and clears", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "opencode-host-"));
+  const host = new OpenCodeHost({ userDataPath: dir });
+  try {
+    await host.saveState({
+      workspacePath: "/tmp/workspace",
+      projects: [{
+        name: "demo",
+        model: "opencode/big-pickle",
+        activeSessionId: "s1",
+        sessions: [
+          { id: "s1", title: "First", updatedAt: 1000, messages: [] },
+          { id: "s2", title: "Second", updatedAt: 900, messages: [] },
+        ],
+      }],
+      workspaceProjects: {},
+      sandbox: true,
+      sandboxPath: "",
+      syncEnabled: false,
+    });
+
+    await host.setSessionKeepSandboxAlive("demo", "s1", true);
+    await host.setSessionKeepSandboxAlive("demo", "s2", true);
+    let sessions = (await host.loadState()).projects[0].sessions;
+    assert.equal(sessions.find((session) => session.id === "s1")?.keepSandboxAlive, true);
+    assert.equal(sessions.find((session) => session.id === "s2")?.keepSandboxAlive, true);
+
+    await host.setSessionKeepSandboxAlive("demo", "s1", false);
+    sessions = (await host.loadState()).projects[0].sessions;
+    assert.equal(sessions.find((session) => session.id === "s1")?.keepSandboxAlive, undefined);
+    assert.equal(sessions.find((session) => session.id === "s2")?.keepSandboxAlive, true);
+
+    await assert.rejects(() => host.setSessionKeepSandboxAlive("demo", "missing", true), /Session not found\./);
+  } finally {
+    await host.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("initialize and shutdown are idempotent (single host, no double registration)", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "opencode-host-"));
   const host = new OpenCodeHost({ userDataPath: dir });

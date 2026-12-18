@@ -62,6 +62,49 @@ test("stored transcripts drop native payloads and cap huge strings", () => {
   assert.ok(typeof sanitized.output === "string" && sanitized.output.length < 50_000);
 });
 
+test("idle sweep respects the per-session sandbox keep-alive predicate", async () => {
+  const checks: Array<{ projectName: string; cwd: string }> = [];
+  const manager = new ChatV2Manager({
+    gitBashPath: process.env.SHELL || "/bin/bash",
+    keepSandboxAlive: (projectName, cwd) => {
+      checks.push({ projectName, cwd });
+      return projectName === "kept";
+    },
+  });
+  const internals = manager as unknown as {
+    servers: Map<string, {
+      key: string;
+      projectName: string;
+      cwd: string;
+      sandboxExe: string;
+      sandboxName: string;
+      sessions: Set<string>;
+    }>;
+    lastActivity: Map<string, number>;
+    sweepIdleServers: () => Promise<void>;
+    cleanupServer: (key: string) => void;
+    fetchActiveSessions: (server: unknown) => Promise<Set<string> | null>;
+  };
+  const stopped: string[] = [];
+  let fetched = 0;
+  internals.cleanupServer = (key) => { stopped.push(key); internals.servers.delete(key); };
+  internals.fetchActiveSessions = async () => { fetched += 1; return new Set(); };
+  const kept = { key: "sandbox::/tmp/kept", projectName: "kept", cwd: "/tmp/kept", sandboxExe: "sbx", sandboxName: "kept", sessions: new Set<string>() };
+  const idle = { key: "sandbox::/tmp/idle", projectName: "idle", cwd: "/tmp/idle", sandboxExe: "sbx", sandboxName: "idle", sessions: new Set<string>() };
+  internals.servers.set(kept.key, kept);
+  internals.servers.set(idle.key, idle);
+  internals.lastActivity.set(kept.key, Date.now() - 60 * 60 * 1000);
+  internals.lastActivity.set(idle.key, Date.now() - 60 * 60 * 1000);
+  try {
+    await internals.sweepIdleServers();
+    assert.deepEqual(checks.map((check) => check.projectName).sort(), ["idle", "kept"]);
+    assert.deepEqual(stopped, [idle.key]);
+    assert.equal(fetched, 1, "a keep-alive sandbox skips the active-session probe");
+  } finally {
+    manager.shutdown();
+  }
+});
+
 test("a recreated session inherits the locally cached timeline", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "chatv2-migrate-"));
   const manager = new ChatV2Manager({ gitBashPath: process.env.SHELL || "/bin/bash", cacheDir: dir });

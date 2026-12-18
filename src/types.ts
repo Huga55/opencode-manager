@@ -1,7 +1,7 @@
 export type FileEntry = { name: string; path: string; directory: boolean };
 export type DroppedFile = { file: File; relativePath: string };
 export type ImportedFile = { sourcePath: string; relativePath: string };
-export type Session = { id: string; title: string; updatedAt: number; seenAt?: number; createdAt?: number; messages?: ChatMessage[] };
+export type Session = { id: string; title: string; updatedAt: number; seenAt?: number; createdAt?: number; keepSandboxAlive?: boolean; messages?: ChatMessage[] };
 export type Project = {
   name: string;
   model: string;
@@ -245,6 +245,7 @@ export type OpenCodeBridge = {
   deleteSession: (project: string, sessionId: string) => Promise<void>;
   markSessionSeen: (project: string, sessionId: string) => Promise<number | null>;
   renameSession: (project: string, sessionId: string, title: string) => Promise<void>;
+  setSessionKeepSandboxAlive: (project: string, sessionId: string, enabled: boolean) => Promise<void>;
   createFile: (project: string, name: string) => Promise<{ path: string; content: string }>;
   createDirectory: (project: string, name: string) => Promise<FileEntry>;
   listDirectory: (project: string, path: string) => Promise<FileEntry[]>;

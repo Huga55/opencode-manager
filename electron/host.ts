@@ -40,6 +40,8 @@ export type StoredSession = {
   updatedAt: number;
   /** Shared read marker: both desktop and phone use the same value. */
   seenAt?: number;
+  /** Keep this session's SBX sandbox running instead of stopping it after the idle timeout. */
+  keepSandboxAlive?: boolean;
   messages: StoredMessage[];
 };
 
@@ -252,6 +254,16 @@ export class OpenCodeHost extends EventEmitter {
     return seenAt;
   }
 
+  async setSessionKeepSandboxAlive(projectName: string, sessionId: string, enabled: boolean): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    const session = project?.sessions.find((item) => item.id === sessionId);
+    if (!project || !session) throw new Error("Session not found.");
+    if (enabled) session.keepSandboxAlive = true;
+    else delete session.keepSandboxAlive;
+    await this.saveState(state);
+  }
+
   private async recordSessionActivity(projectName: string, sessionId: string): Promise<void> {
     const state = await this.loadState();
     const project = state.projects.find((item) => item.name === projectName);
@@ -364,6 +376,11 @@ export class OpenCodeHost extends EventEmitter {
         gitBashPath: this.gitBashPath,
         cacheDir: this.cacheDir,
         log: (message) => this.logLine(message),
+        keepSandboxAlive: async (projectName) => {
+          const state = await this.loadState();
+          const project = state.projects.find((item) => item.name === projectName);
+          return Boolean(project?.sessions.some((session) => session.keepSandboxAlive === true));
+        },
       });
       this.chatV2.setSandboxLimits(this.sandboxMemory, this.sandboxCpus);
       this.chatV2.on("runtime", (status: V2RuntimeStatus) => {

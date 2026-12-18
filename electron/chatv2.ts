@@ -223,6 +223,8 @@ export class ChatV2Manager extends EventEmitter {
     cacheDir?: string;
     log?: (msg: string) => void;
     now?: () => number;
+    /** True while any session of this project keeps its SBX sandbox alive through idle periods. */
+    keepSandboxAlive?: (projectName: string, cwd: string) => boolean | Promise<boolean>;
   }) {
     super();
     this.adapter = new V2EventAdapter({
@@ -308,6 +310,9 @@ export class ChatV2Manager extends EventEmitter {
         continue;
       }
       if (now - last < this.idleTimeoutMs) continue;
+      const keepAlive = await this.isSandboxKeepAlive(server);
+      if (this.servers.get(key) !== server) continue;
+      if (keepAlive) continue;
       // OpenCode's active list is authoritative for running agents AND their background subagent
       // child sessions. Ask the server before trusting local status: a stale local "running" must
       // not keep the container alive forever, and a real background subagent must keep it alive.
@@ -327,6 +332,16 @@ export class ChatV2Manager extends EventEmitter {
       this.log(`idle stop ${key} after ${Math.round((now - last) / 60000)}m`);
       this.setRuntime(key, server.projectName, server.sandboxExe ? "sandbox" : "local", "stopping");
       this.cleanupServer(key);
+    }
+  }
+
+  private async isSandboxKeepAlive(server: ServerHandle): Promise<boolean> {
+    if (!server.sandboxExe || !this.opts.keepSandboxAlive) return false;
+    try {
+      return (await this.opts.keepSandboxAlive(server.projectName, server.cwd)) === true;
+    } catch (error) {
+      this.log(`keep-alive check failed for ${server.projectName}: ${this.errMsg(error)}`);
+      return false;
     }
   }
 

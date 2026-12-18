@@ -24,6 +24,7 @@ import {
   Mic,
   Paperclip,
   Pencil,
+  Pin,
   Plus,
   RefreshCw,
   Save,
@@ -232,6 +233,7 @@ export default function App() {
   const [sbxInfo, setSbxInfo] = useState<{ name: string; output: string; error?: string } | null>(null);
   const [sbxInfoLoading, setSbxInfoLoading] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
+  const [keepAliveDialog, setKeepAliveDialog] = useState(false);
   const [deletingSessions, setDeletingSessions] = useState<Set<string>>(new Set());
   const [sendingDraft, setSendingDraft] = useState<{ key: string; text: string } | null>(null);
   const [logLines, setLogLines] = useState<AppLogLine[]>([]);
@@ -270,6 +272,12 @@ export default function App() {
     : null;
   const v2Sections = useMemo(() => buildV2Sections(v2Snapshot?.messages ?? [], language), [v2Snapshot?.messages, language]);
   const v2HasErrorPart = useMemo(() => (v2Snapshot?.messages ?? []).some((message) => message.parts.some((part) => part.kind === "error")), [v2Snapshot?.messages]);
+  const keepAliveSessions = useMemo(
+    () => (state?.projects ?? []).flatMap((item) => item.sessions
+      .filter((entry) => entry.keepSandboxAlive === true)
+      .map((entry) => ({ projectName: item.name, session: entry }))),
+    [state?.projects],
+  );
   const toggleV2Activity = useCallback((key: string) => {
     setExpandedV2Activities((current) => {
       const next = new Set(current);
@@ -869,6 +877,25 @@ export default function App() {
     } catch (reason) {
       setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
     }
+  };
+
+  const setSessionKeepAlive = async (projectName: string, sessionId: string, enabled: boolean) => {
+    await runAction(async () => {
+      await window.opencode.setSessionKeepSandboxAlive(projectName, sessionId, enabled);
+      setState((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) => item.name !== projectName ? item : {
+          ...item,
+          sessions: item.sessions.map((entry) => {
+            if (entry.id !== sessionId) return entry;
+            const next = { ...entry };
+            if (enabled) next.keepSandboxAlive = true;
+            else delete next.keepSandboxAlive;
+            return next;
+          }),
+        }),
+      } : current);
+    });
   };
 
   const loadAuthInfo = useCallback(async () => {
@@ -1684,6 +1711,56 @@ export default function App() {
   const pairingSeconds = syncInfo?.pairingExpiresAt
     ? Math.max(0, Math.ceil((syncInfo.pairingExpiresAt - syncClock) / 1000))
     : 0;
+  const keepAliveDialogContent = keepAliveDialog && (
+    <div
+      className="name-dialog-backdrop sync-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) setKeepAliveDialog(false);
+      }}
+    >
+      <section
+        className="sync-dialog keep-alive-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="keep-alive-dialog-title"
+        onKeyDown={(event) => {
+          if (event.key === "Escape") setKeepAliveDialog(false);
+        }}
+      >
+        <div className="sync-dialog-header">
+          <div className="sync-dialog-heading">
+            <div className="sync-dialog-icon"><Pin size={18} /></div>
+            <div>
+              <h2 id="keep-alive-dialog-title">{t("keepSbxAliveDialogTitle")}</h2>
+              <p>{t("keepSbxAliveDialogDescription")}</p>
+            </div>
+          </div>
+          <button className="plain-button" onClick={() => setKeepAliveDialog(false)} title={t("closeFile")}><X size={16} /></button>
+        </div>
+        <div className="keep-alive-list">
+          {keepAliveSessions.length ? keepAliveSessions.map(({ projectName, session: keptSession }) => (
+            <div key={`${projectName}::${keptSession.id}`} className="keep-alive-row">
+              <div className="keep-alive-row-text">
+                <strong>{keptSession.title}</strong>
+                <span>{projectName}</span>
+              </div>
+              <button
+                type="button"
+                className="sync-permission-toggle enabled"
+                aria-pressed="true"
+                title={t("keepSbxAliveHintOn")}
+                aria-label={`${t("keepSbxAlive")}: ${keptSession.title}`}
+                onClick={() => void setSessionKeepAlive(projectName, keptSession.id, false)}
+              >
+                <span className="switch"><span /></span>
+                <span>{t("keepSbxAlive")}</span>
+              </button>
+            </div>
+          )) : <p className="keep-alive-empty">{t("keepSbxAliveEmpty")}</p>}
+        </div>
+      </section>
+    </div>
+  );
   const authDialogContent = authDialog && (
     <>
       <div
@@ -2124,6 +2201,7 @@ export default function App() {
                 >
                   {deleting ? <LoaderCircle className="spin" size={15} /> : <MessageSquarePlus size={15} />}
                   <span>{item.title}</span>
+                  {item.keepSandboxAlive && <Pin className="session-keepalive-pin" size={11} aria-label={t("keepSbxAlive")} />}
                   {unread && <span className="unread-indicator" title={t("unreadMessages")} />}
                 </button>
                 {!deleting && <button
@@ -2159,6 +2237,11 @@ export default function App() {
             <button className="sandbox-config" onClick={() => void openSbxInfo()}>{t("sbxInfo")}</button>
             <button className="sandbox-config" onClick={openSandboxLimits}>{t("sbxLimits")}</button>
           </div>
+          <button className="keep-alive-link" onClick={() => setKeepAliveDialog(true)} title={t("keepSbxAliveListHint")}>
+            <Pin size={13} />
+            <span>{t("keepSbxAliveList")}</span>
+            <span className={`keep-alive-count${keepAliveSessions.length ? " active" : ""}`}>{keepAliveSessions.length}</span>
+          </button>
           {!environment?.sandbox && <button className="sandbox-config" onClick={chooseSandboxExecutable} disabled={v2RunActive}>{t("selectSbxExecutable")}</button>}
           {!environment?.sandbox && environment?.sandboxDiagnostic && <details className="environment-details">
             <summary>{t("sbxCheckDetails")}</summary><pre>{localizeProbeDiagnostic(environment.sandboxDiagnostic, language)}</pre>
@@ -2213,6 +2296,19 @@ export default function App() {
             <span />{executionLabel}
           </span>
           <div className="toolbar-controls">
+            {session && (
+              <button
+                type="button"
+                className={`keep-alive-toggle${session.keepSandboxAlive ? " active" : ""}`}
+                aria-pressed={Boolean(session.keepSandboxAlive)}
+                title={session.keepSandboxAlive ? t("keepSbxAliveHintOn") : t("keepSbxAliveHintOff")}
+                onClick={() => void setSessionKeepAlive(project.name, session.id, !session.keepSandboxAlive)}
+              >
+                <Pin size={13} />
+                <span className="keep-alive-label">{t("keepSbxAlive")}</span>
+                <span className="switch"><span /></span>
+              </button>
+            )}
             {view === "chat" && <>
               <button
                 type="button"
@@ -2944,6 +3040,7 @@ export default function App() {
       {syncDialogContent}
       {authDialogContent}
       {deleteDialogContent}
+      {keepAliveDialogContent}
       {fileContext && (
         <div
           className="file-context-menu"
