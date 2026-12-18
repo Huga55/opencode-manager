@@ -1286,6 +1286,9 @@ ipcMain.handle("opencode:v2:ensure-session", async (_event, projectName: string,
 ipcMain.handle("opencode:v2:get-snapshot", async (_event, projectName: string, sessionId: string, sandbox: boolean) =>
   getHost().getV2Snapshot(projectName, sessionId, sandbox));
 
+ipcMain.handle("opencode:v2:load-older-history", async (_event, projectName: string, sessionId: string, sandbox: boolean) =>
+  getHost().loadOlderV2History(projectName, sessionId, sandbox));
+
 ipcMain.handle("opencode:v2:models", async (_event, projectName: string, sandbox: boolean) =>
   getHost().listV2Models(projectName, sandbox));
 ipcMain.handle("opencode:v2:auth-info", async (_event, projectName: string, sandbox: boolean) =>

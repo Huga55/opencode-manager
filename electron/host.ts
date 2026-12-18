@@ -871,6 +871,30 @@ export class OpenCodeHost extends EventEmitter {
     return this.loadV2Snapshot(projectName, sessionId, sandbox);
   }
 
+  /** Load the next older page of a chat's transcript on demand (lazy history). */
+  async loadOlderV2History(projectName: string, sessionId: string, sandbox: boolean): Promise<ChatV2Snapshot> {
+    const state = await this.loadState();
+    const { session, cwd } = requireProjectSession(state, projectName, sessionId);
+    const ocId = sessionV2Id(session, sandbox);
+    if (!ocId) return this.loadV2Snapshot(projectName, sessionId, sandbox);
+    this.rememberV2SessionId(projectName, ocId, session.id);
+    const mgr = this.getChatV2();
+    const sbx = sandbox ? sandboxExecutable(state) : null;
+    const snap = await mgr.loadOlderHistory(projectName, cwd, sbx, ocId);
+    return {
+      ...snap,
+      sessionId,
+      session: {
+        id: sessionId,
+        title: snap.session?.title ?? session.title,
+        updatedAt: snap.session?.updatedAt ?? session.updatedAt,
+        ...(snap.session?.model ? { model: snap.session.model } : {}),
+      },
+      messages: snap.messages.map((message) => ({ ...message, sessionId, parts: (message.parts || []).map((part) => ({ ...part, sessionId })) })),
+      state: { ...snap.state, sessionId },
+    };
+  }
+
   /**
    * Load an authoritative snapshot for a local chat, recovering an OpenCode session that no longer
    * exists (deleted SBX sandbox / wiped storage). Shared by the desktop IPC and the mobile history

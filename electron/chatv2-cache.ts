@@ -41,6 +41,8 @@ export type ChatV2CacheEntry = {
   lastMessageId?: string;
   messages: ChatV2Message[];
   transcript?: ChatV2Transcript;
+  /** False when only a recent window of a larger history has been loaded/cached. */
+  historyComplete?: boolean;
   /**
    * Set when the OpenCode session behind this local chat had to be recreated (transcript import
    * was unavailable): these messages exist only locally, so later snapshots keep them as a prefix
@@ -131,6 +133,7 @@ export class ChatV2Cache {
         lastMessageId: messages.at(-1)?.id,
         messages,
         ...(transcript ? { transcript } : {}),
+        ...(parsed.historyComplete === false ? { historyComplete: false } : {}),
         ...(parsed.preserveLocal === true ? { preserveLocal: true } : {}),
       };
     } catch (error) {

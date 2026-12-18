@@ -217,6 +217,7 @@ export default function App() {
   const [v2Runtime, setV2Runtime] = useState<Record<string, V2RuntimeStatus>>({});
   const [v2Busy, setV2Busy] = useState(false);
   const [v2Loading, setV2Loading] = useState(false);
+  const [loadingOlderHistory, setLoadingOlderHistory] = useState(false);
   const [v2SlowLoading, setV2SlowLoading] = useState(false);
   const [v2Error, setV2Error] = useState("");
   const [v2QuestionDrafts, setV2QuestionDrafts] = useState<Record<string, FormDraft>>({});
@@ -1261,6 +1262,29 @@ export default function App() {
     if (!project || !session) return;
     try { await window.opencode.v2Interrupt(project.name, session.id, sandbox); }
     catch (reason) { setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language)); }
+  };
+
+  const loadOlderHistory = async () => {
+    if (!project || !session || loadingOlderHistory) return;
+    const key = chatV2Key(project.name, session.id);
+    const element = chatScroll.current;
+    const previousHeight = element?.scrollHeight ?? 0;
+    setLoadingOlderHistory(true);
+    setV2Error("");
+    try {
+      const snap = await window.opencode.v2LoadOlderHistory(project.name, session.id, sandbox);
+      v2SnapshotModes.current[key] = sandbox ? "sandbox" : "local";
+      v2SnapshotFetchedAt.current[key] = Date.now();
+      setV2Snapshots((current) => ({ ...current, [key]: mergeV2Snapshot(current[key], snap) }));
+      window.requestAnimationFrame(() => {
+        const scroll = chatScroll.current;
+        if (scroll) scroll.scrollTop += scroll.scrollHeight - previousHeight;
+      });
+    } catch (reason) {
+      setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+    } finally {
+      setLoadingOlderHistory(false);
+    }
   };
 
   const runTerminalCommand = async () => {
@@ -2599,6 +2623,17 @@ export default function App() {
               </div>
             ) : (
               <div className="messages v2-messages">
+                {v2Snapshot?.hasOlderHistory && (
+                  <button
+                    type="button"
+                    className="load-older-history"
+                    disabled={loadingOlderHistory}
+                    onClick={() => void loadOlderHistory()}
+                  >
+                    {loadingOlderHistory ? <LoaderCircle className="spin" size={13} /> : <ArrowUp size={13} />}
+                    <span>{loadingOlderHistory ? t("loadingOlderMessages") : t("loadOlderMessages")}</span>
+                  </button>
+                )}
                 {v2Sections.map((section) => (
                   <section key={section.key} className="v2-day">
                     {section.label && <div className="v2-day-label">{section.label}</div>}

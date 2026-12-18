@@ -59,6 +59,8 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("opencode:v2:ensure-session", project, sessionId, sandbox),
   v2GetSnapshot: (project: string, sessionId: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:get-snapshot", project, sessionId, sandbox),
+  v2LoadOlderHistory: (project: string, sessionId: string, sandbox: boolean) =>
+    ipcRenderer.invoke("opencode:v2:load-older-history", project, sessionId, sandbox),
   v2ListModels: (project: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:models", project, sandbox),
   v2AuthInfo: (project: string, sandbox: boolean) =>

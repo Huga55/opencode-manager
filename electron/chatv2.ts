@@ -24,7 +24,7 @@ import {
   type Json,
 } from "./chatv2-events";
 import { ShellEnvResolver } from "./shell-env";
-import { ChatV2Cache, chatV2CacheKey } from "./chatv2-cache";
+import { ChatV2Cache, chatV2CacheKey, type ChatV2CacheEntry, type ChatV2Transcript } from "./chatv2-cache";
 import { reconcilePending } from "./chatv2-interactions";
 
 export type { ChatV2Event as V2Event, ChatV2Snapshot as V2Snapshot, ChatV2SessionState as V2SessionState, ChatV2Message as V2Message, ChatV2Part as V2Part, ChatV2ModelRef as V2ModelRef } from "../src/types";
@@ -105,6 +105,30 @@ const TRANSCRIPT_MAX_STRING = 20_000;
 const REPLAY_MAX_CHARS = 24_000;
 /** OpenCode sends an SSE heartbeat every ~15s; silence for this long means the stream is dead. */
 const SSE_STALL_TIMEOUT_MS = 45_000;
+/** Chat opens load only the newest window; older pages are fetched on demand. */
+const HISTORY_INITIAL_PAGE_SIZE = 80;
+const HISTORY_OLDER_PAGE_SIZE = 100;
+
+function rawMessageTime(value: unknown): number {
+  const time = asObj(asObj(value)?.time);
+  return num(time?.created) ?? 0;
+}
+
+function mergeRawMessages(existing: unknown[], incoming: unknown[]): Json[] {
+  const byId = new Map<string, Json>();
+  let fallback = 0;
+  for (const item of [...existing, ...incoming]) {
+    const raw = asObj(item);
+    if (!raw) continue;
+    const id = str(raw.id) ?? `raw:${fallback++}`;
+    byId.set(id, raw);
+  }
+  return [...byId.values()].sort((left, right) => rawMessageTime(left) - rawMessageTime(right) || String(left.id ?? "").localeCompare(String(right.id ?? "")));
+}
+
+function sortChatMessages(messages: ChatV2Message[]): ChatV2Message[] {
+  return [...messages].sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0) || left.id.localeCompare(right.id));
+}
 
 /** Drop volatile `native` payloads and cap huge strings so a transcript stays cache-sized. */
 export function sanitizeTranscriptMessage(value: unknown): Json {
@@ -180,6 +204,18 @@ type ServerHandle = {
 
 type ApiResult = { res: Response; bodyText: string; json: unknown };
 
+/** Lazy history pagination state per `<server key>::<sessionId>`. */
+type HistoryPagingState = {
+  /** Cursor for the next older page; undefined once the whole transcript was loaded. */
+  olderCursor?: string;
+  /** Raw OpenCode message records loaded so far, kept for a complete restore transcript. */
+  raw: Json[];
+  /** True once every older page has been loaded. */
+  complete: boolean;
+  /** True after at least one older page was appended, so a refresh keeps the advanced cursor. */
+  loadedOlder: boolean;
+};
+
 type ShellCommandOptions = {
   /** Reset the timeout on every output chunk (inactivity timeout instead of total runtime). */
   idleTimeout?: boolean;
@@ -211,6 +247,8 @@ export class ChatV2Manager extends EventEmitter {
   private appliedModels = new Map<string, string>();
   /** Sessions whose history has been loaded from OpenCode in this process (adapter is fresh). */
   private historyLoaded = new Set<string>();
+  /** Lazy pagination cursor/raw accumulator per server key and session. */
+  private historyPaging = new Map<string, HistoryPagingState>();
   /** Consecutive authoritative empty lists, so one transient empty response cannot hide a card. */
   private emptyFormStreak = new Map<string, number>();
   private emptyPermissionStreak = new Map<string, number>();
@@ -1285,6 +1323,9 @@ export class ChatV2Manager extends EventEmitter {
     this.setRuntime(key, server.projectName, server.sandboxExe ? "sandbox" : "local", "stopped");
     this.lastActivity.delete(key);
     this.historyLoaded.clear();
+    for (const mapKey of [...this.historyPaging.keys()]) {
+      if (mapKey.startsWith(`${key}::`)) this.historyPaging.delete(mapKey);
+    }
     this.emptyFormStreak.clear();
     this.emptyPermissionStreak.clear();
     for (const timer of this.interactionRechecks.values()) clearTimeout(timer);
@@ -1494,6 +1535,15 @@ export class ChatV2Manager extends EventEmitter {
       let dataLines: string[] = [];
       let lastDataAt = Date.now();
       let stalled = false;
+      let settled = false;
+      let stallTimer: ReturnType<typeof setInterval> | undefined;
+      const settle = (action: () => void) => {
+        if (settled) return;
+        settled = true;
+        if (stallTimer) clearInterval(stallTimer);
+        signal.removeEventListener("abort", onAbort);
+        action();
+      };
       const flush = () => {
         if (!dataLines.length) return;
         const data = dataLines.join("\n");
@@ -1502,19 +1552,25 @@ export class ChatV2Manager extends EventEmitter {
       };
       const onAbort = () => {
         this.killChildTree(child, posix);
+        // Do not wait for the pipe to close: on Windows a hung `sbx exec` can keep stdout open
+        // for minutes after its bash/sbx was killed, which used to block SSE reconnection for
+        // the entire outage. The promise must settle immediately so the reconnect loop runs.
+        if (signal.aborted) settle(() => resolve());
       };
       signal.addEventListener("abort", onAbort, { once: true });
       // A stalled `sbx exec curl` never exits on its own; without this watchdog the desktop would
       // silently stop receiving events for the whole project.
-      const stallTimer = setInterval(() => {
-        if (stalled || Date.now() - lastDataAt <= SSE_STALL_TIMEOUT_MS) return;
+      stallTimer = setInterval(() => {
+        if (settled || stalled || Date.now() - lastDataAt <= SSE_STALL_TIMEOUT_MS) return;
         stalled = true;
-        clearInterval(stallTimer);
+        if (stallTimer) clearInterval(stallTimer);
         this.log(`sse sandbox stalled for ${Math.round(SSE_STALL_TIMEOUT_MS / 1000)}s; reconnecting`);
         onAbort();
+        settle(() => reject(new Error(`sandbox SSE stalled (no data for ${Math.round(SSE_STALL_TIMEOUT_MS / 1000)}s)`)));
       }, 5_000);
       stallTimer.unref?.();
       child.stdout.on("data", (chunk: Buffer) => {
+        if (settled) return;
         lastDataAt = Date.now();
         buf += chunk.toString();
         const lines = buf.split(/\r?\n/);
@@ -1526,17 +1582,14 @@ export class ChatV2Manager extends EventEmitter {
       });
       child.stderr.on("data", (chunk: Buffer) => { err += chunk.toString(); });
       child.once("error", (error) => {
-        clearInterval(stallTimer);
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
+        settle(() => reject(error));
       });
       child.once("close", (code) => {
-        clearInterval(stallTimer);
-        signal.removeEventListener("abort", onAbort);
-        if (stalled) { reject(new Error(`sandbox SSE stalled (no data for ${Math.round(SSE_STALL_TIMEOUT_MS / 1000)}s)`)); return; }
-        if (signal.aborted) { resolve(); return; }
-        if (code === 0) { resolve(); return; }
-        reject(new Error(err.trim() || `sandbox SSE exited with code ${code ?? "unknown"}`));
+        if (settled) return;
+        if (stalled) { settle(() => reject(new Error(`sandbox SSE stalled (no data for ${Math.round(SSE_STALL_TIMEOUT_MS / 1000)}s)`))); return; }
+        if (signal.aborted) { settle(() => resolve()); return; }
+        if (code === 0) { settle(() => resolve()); return; }
+        settle(() => reject(new Error(err.trim() || `sandbox SSE exited with code ${code ?? "unknown"}`)));
       });
     });
   }
@@ -2022,6 +2075,7 @@ export class ChatV2Manager extends EventEmitter {
             sessionId,
             session: { id: sessionId, title: cached.title, updatedAt: cached.sessionUpdatedAt, ...(cached.model ? { model: cached.model } : {}) },
             messages: cached.messages,
+            hasOlderHistory: cached.historyComplete === false,
             state: {
               sessionId,
               status: "stale",
@@ -2072,49 +2126,76 @@ export class ChatV2Manager extends EventEmitter {
       return null;
     })();
 
+    const pagingKey = `${server.key}::${sessionId}`;
     const historyPromise = (async () => {
-      // messages (fetch all pages, oldest first)
+      // Lazy history: load only the newest page here. Older pages are fetched on demand by
+      // `loadOlderHistory`, so opening a huge chat does not transfer tens of megabytes through
+      // `sbx exec`. The server still owns the full model context; this only changes what the UI
+      // fetches.
       const messages: ChatV2Message[] = [];
-      // OpenCode's own message records, kept so the transcript can be re-imported if the session
-      // disappears (deleted sandbox / wiped storage).
-      const rawMessages: Json[] = [];
-      let cursor: string | undefined;
-      let guard = 0;
       let historyOk = false;
-      let historyComplete = true;
+      let historyComplete = false;
+      let rawMessages: Json[] = [];
+      let hasOlder = false;
       // Long sessions (hundreds of messages with tool output) produce multi-megabyte JSON pages;
       // OpenCode can take seconds just to serialize one page, and `sbx exec` adds transfer time.
       // The old 15s cap timed out every snapshot, leaving the chat stuck on stale cache.
       const pageTimeoutMs = server.sandboxExe ? 90_000 : 30_000;
-      while (guard++ < 20) {
-        const query = new URLSearchParams();
-        query.set("limit", "200");
-        if (!cursor) query.set("order", "asc");
-        if (cursor) query.set("cursor", cursor);
-        try {
-          const { res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(sessionId)}/message?${query.toString()}`, { method: "GET", headers: this.authHeaders(server) }, pageTimeoutMs);
-          if (!res.ok) { historyComplete = false; this.log(`snapshot messages page failed status=${res.status} sessionId=${sessionId}`); break; }
+      const existingPaging = this.historyPaging.get(pagingKey);
+      const query = new URLSearchParams();
+      query.set("limit", String(HISTORY_INITIAL_PAGE_SIZE));
+      query.set("order", "desc");
+      try {
+        const { res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(sessionId)}/message?${query.toString()}`, { method: "GET", headers: this.authHeaders(server) }, pageTimeoutMs);
+        if (!res.ok) {
+          this.log(`snapshot messages page failed status=${res.status} sessionId=${sessionId}`);
+        } else {
           historyOk = true;
           const body = asObj(json);
-          for (const item of arr(body?.data)) {
-            const raw = asObj(item) ?? {};
-            rawMessages.push(raw);
+          rawMessages = arr(body?.data).map((item) => asObj(item)).filter((item): item is Json => Boolean(item));
+          for (const raw of rawMessages) {
             const mapped = mapMessageInfo(raw, { sessionId, onUnhandled: (kind) => this.log(`unhandled type=${kind} sessionId=${sessionId}`) });
             if (!mapped) continue;
             mapped.sessionId = sessionId;
             for (const part of mapped.parts) part.sessionId = sessionId;
             messages.push(mapped);
           }
-          const next = str(asObj(body?.cursor)?.next);
-          if (!next) break;
-          cursor = next;
-        } catch (error) {
-          historyComplete = false;
-          this.log(`snapshot messages error sessionId=${sessionId}: ${this.errMsg(error)}`);
-          break;
+          // OpenCode returns both cursor tokens even on the last page; following one yields an
+          // empty page. A short page therefore means there is no older page left.
+          const next = rawMessages.length >= HISTORY_INITIAL_PAGE_SIZE ? str(asObj(body?.cursor)?.next) : undefined;
+          let paging: HistoryPagingState;
+          if (existingPaging?.loadedOlder) {
+            // Keep the already advanced older-page cursor; the newest page may overlap pages we
+            // already have, but must not reset the user's loaded history.
+            paging = {
+              ...existingPaging,
+              raw: mergeRawMessages(existingPaging.raw, rawMessages),
+            };
+          } else {
+            paging = {
+              olderCursor: next,
+              raw: mergeRawMessages([], rawMessages),
+              complete: !next,
+              loadedOlder: false,
+            };
+          }
+          this.historyPaging.set(pagingKey, paging);
+          historyComplete = paging.complete;
+          hasOlder = Boolean(paging.olderCursor);
         }
+      } catch (error) {
+        this.log(`snapshot messages error sessionId=${sessionId}: ${this.errMsg(error)}`);
       }
-      return { messages, rawMessages, historyOk, historyComplete };
+      const paging = this.historyPaging.get(pagingKey);
+      return {
+        messages,
+        rawMessages,
+        historyOk,
+        historyComplete,
+        hasOlder,
+        loadedOlder: Boolean(paging?.loadedOlder),
+        pagingRaw: paging?.raw ?? [],
+      };
     })();
 
     const [sessionInfo, history, needsRecheck] = await Promise.all([
@@ -2122,7 +2203,9 @@ export class ChatV2Manager extends EventEmitter {
       historyPromise,
       this.refreshPendingInteractions(server, projectName, sessionId),
     ]);
-    const { messages, rawMessages, historyOk, historyComplete } = history;
+    const { messages, rawMessages, historyOk, historyComplete, hasOlder, loadedOlder, pagingRaw } = history;
+    // The newest page comes back descending (`order=desc`); the timeline is chronological.
+    messages.sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0) || left.id.localeCompare(right.id));
     // Authoritative history only (no optimistic/local rows): this is what the cache may store.
     const historyMessages = messages.length ? [...messages] : [];
 
@@ -2191,19 +2274,23 @@ export class ChatV2Manager extends EventEmitter {
     }
     // A chat whose OpenCode session had to be recreated (transcript import unavailable) still
     // owns its locally cached rows: keep them in front of the new server history, for the desktop
-    // timeline, the phone sync and the disk cache alike.
+    // timeline, the phone sync and the disk cache alike. A partial (lazy) server page also keeps
+    // older cached rows so refreshing the newest window never shrinks the loaded timeline.
     let carried: ChatV2Message[] = [];
     let preserveLocal = false;
-    if (this.cache && historyOk && historyComplete) {
-      const previous = await this.cache.load(cacheKey).catch(() => undefined);
-      if (previous?.preserveLocal && previous.messages.length) {
-        preserveLocal = true;
-        const known = new Set(messages.map((message) => message.id));
-        carried = previous.messages.filter((message) => !known.has(message.id)).map((message) => ({
-          ...message,
-          sessionId,
-          parts: (message.parts ?? []).map((part) => ({ ...part, sessionId, messageId: message.id })),
-        }));
+    let previousCache: ChatV2CacheEntry | undefined;
+    if (this.cache && historyOk) {
+      previousCache = await this.cache.load(cacheKey).catch(() => undefined);
+      if (previousCache?.messages.length) {
+        if (previousCache.preserveLocal) preserveLocal = true;
+        if (!historyComplete || loadedOlder || preserveLocal) {
+          const known = new Set(messages.map((message) => message.id));
+          carried = previousCache.messages.filter((message) => !known.has(message.id)).map((message) => ({
+            ...message,
+            sessionId,
+            parts: (message.parts ?? []).map((part) => ({ ...part, sessionId, messageId: message.id })),
+          }));
+        }
       }
     }
     // From here on everything is synchronous, so the snapshot cannot miss a prompt that was
@@ -2226,9 +2313,9 @@ export class ChatV2Manager extends EventEmitter {
     const running = active ? active.has(sessionId) : (busyAt !== undefined && (idleAt === undefined || busyAt > idleAt));
     // A partial/failed history fetch must never erase messages already shown from the cache or
     // live stream. Only a complete history replaces the timeline authoritatively.
-    const historyAuthoritative = historyOk && historyComplete;
+    const historyAuthoritative = historyOk && historyComplete && !loadedOlder;
     const reconciled = this.adapter.seedSnapshot(projectName, sessionId, displayMessages, !historyAuthoritative);
-    if (historyAuthoritative) this.historyLoaded.add(`${projectName}::${sessionId}`);
+    if (historyOk) this.historyLoaded.add(`${projectName}::${sessionId}`);
     const hasStreaming = reconciled.some((message) => message.role === "assistant" && message.status === "streaming");
     let status: ChatV2RunStatus;
     if (active !== null) {
@@ -2290,16 +2377,24 @@ export class ChatV2Manager extends EventEmitter {
       },
       messages: reconciled,
       state: nextState,
+      hasOlderHistory: hasOlder,
     };
     // Persist only the authoritative history; statuses/questions/permissions are never cached.
-    if (this.cache && historyOk && historyComplete) {
+    if (this.cache && historyOk) {
       // Keep OpenCode's own message projection next to the normalized one: if this session is
       // ever lost (deleted SBX sandbox, wiped storage) it can be re-imported verbatim, so the
       // agent keeps its full context instead of starting from an empty conversation.
-      const transcript = rawMessages.length
+      let transcriptRaw: Json[] | undefined;
+      if (historyComplete && pagingRaw.length) {
+        transcriptRaw = pagingRaw;
+      } else if (previousCache?.transcript) {
+        // A lazy first page must not replace an existing full transcript with a partial one.
+        transcriptRaw = mergeRawMessages(previousCache.transcript.messages, rawMessages);
+      }
+      const transcript: ChatV2Transcript | undefined = transcriptRaw?.length
         ? {
-          info: sessionInfo ?? this.transcriptInfo(sessionId, snapshot.session?.title, nextState.model, nextState.updatedAt),
-          messages: rawMessages.map(sanitizeTranscriptMessage),
+          info: sessionInfo ?? previousCache?.transcript?.info ?? this.transcriptInfo(sessionId, snapshot.session?.title, nextState.model, nextState.updatedAt),
+          messages: transcriptRaw.map(sanitizeTranscriptMessage),
         }
         : undefined;
       const cachedHistory = carried.length
@@ -2315,7 +2410,124 @@ export class ChatV2Manager extends EventEmitter {
         messageCount: cachedHistory.length,
         lastMessageId: cachedHistory.at(-1)?.id,
         messages: cachedHistory,
+        ...(historyComplete ? {} : { historyComplete: false }),
         ...(preserveLocal ? { preserveLocal: true } : {}),
+        ...(transcript ? { transcript } : {}),
+      }).catch((error) => this.log(`cache write failed sessionId=${sessionId}: ${this.errMsg(error)}`));
+    }
+    this.emit("event", { type: "snapshot", projectName, sessionId, source: "server", snapshot } satisfies ChatV2Event);
+    return snapshot;
+  }
+
+  /**
+   * Fetch the next older page of history on demand. The server transcript/context is already
+   * complete; this only appends older browser/cache rows so opening a chat stays fast.
+   */
+  async loadOlderHistory(projectName: string, cwd: string, sandboxExe: string | null, sessionId: string): Promise<ChatV2Snapshot> {
+    const mode = sandboxExe ? "sandbox" : "local";
+    const server = await this.ensureServer(projectName, cwd, sandboxExe);
+    await server.ready;
+    const pagingKey = `${server.key}::${sessionId}`;
+    let paging = this.historyPaging.get(pagingKey);
+    if (!paging) {
+      // After an app restart the cursor map is empty; load the newest page once to seed it.
+      await this.getSnapshot(projectName, cwd, sandboxExe, sessionId);
+      paging = this.historyPaging.get(pagingKey);
+    }
+    const cursor = paging?.olderCursor;
+    if (!paging || !cursor) {
+      const state = this.adapter.stateSnapshot(projectName, sessionId);
+      return {
+        projectName,
+        sessionId,
+        session: {
+          id: sessionId,
+          ...(state.title ? { title: state.title } : {}),
+          ...(state.updatedAt !== undefined ? { updatedAt: state.updatedAt } : {}),
+          ...(state.model ? { model: state.model } : {}),
+        },
+        messages: this.adapter.sessionMessages(sessionId),
+        state: { ...state, sessionId },
+        hasOlderHistory: false,
+      };
+    }
+    const pageTimeoutMs = server.sandboxExe ? 90_000 : 30_000;
+    const query = new URLSearchParams();
+    query.set("limit", String(HISTORY_OLDER_PAGE_SIZE));
+    query.set("cursor", cursor);
+    this.log(`loading older history sessionId=${sessionId} mode=${mode} limit=${HISTORY_OLDER_PAGE_SIZE}`);
+    const { res, json, bodyText } = await this.apiFetch(
+      server,
+      `${server.url}/api/session/${encodeURIComponent(sessionId)}/message?${query.toString()}`,
+      { method: "GET", headers: this.authHeaders(server) },
+      pageTimeoutMs,
+    );
+    if (!res.ok) throw new Error(`OpenCode could not load older messages (status=${res.status})${bodyText ? `: ${bodyText.slice(0, 200)}` : ""}`);
+    const body = asObj(json);
+    const rawItems = arr(body?.data).map((item) => asObj(item)).filter((item): item is Json => Boolean(item));
+    const older: ChatV2Message[] = [];
+    for (const raw of rawItems) {
+      const mapped = mapMessageInfo(raw, { sessionId, onUnhandled: (kind) => this.log(`unhandled type=${kind} sessionId=${sessionId}`) });
+      if (!mapped) continue;
+      mapped.sessionId = sessionId;
+      for (const part of mapped.parts) part.sessionId = sessionId;
+      older.push(mapped);
+    }
+    const nextCursor = rawItems.length >= HISTORY_OLDER_PAGE_SIZE ? str(asObj(body?.cursor)?.next) : undefined;
+    paging = {
+      ...paging,
+      olderCursor: nextCursor,
+      complete: !nextCursor,
+      loadedOlder: true,
+      raw: mergeRawMessages(paging.raw, rawItems),
+    };
+    this.historyPaging.set(pagingKey, paging);
+
+    const known = new Set(older.map((message) => message.id));
+    const merged = sortChatMessages([
+      ...older,
+      ...this.adapter.sessionMessages(sessionId).filter((message) => !known.has(message.id)),
+    ]);
+    const reconciled = this.adapter.seedSnapshot(projectName, sessionId, merged, true);
+    const state = this.adapter.stateSnapshot(projectName, sessionId);
+    const snapshot: ChatV2Snapshot = {
+      projectName,
+      sessionId,
+      session: {
+        id: sessionId,
+        ...(state.title ? { title: state.title } : {}),
+        ...(state.updatedAt !== undefined ? { updatedAt: state.updatedAt } : {}),
+        ...(state.model ? { model: state.model } : {}),
+      },
+      messages: reconciled,
+      state: { ...state, sessionId },
+      hasOlderHistory: Boolean(paging.olderCursor),
+    };
+    if (this.cache) {
+      const cacheKey = chatV2CacheKey(projectName, mode, sessionId);
+      const previous = await this.cache.load(cacheKey).catch(() => undefined);
+      let transcript: ChatV2Transcript | undefined;
+      const transcriptRaw = paging.complete
+        ? paging.raw
+        : mergeRawMessages(previous?.transcript?.messages ?? [], rawItems);
+      if (transcriptRaw.length) {
+        transcript = {
+          info: previous?.transcript?.info ?? this.transcriptInfo(sessionId, state.title, state.model, state.updatedAt),
+          messages: transcriptRaw.map(sanitizeTranscriptMessage),
+        };
+      }
+      await this.cache.save({
+        projectName,
+        mode,
+        sessionId,
+        sessionUpdatedAt: state.updatedAt,
+        title: state.title,
+        model: state.model,
+        messageCount: reconciled.length,
+        lastMessageId: reconciled.at(-1)?.id,
+        messages: reconciled,
+        ...(paging.complete ? {} : { historyComplete: false }),
+        ...(previous?.preserveLocal ? { preserveLocal: true } : {}),
         ...(transcript ? { transcript } : {}),
       }).catch((error) => this.log(`cache write failed sessionId=${sessionId}: ${this.errMsg(error)}`));
     }

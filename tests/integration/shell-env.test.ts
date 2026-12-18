@@ -697,3 +697,152 @@ exit 0
     await rm(root, { recursive: true, force: true }).catch(() => undefined);
   }
 });
+
+test("chat snapshots load only the newest history page and fetch older pages on demand", { skip, timeout: 60_000 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "chatv2-lazy-history-"));
+  const home = path.join(root, "home");
+  const bin = path.join(root, "bin");
+  const workspace = path.join(root, "workspace");
+  const requests = path.join(root, "requests.log");
+  const serverJs = path.join(root, "fake-lazy-server.cjs");
+  await mkdir(home, { recursive: true });
+  await mkdir(bin, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+
+  await writeFile(serverJs, `const http = require("node:http");
+const fs = require("node:fs");
+const all = Array.from({ length: 120 }, (_, index) => ({
+  id: "msg_" + String(index + 1).padStart(3, "0"),
+  type: "user",
+  time: { created: index + 1 },
+  text: "message " + (index + 1),
+}));
+const server = http.createServer((req, res) => {
+  fs.appendFileSync(${JSON.stringify(requests)}, req.url + "\\n");
+  if (req.url === "/api/event") {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('data: {"type":"server.connected"}\\n\\n');
+    return;
+  }
+  const url = new URL(req.url, "http://localhost");
+  const messageMatch = /^\\/api\\/session\\/([^/]+)\\/message$/.exec(url.pathname);
+  if (messageMatch) {
+    const limit = Number(url.searchParams.get("limit") || "200");
+    const order = url.searchParams.get("order");
+    const cursor = url.searchParams.get("cursor");
+    let page;
+    let next = null;
+    if (cursor && cursor.startsWith("older:")) {
+      const end = Number(cursor.slice("older:".length));
+      const start = Math.max(0, end - limit);
+      page = all.slice(start, end).reverse();
+      if (start > 0) next = "older:" + start;
+    } else {
+      const start = Math.max(0, all.length - limit);
+      page = order === "desc" ? all.slice(start).reverse() : all.slice(0, limit);
+      if (order === "desc" && start > 0) next = "older:" + start;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: page, cursor: next ? { next } : {} }));
+    return;
+  }
+  if (url.pathname === "/api/session/active") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: {} }));
+    return;
+  }
+  if (/^\\/api\\/session\\/([^/]+)$/.test(url.pathname)) {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: { id: "ses_lazy", title: "Lazy", time: { updated: 120 } } }));
+    return;
+  }
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ data: [] }));
+});
+server.listen(0, "127.0.0.1", () => {
+  console.log("server listening on http://127.0.0.1:" + server.address().port);
+  console.log("server password test-password");
+});
+`, "utf8");
+
+  const fakeOpencode = path.join(bin, "opencode");
+  await writeFile(fakeOpencode, `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(serverJs)}\n`, "utf8");
+  await chmod(fakeOpencode, 0o755);
+  await writeFile(path.join(home, ".bashrc"), `export PATH=${JSON.stringify(`${bin}:`)}"$PATH"\n`, "utf8");
+
+  const manager = new ChatV2Manager({ gitBashPath: BASH });
+  try {
+    await withHome(home, async () => {
+      const initial = await manager.getSnapshot("p", workspace, null, "ses_lazy");
+      assert.equal(initial.messages.length, 80, "opening the chat loads only the newest window");
+      assert.equal(initial.hasOlderHistory, true, "older pages are announced as loadable on demand");
+      assert.equal(initial.messages[0]?.id, "msg_041");
+      assert.equal(initial.messages.at(-1)?.id, "msg_120");
+
+      const beforeOlder = (await readFile(requests, "utf8")).trim().split(/\r?\n/).filter((line) => line.includes("/message?"));
+      assert.equal(beforeOlder.length, 1, "initial snapshot makes one message request, not a full-history crawl");
+      assert.match(beforeOlder[0]!, /[?&]order=desc(?:&|$)/);
+      assert.match(beforeOlder[0]!, /[?&]limit=80(?:&|$)/);
+      assert.doesNotMatch(beforeOlder[0]!, /cursor=/);
+
+      const older = await manager.loadOlderHistory("p", workspace, null, "ses_lazy");
+      assert.equal(older.messages.length, 120, "older page appends the rest of the transcript");
+      assert.equal(older.hasOlderHistory, false, "no older cursor remains after the last page");
+      assert.equal(older.messages[0]?.id, "msg_001");
+      assert.equal(older.messages.at(-1)?.id, "msg_120");
+
+      // Refreshing after loading older pages must not shrink the loaded timeline back to one page.
+      const refreshed = await manager.getSnapshot("p", workspace, null, "ses_lazy");
+      assert.equal(refreshed.messages.length, 120);
+      assert.equal(refreshed.hasOlderHistory, false);
+    });
+    const allRequests = (await readFile(requests, "utf8")).trim().split(/\r?\n/).filter((line) => line.includes("/message?"));
+    assert.ok(allRequests.length >= 2, "load-older issued a separate request");
+    assert.ok(allRequests.some((line) => /cursor=older%3A40/.test(line)), "older request uses the opaque cursor from the first page");
+  } finally {
+    manager.shutdown();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test("sandbox SSE abort settles immediately even when an orphan keeps stdout open", { skip, timeout: 30_000 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "chatv2-sse-abort-"));
+  const workspace = path.join(root, "workspace");
+  const pidFile = path.join(root, "orphan.pid");
+  await mkdir(workspace, { recursive: true });
+
+  const fakeSbx = path.join(root, "sbx-fake");
+  await writeFile(fakeSbx, `#!/usr/bin/env bash
+if [ "$1" = "exec" ]; then
+  setsid bash -c 'echo $$ > ${JSON.stringify(pidFile)}; exec sleep 30' &
+  exit 0
+fi
+exit 0
+`, "utf8");
+  await chmod(fakeSbx, 0o755);
+
+  const manager = new ChatV2Manager({ gitBashPath: BASH });
+  try {
+    const startSseViaSandbox = (manager as unknown as {
+      startSseViaSandbox: (server: unknown, projectName: string, url: string, signal: AbortSignal) => Promise<void>;
+    }).startSseViaSandbox.bind(manager);
+    const abort = new AbortController();
+    const handle = { key: "sandbox::p", projectName: "p", cwd: workspace, sandboxExe: fakeSbx, sandboxName: "sandbox-test", url: "http://127.0.0.1:1" };
+    const startedAt = Date.now();
+    const pending = startSseViaSandbox(handle, "p", "http://127.0.0.1:1/api/event", abort.signal);
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      if (await readFile(pidFile, "utf8").catch(() => "")) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    abort.abort();
+    await pending;
+    assert.ok(Date.now() - startedAt < 2000, "aborting the SSE stream must not wait for the lingering sbx/curl pipe");
+  } finally {
+    const pid = Number((await readFile(pidFile, "utf8").catch(() => "")).trim());
+    if (pid > 0) try { process.kill(-pid, "SIGKILL"); } catch { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+    manager.shutdown();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
+});

@@ -190,6 +190,8 @@ export type ChatV2Snapshot = {
   session?: { id: string; title?: string; updatedAt?: number; model?: ChatV2ModelRef };
   messages: ChatV2Message[];
   state: ChatV2SessionState;
+  /** True when older history pages exist on the server and can be loaded on demand. */
+  hasOlderHistory?: boolean;
 };
 
 /** Diagnostic snapshot for the `/connect` command: what the ACTIVE server can see. */
@@ -271,6 +273,7 @@ export type OpenCodeBridge = {
   setModel: (project: string, model: string) => Promise<void>;
   v2EnsureSession: (project: string, sessionId: string, sandbox: boolean) => Promise<{ opencodeSessionId: string; title: string }>;
   v2GetSnapshot: (project: string, sessionId: string, sandbox: boolean) => Promise<ChatV2Snapshot>;
+  v2LoadOlderHistory: (project: string, sessionId: string, sandbox: boolean) => Promise<ChatV2Snapshot>;
   v2ListModels: (project: string, sandbox: boolean) => Promise<string[]>;
   v2SendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean) => Promise<{ opencodeSessionId: string; userMessageId: string }>;
   v2Interrupt: (project: string, sessionId: string, sandbox: boolean) => Promise<void>;
