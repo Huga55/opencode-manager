@@ -846,3 +846,154 @@ exit 0
     await rm(root, { recursive: true, force: true }).catch(() => undefined);
   }
 });
+
+test("sandbox REST traffic uses persistent bridge workers instead of one sbx exec per request", { skip, timeout: 120_000 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "chatv2-sbx-bridge-"));
+  const home = path.join(root, "home");
+  const bin = path.join(root, "bin");
+  const workspace = path.join(root, "workspace");
+  const sbxLog = path.join(root, "sbx-log.txt");
+  const state = path.join(root, "sandbox-exists");
+  const imported = path.join(root, "imported.json");
+  const hostCreds = path.join(root, "host-creds.json");
+  const serverJs = path.join(root, "fake-bridge-server.cjs");
+  await mkdir(home, { recursive: true });
+  await mkdir(bin, { recursive: true });
+  await mkdir(workspace, { recursive: true });
+  await writeFile(state, "exists", "utf8");
+  await writeFile(imported, "already-imported", "utf8");
+
+  const bigText = "привет ".repeat(60_000);
+  await writeFile(hostCreds, JSON.stringify([{
+    id: "cred_bridge",
+    integrationID: "opencode",
+    label: "Personal",
+    active: true,
+    value: { type: "key", key: "secret-value" },
+  }]), "utf8");
+
+  await writeFile(serverJs, `const http = require("node:http");
+const bigText = "привет ".repeat(60000);
+const all = [
+  { id: "msg_1", type: "user", time: { created: 1 }, text: bigText },
+  { id: "msg_2", type: "user", time: { created: 2 }, text: "second" },
+];
+const server = http.createServer((req, res) => {
+  if (req.url === "/api/event") {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('data: {"type":"server.connected"}\\n\\n');
+    return;
+  }
+  if (req.url === "/api/slow") {
+    setTimeout(() => {
+      if (!res.writableEnded) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end('{"ok":true}');
+      }
+    }, 5000);
+    return;
+  }
+  const url = new URL(req.url, "http://localhost");
+  if (req.method === "POST" && url.pathname === "/api/session") {
+    req.resume();
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: { id: "ses_bridge", title: "bridge" } }));
+    return;
+  }
+  if (url.pathname === "/api/session/ses_bridge/message") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: all, cursor: { previous: null, next: null } }));
+    return;
+  }
+  if (url.pathname === "/api/session/ses_bridge") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: { id: "ses_bridge", title: "bridge", time: { updated: 2 } } }));
+    return;
+  }
+  if (url.pathname === "/api/session/active") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: {} }));
+    return;
+  }
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ data: [] }));
+});
+server.listen(0, "127.0.0.1", () => {
+  console.log("server listening on http://127.0.0.1:" + server.address().port);
+  console.log("server password test-password");
+});
+`, "utf8");
+
+  const fakeOpencode = path.join(bin, "opencode");
+  await writeFile(fakeOpencode, `#!/usr/bin/env bash\nif [[ "$*" == *"auth export"* ]]; then\n  cat ${JSON.stringify(hostCreds)}\n  exit 0\nfi\nexit 1\n`, "utf8");
+  await chmod(fakeOpencode, 0o755);
+
+  const fakeSbx = path.join(root, "sbx-fake");
+  await writeFile(fakeSbx, `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(sbxLog)}
+state=${JSON.stringify(state)}
+imported=${JSON.stringify(imported)}
+if [ "$1" = "exec" ]; then
+  if [ "$2" = "-i" ] && [ "$4" = "bash" ] && [ "$5" = "-lc" ]; then exec bash -c "$6"; fi
+  if [ "$3" = "bash" ] && [ "$4" = "-lc" ]; then exec bash -c "$5"; fi
+fi
+case "$*" in
+  *"auth export"*)
+    if [ ! -f "$state" ]; then exit 1; fi
+    if [ -f "$imported" ]; then cat ${JSON.stringify(hostCreds)}; else echo "[]"; fi
+    ;;
+  *"auth import"*)
+    cat > "$imported"
+    ;;
+  *"--version"*)
+    touch "$state"
+    ;;
+  *"serve"*)
+    exec ${JSON.stringify(process.execPath)} ${JSON.stringify(serverJs)}
+    ;;
+esac
+exit 0
+`, "utf8");
+  await chmod(fakeSbx, 0o755);
+  await writeFile(path.join(home, ".bashrc"), `export PATH=${JSON.stringify(`${bin}:`)}"$PATH"\n`, "utf8");
+
+  const logs: string[] = [];
+  const manager = new ChatV2Manager({ gitBashPath: BASH, log: (message) => logs.push(message) });
+  try {
+    await withHome(home, async () => {
+      const created = await manager.ensureSession("p", workspace, fakeSbx, undefined, "bridge", "opencode/big-pickle");
+      assert.equal(created.id, "ses_bridge");
+      const first = await manager.getSnapshot("p", workspace, fakeSbx, created.id);
+      assert.equal(first.messages.length, 2);
+      assert.equal(first.messages[0]?.parts[0]?.text, bigText, "multi-hundred-KB UTF-8 response survives the framed bridge");
+
+      const bridgeExecs = async () => (await readFile(sbxLog, "utf8")).trim().split(/\r?\n/).filter((line) => line.startsWith("exec -i ") && line.includes(" bash -lc ")).length;
+      const workersAfterFirst = await bridgeExecs();
+      assert.ok(workersAfterFirst >= 1, "a persistent bridge worker was opened");
+      assert.ok(workersAfterFirst <= 2, `expected at most two pooled workers, got ${workersAfterFirst}`);
+
+      // More snapshots reuse the already running workers instead of spawning sbx exec per request.
+      await manager.getSnapshot("p", workspace, fakeSbx, created.id);
+      await manager.getSnapshot("p", workspace, fakeSbx, created.id);
+      assert.equal(await bridgeExecs(), workersAfterFirst, "subsequent HTTP requests reuse the bridge");
+
+      const server = [...(manager as unknown as { servers: Map<string, { url: string; key: string; projectName: string; cwd: string; sandboxExe: string | null; sandboxName?: string; child: unknown; ready: Promise<void>; sessions: Set<string> }> }).servers.values()][0];
+      assert.ok(server?.url);
+      const apiFetch = (manager as unknown as {
+        apiFetch: (handle: unknown, url: string, init: { method: string } | undefined, timeoutMs: number) => Promise<unknown>;
+      }).apiFetch.bind(manager);
+      await assert.rejects(
+        () => apiFetch(server, `${server.url}/api/slow`, { method: "GET" }, 700),
+        /timeout after 700ms/,
+      );
+      // A timed-out worker is discarded; the next request transparently starts a fresh one.
+      const afterTimeout = await manager.getSnapshot("p", workspace, fakeSbx, created.id);
+      assert.equal(afterTimeout.messages.length, 2);
+    });
+    assert.ok(logs.some((line) => /sandbox http .* via=bridge/.test(line)), "REST calls go through the bridge");
+  } finally {
+    manager.shutdown();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
+});

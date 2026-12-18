@@ -26,6 +26,7 @@ import {
 import { ShellEnvResolver } from "./shell-env";
 import { ChatV2Cache, chatV2CacheKey, type ChatV2CacheEntry, type ChatV2Transcript } from "./chatv2-cache";
 import { reconcilePending } from "./chatv2-interactions";
+import { BODY_FILE_PLACEHOLDER, SANDBOX_BRIDGE_SCRIPT, SandboxBridge } from "./sandbox-bridge";
 
 export type { ChatV2Event as V2Event, ChatV2Snapshot as V2Snapshot, ChatV2SessionState as V2SessionState, ChatV2Message as V2Message, ChatV2Part as V2Part, ChatV2ModelRef as V2ModelRef } from "../src/types";
 export type V2RunStatus = ChatV2RunStatus;
@@ -202,9 +203,33 @@ type ServerHandle = {
   resyncRetries?: number;
   /** True while replacing a failed `sbx run` child with one that omits resource limits. */
   retrying?: boolean;
+  /** Persistent in-sandbox HTTP workers for REST calls (avoids one `sbx exec` per request). */
+  httpBridge?: SandboxBridge;
 };
 
 type ApiResult = { res: Response; bodyText: string; json: unknown };
+
+/** Parse raw `curl -sS -i` output (optionally inside the old exec begin/end markers). */
+function parseCurlHttpResult(output: string, stripMarkers: boolean): ApiResult {
+  const begin = "__CHATV2_HTTP_BEGIN__";
+  const end = "__CHATV2_HTTP_END__";
+  const beginAt = stripMarkers ? output.indexOf(begin) : -1;
+  const endAt = stripMarkers ? output.indexOf(end) : -1;
+  const payload = beginAt >= 0 && endAt > beginAt
+    ? output.slice(beginAt + begin.length, endAt)
+    : output;
+  const normalized = payload.replace(/\r\n/g, "\n").replace(/^\n/, "");
+  const separator = normalized.indexOf("\n\n");
+  const head = separator >= 0 ? normalized.slice(0, separator) : "";
+  const bodyText = separator >= 0 ? normalized.slice(separator + 2) : normalized;
+  const statusLine = head.split("\n").find((line) => /^HTTP\//i.test(line.trim())) ?? "";
+  const match = /HTTP\/\d(?:\.\d)?\s+(\d{3})/i.exec(statusLine);
+  const status = match ? Number(match[1]) : 200;
+  let json: unknown = null;
+  try { json = bodyText ? JSON.parse(bodyText) : null; } catch { json = null; }
+  const res = { ok: status >= 200 && status < 300, status, text: async () => bodyText } as unknown as Response;
+  return { res, bodyText, json };
+}
 
 /** Lazy history pagination state per `<server key>::<sessionId>`. */
 type HistoryPagingState = {
@@ -882,6 +907,7 @@ export class ChatV2Manager extends EventEmitter {
     const key = `${mode}::${cwd.toLowerCase()}`;
     const server = this.servers.get(key);
     if (server) {
+      try { server.httpBridge?.close(); } catch { /* already closed */ }
       try { server.sseAbort?.abort(); } catch { /* already gone */ }
       try { if (!server.child.killed) server.child.kill(); } catch { /* already gone */ }
       this.servers.delete(key);
@@ -1010,29 +1036,60 @@ export class ChatV2Manager extends EventEmitter {
     if (elapsedMs > 5_000 || output.length > 1_000_000) {
       this.log(`sandbox http slow response ${method} ${url} ms=${elapsedMs} chars=${output.length}`);
     }
-    const begin = "__CHATV2_HTTP_BEGIN__";
-    const end = "__CHATV2_HTTP_END__";
-    const beginAt = output.indexOf(begin);
-    const endAt = output.indexOf(end);
-    const payload = beginAt >= 0 && endAt > beginAt
-      ? output.slice(beginAt + begin.length, endAt)
-      : output;
-    const normalized = payload.replace(/\r\n/g, "\n").replace(/^\n/, "");
-    const separator = normalized.indexOf("\n\n");
-    const head = separator >= 0 ? normalized.slice(0, separator) : "";
-    const bodyText = separator >= 0 ? normalized.slice(separator + 2) : normalized;
-    const statusLine = head.split("\n").find((line) => /^HTTP\//i.test(line.trim())) ?? "";
-    const match = /HTTP\/\d(?:\.\d)?\s+(\d{3})/i.exec(statusLine);
-    const status = match ? Number(match[1]) : 200;
-    let json: unknown = null;
-    try { json = bodyText ? JSON.parse(bodyText) : null; } catch { json = null; }
-    const res = { ok: status >= 200 && status < 300, status, text: async () => bodyText } as unknown as Response;
-    return { res, bodyText, json };
+    return parseCurlHttpResult(output, true);
+  }
+
+  private getSandboxBridge(server: ServerHandle): SandboxBridge {
+    if (server.httpBridge) return server.httpBridge;
+    if (!this.opts.gitBashPath) throw new Error("Git Bash is not installed. Install Git for Windows to continue.");
+    const posix = process.platform !== "win32";
+    const bridge = new SandboxBridge({
+      spawnWorker: async () => {
+        const command = this.sandboxExecCommand(server, SANDBOX_BRIDGE_SCRIPT, true);
+        const launch = await this.shellEnv.launch(command, true);
+        return { bashPath: this.opts.gitBashPath!, args: launch.args, env: launch.env, cwd: server.cwd, posix };
+      },
+      killChild: (child, processGroup) => this.killChildTree(child, processGroup),
+      maxWorkers: 2,
+      log: (message) => this.log(`sandbox bridge ${server.projectName}: ${message}`),
+    });
+    server.httpBridge = bridge;
+    return bridge;
+  }
+
+  private async fetchViaSandboxBridge(server: ServerHandle, url: string, init: RequestInit | undefined, timeoutMs: number): Promise<ApiResult> {
+    if (!this.opts.gitBashPath) throw new Error("Git Bash is not installed. Install Git for Windows to continue.");
+    if (!server.sandboxExe) throw new Error("Missing sandbox command for sandbox transport.");
+    const method = String(init?.method ?? "GET").toUpperCase();
+    const headers = (init?.headers as Record<string, string> | undefined) ?? {};
+    const body = typeof init?.body === "string" ? init.body : undefined;
+    // Curl argv for the persistent in-sandbox worker. Bodies are streamed after the framed
+    // request line so large prompts never touch the Windows/sandbox command line.
+    const curlArgs: string[] = ["-sS", "-i", "--max-time", String(Math.max(5, Math.ceil(timeoutMs / 1000))), "-X", method];
+    for (const [key, value] of Object.entries(headers)) {
+      curlArgs.push("-H", `${key}: ${value}`);
+    }
+    if (body !== undefined) curlArgs.push("--data-binary", BODY_FILE_PLACEHOLDER);
+    curlArgs.push(url);
+    this.log(`sandbox http ${method} ${url} via=bridge`);
+    const startedAt = Date.now();
+    const result = await this.getSandboxBridge(server).request({ curlArgs, body, timeoutMs });
+    const elapsedMs = Date.now() - startedAt;
+    const hasHeaders = result.output.includes("\r\n\r\n") || result.output.includes("\n\n");
+    if (result.exitCode !== 0 && !hasHeaders) {
+      const err = result.stderr.trim();
+      const out = result.output.trim();
+      throw new Error(err || out || `sandbox curl exited with code ${result.exitCode}`);
+    }
+    if (elapsedMs > 5_000 || result.output.length > 1_000_000) {
+      this.log(`sandbox http slow response ${method} ${url} ms=${elapsedMs} chars=${result.output.length}`);
+    }
+    return parseCurlHttpResult(result.output, false);
   }
 
   private async apiFetch(server: ServerHandle, url: string, init: RequestInit | undefined, timeoutMs: number): Promise<ApiResult> {
     this.touchServer(server.key);
-    if (server.sandboxExe) return this.fetchViaSandbox(server, url, init, timeoutMs);
+    if (server.sandboxExe) return this.fetchViaSandboxBridge(server, url, init, timeoutMs);
     return this.fetchJson(url, init, timeoutMs);
   }
 
@@ -1333,6 +1390,7 @@ export class ChatV2Manager extends EventEmitter {
     const server = this.servers.get(key);
     if (!server) return;
     this.servers.delete(key);
+    try { server.httpBridge?.close(); } catch { /* already closed */ }
     this.setRuntime(key, server.projectName, server.sandboxExe ? "sandbox" : "local", "stopped");
     this.lastActivity.delete(key);
     this.historyLoaded.clear();
