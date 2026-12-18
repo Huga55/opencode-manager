@@ -135,11 +135,15 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .local-note { display: flex; align-items: center; gap: 7px; margin-top: 29px; color: var(--meta); font-family: var(--mono); font-size: var(--fs-xs); }
 .local-note svg { color: #99a391; }
 .local-note span { color: #6c7581; }
-.project-mode { grid-template-columns: 220px 240px minmax(0, 1fr); grid-template-rows: 58px minmax(0, 1fr); }
+.project-mode { grid-template-columns: 220px var(--files-panel-width, 240px) minmax(0, 1fr); grid-template-rows: 58px minmax(0, 1fr); }
 .project-mode .topbar { grid-column: 1 / -1; }
 .project-mode .brand { min-width: 198px; }
 .project-mode .project-sidebar { grid-column: 1; }
-.files-panel { grid-column: 2; grid-row: 2; display: flex; flex-direction: column; min-height: 0; padding: 19px 11px 12px; border-right: 1px solid var(--line); background: #111317; }
+.files-panel { grid-column: 2; grid-row: 2; position: relative; display: flex; flex-direction: column; min-height: 0; padding: 19px 11px 12px; border-right: 1px solid var(--line); background: #111317; }
+.files-resize-handle { position: absolute; z-index: 3; top: 0; right: -5px; bottom: 0; width: 10px; cursor: col-resize; touch-action: none; }
+.files-resize-handle::after { content: ""; position: absolute; top: 0; bottom: 0; left: 4px; width: 2px; background: transparent; transition: background .12s ease; }
+.files-resize-handle:hover::after, .files-resizing .files-resize-handle::after { background: #748b4d; }
+.files-resizing, .files-resizing * { cursor: col-resize !important; user-select: none !important; }
 .panel-title { padding: 0 8px 15px; }
 .file-root { display: flex; align-items: center; gap: 7px; padding: 6px 7px; border: 0; color: var(--text-soft); background: none; font-size: var(--fs-sm); text-align: left; cursor: pointer; }
 .file-root svg:nth-child(2) { color: #a3ac8e; }
@@ -470,7 +474,7 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 @keyframes spin { to { transform: rotate(360deg); } }
 
 @media (max-width: 1100px) {
-  .project-mode { grid-template-columns: 200px 200px minmax(0, 1fr); }
+  .project-mode { grid-template-columns: 200px var(--files-panel-width, 240px) minmax(0, 1fr); }
   .brand { min-width: 165px; }
 }
 @media (max-width: 650px) {

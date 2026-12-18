@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
+import type { CSSProperties, FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import {
   ArrowDown,
   ArrowLeft,
@@ -73,6 +73,24 @@ function mediaKind(fileName: string): MediaKind | null {
 }
 type DeleteDialog = { kind: "session"; sessionId: string; name: string } | { kind: "file"; path: string };
 const UNREAD_SESSIONS_STORAGE_KEY = "opencode-manager-unread-sessions";
+const FILES_PANEL_WIDTH_STORAGE_KEY = "opencode-manager-files-panel-width";
+const FILES_PANEL_MIN_WIDTH = 240;
+const FILES_PANEL_MIN_WORK_WIDTH = 360;
+
+function maxFilesPanelWidth(viewportWidth: number): number {
+  const sidebarWidth = viewportWidth <= 1100 ? 200 : 220;
+  return Math.max(FILES_PANEL_MIN_WIDTH, viewportWidth - sidebarWidth - FILES_PANEL_MIN_WORK_WIDTH);
+}
+
+function loadFilesPanelWidth(): number {
+  try {
+    const stored = Number(window.localStorage.getItem(FILES_PANEL_WIDTH_STORAGE_KEY));
+    if (Number.isFinite(stored) && stored >= FILES_PANEL_MIN_WIDTH) return Math.round(stored);
+  } catch {
+    /* fall back to the default width */
+  }
+  return FILES_PANEL_MIN_WIDTH;
+}
 
 function activeSession(project: Project | null) {
   return project?.sessions.find((session) => session.id === project.activeSessionId) ?? null;
@@ -172,6 +190,9 @@ export default function App() {
     return saved !== "0";
   });
   const [sandbox, setSandbox] = useState(false);
+  const [filesPanelWidth, setFilesPanelWidth] = useState(loadFilesPanelWidth);
+  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
+  const [filesPanelResizing, setFilesPanelResizing] = useState(false);
   const [models, setModels] = useState<string[]>([]);
   const [modelsRefresh, setModelsRefresh] = useState(0);
   const [environment, setEnvironment] = useState<EnvironmentCheck | null>(null);
@@ -292,6 +313,30 @@ export default function App() {
   // A run is "active" while the prompt request itself is in flight or OpenCode reports progress.
   const v2RunActive = v2Busy || hasRunningSubagents || v2SessionState?.status === "running" || v2SessionState?.status === "starting" || v2SessionState?.status === "waiting";
   const t = (key: TranslationKey, values?: Record<string, string | number>) => translate(language, key, values);
+  const effectiveFilesPanelWidth = Math.min(filesPanelWidth, maxFilesPanelWidth(viewportWidth));
+  const startFilesPanelResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = effectiveFilesPanelWidth;
+    setFilesPanelResizing(true);
+    const handleMove = (moveEvent: PointerEvent) => {
+      const nextWidth = Math.min(
+        maxFilesPanelWidth(window.innerWidth),
+        Math.max(FILES_PANEL_MIN_WIDTH, Math.round(startWidth + moveEvent.clientX - startX)),
+      );
+      setFilesPanelWidth(nextWidth);
+    };
+    const handleEnd = () => {
+      setFilesPanelResizing(false);
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleEnd);
+      window.removeEventListener("pointercancel", handleEnd);
+    };
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleEnd);
+    window.addEventListener("pointercancel", handleEnd);
+  };
   const fileSearchMatches = useMemo(
     () => openFile?.editable ? findFileSearchMatches(openFile.content, fileSearchQuery) : [],
     [openFile?.editable, openFile?.content, fileSearchQuery],
@@ -598,6 +643,16 @@ export default function App() {
   useEffect(() => {
     window.localStorage.setItem("opencode-manager-render-markdown", renderMarkdown ? "1" : "0");
   }, [renderMarkdown]);
+
+  useEffect(() => {
+    window.localStorage.setItem(FILES_PANEL_WIDTH_STORAGE_KEY, String(filesPanelWidth));
+  }, [filesPanelWidth]);
+
+  useEffect(() => {
+    const handleResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, []);
 
   useEffect(() => {
     window.localStorage.setItem(UNREAD_SESSIONS_STORAGE_KEY, JSON.stringify([...unreadSessions]));
@@ -2152,7 +2207,9 @@ export default function App() {
   };
 
   return (
-    <div className={`app-shell project-mode ${dropActive ? "drop-active" : ""}`}
+    <div
+      className={`app-shell project-mode ${dropActive ? "drop-active" : ""}${filesPanelResizing ? " files-resizing" : ""}`}
+      style={{ "--files-panel-width": `${effectiveFilesPanelWidth}px` } as CSSProperties}
       onDragOver={(event) => { event.preventDefault(); setDropActive(true); }}
       onDragLeave={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropActive(false);
@@ -2284,6 +2341,17 @@ export default function App() {
           <button className="file-add-button" onClick={() => createFile()}><Plus size={15} /> {t("newFile")}</button>
           <button className="file-add-button" onClick={() => createFolder()}><FolderPlus size={14} /> {t("createFolder")}</button>
         </div>
+        <div
+          className="files-resize-handle"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t("resizeFilesPanel")}
+          aria-valuemin={FILES_PANEL_MIN_WIDTH}
+          aria-valuenow={Math.round(effectiveFilesPanelWidth)}
+          title={t("resizeFilesPanel")}
+          onPointerDown={startFilesPanelResize}
+          onDoubleClick={() => setFilesPanelWidth(FILES_PANEL_MIN_WIDTH)}
+        />
       </section>
       <main className="work-area">
         <div className="work-toolbar">
