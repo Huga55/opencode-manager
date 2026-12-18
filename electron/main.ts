@@ -651,6 +651,12 @@ ipcMain.handle("session:rename", async (_event, projectName: string, sessionId: 
 ipcMain.handle("project:set-keep-sandbox-alive", async (_event, projectName: string, enabled: boolean) =>
   getHost().setProjectKeepSandboxAlive(projectName, enabled));
 
+ipcMain.handle("session:set-group", async (_event, projectName: string, sessionId: string, group: string) =>
+  getHost().setSessionGroup(projectName, sessionId, group));
+
+ipcMain.handle("session:rename-group", async (_event, projectName: string, from: string, to: string) =>
+  getHost().renameSessionGroup(projectName, from, to));
+
 ipcMain.handle("file:create", async (_event, projectName: string, name: string) => {
   const state = await loadState();
   if (!state.projects.some((project) => project.name === projectName)) throw new Error("Project not found.");

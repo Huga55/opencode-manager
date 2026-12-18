@@ -14,6 +14,7 @@ import {
   FilePlus2,
   FileText,
   Folder,
+  FolderInput,
   FolderOpen,
   FolderPlus,
   GitBranch,
@@ -40,7 +41,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AppLogLine, AppState, ChatV2Snapshot, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, OpenCodeAuthInfo, Project, TerminalOutput, V2RuntimeStatus } from "./types";
+import type { AppLogLine, AppState, ChatV2Snapshot, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, OpenCodeAuthInfo, Project, Session, TerminalOutput, V2RuntimeStatus } from "./types";
 import type { SyncStatus } from "./types";
 import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
 import { applyV2Event, mergeV2Snapshot, sessionWeight, v2Key as chatV2Key } from "./chatV2Store";
@@ -84,9 +85,19 @@ type DeleteDialog =
   | { kind: "session"; sessionId: string; name: string }
   | { kind: "file"; path: string; name: string; directory: boolean };
 const UNREAD_SESSIONS_STORAGE_KEY = "opencode-manager-unread-sessions";
+const COLLAPSED_SESSION_GROUPS_STORAGE_KEY = "opencode-manager-collapsed-session-groups";
 const FILES_PANEL_WIDTH_STORAGE_KEY = "opencode-manager-files-panel-width";
 const FILES_PANEL_MIN_WIDTH = 240;
 const FILES_PANEL_MIN_WORK_WIDTH = 360;
+
+function loadCollapsedSessionGroups(): Set<string> {
+  try {
+    const parsed: unknown = JSON.parse(window.localStorage.getItem(COLLAPSED_SESSION_GROUPS_STORAGE_KEY) ?? "[]");
+    return new Set(Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
 
 function maxFilesPanelWidth(viewportWidth: number): number {
   const sidebarWidth = viewportWidth <= 1100 ? 200 : 220;
@@ -233,7 +244,6 @@ export default function App() {
   const [terminalEntries, setTerminalEntries] = useState<Record<string, TerminalOutput[]>>({});
   const [terminalRuns, setTerminalRuns] = useState<Record<string, string>>({});
   const [nameDialog, setNameDialog] = useState<"project" | "file" | "folder" | null>(null);
-  const [renameDialog, setRenameDialog] = useState<{ sessionId: string; name: string } | null>(null);
   const [nameDraft, setNameDraft] = useState("");
   const [fileParentDirectory, setFileParentDirectory] = useState("");
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialog | null>(null);
@@ -254,6 +264,13 @@ export default function App() {
   const [dropTargetDirectory, setDropTargetDirectory] = useState<string | null>(null);
   const [pendingPromptPermission, setPendingPromptPermission] = useState<SyncStatus["devices"][number] | null>(null);
   const [unreadSessions, setUnreadSessions] = useState<Set<string>>(loadUnreadSessions);
+  const [collapsedSessionGroups, setCollapsedSessionGroups] = useState<Set<string>>(loadCollapsedSessionGroups);
+  const [sessionGroupDialog, setSessionGroupDialog] = useState<
+    | { kind: "session"; sessionId: string; title: string; name: string }
+    | { kind: "group"; oldName: string; name: string }
+    | null
+  >(null);
+  const [renameDialog, setRenameDialog] = useState<{ sessionId: string; name: string } | null>(null);
   const readStateInitialized = useRef(false);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateReady, setUpdateReady] = useState(false);
@@ -316,6 +333,25 @@ export default function App() {
   const v2Sections = useMemo(() => buildV2Sections(v2Snapshot?.messages ?? [], language), [v2Snapshot?.messages, language]);
   const v2HasErrorPart = useMemo(() => (v2Snapshot?.messages ?? []).some((message) => message.parts.some((part) => part.kind === "error")), [v2Snapshot?.messages]);
   const sessionWeightInfo = useMemo(() => sessionWeight(v2Snapshot?.messages ?? []), [v2Snapshot?.messages]);
+  const sessionGroups = useMemo(() => {
+    const sorted = sortSessionsByActivity(project?.sessions ?? []);
+    const grouped = new Map<string, Session[]>();
+    const ungrouped: Session[] = [];
+    for (const item of sorted) {
+      const group = item.group?.trim();
+      if (!group) {
+        ungrouped.push(item);
+        continue;
+      }
+      const list = grouped.get(group) ?? [];
+      list.push(item);
+      grouped.set(group, list);
+    }
+    return {
+      groups: [...grouped.entries()].map(([name, sessions]) => ({ name, sessions })),
+      ungrouped,
+    };
+  }, [project?.sessions]);
   const keepAliveProjects = useMemo(
     () => (state?.projects ?? []).filter((item) => item.keepSandboxAlive === true),
     [state?.projects],
@@ -726,6 +762,12 @@ export default function App() {
   useEffect(() => {
     window.localStorage.setItem(UNREAD_SESSIONS_STORAGE_KEY, JSON.stringify([...unreadSessions]));
   }, [unreadSessions]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(COLLAPSED_SESSION_GROUPS_STORAGE_KEY, JSON.stringify([...collapsedSessionGroups]));
+    } catch { /* storage unavailable */ }
+  }, [collapsedSessionGroups]);
 
   useEffect(() => {
     if (!fileContext) return;
@@ -1198,6 +1240,77 @@ export default function App() {
         }),
       } : current);
       setRenameDialog(null);
+    });
+  };
+
+  const openSessionGroupDialog = (item: Session) => {
+    setSessionGroupDialog({ kind: "session", sessionId: item.id, title: item.title, name: item.group ?? "" });
+  };
+
+  const openRenameGroupDialog = (oldName: string) => {
+    setSessionGroupDialog({ kind: "group", oldName, name: oldName });
+  };
+
+  const submitSessionGroupDialog = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!project || !sessionGroupDialog) return;
+    const value = sessionGroupDialog.name.trim().replace(/\s+/g, " ").slice(0, 80);
+    try {
+      if (sessionGroupDialog.kind === "session") {
+        const sessionId = sessionGroupDialog.sessionId;
+        await window.opencode.setSessionGroup(project.name, sessionId, value);
+        setState((current) => current ? {
+          ...current,
+          projects: current.projects.map((item) => item.name !== project.name ? item : {
+            ...item,
+            sessions: item.sessions.map((session) => {
+              if (session.id !== sessionId) return session;
+              const next = { ...session };
+              if (value) next.group = value;
+              else delete next.group;
+              return next;
+            }),
+          }),
+        } : current);
+      } else {
+        const oldName = sessionGroupDialog.oldName;
+        await window.opencode.renameSessionGroup(project.name, oldName, value);
+        setState((current) => current ? {
+          ...current,
+          projects: current.projects.map((item) => item.name !== project.name ? item : {
+            ...item,
+            sessions: item.sessions.map((session) => {
+              if (session.group !== oldName) return session;
+              const next = { ...session };
+              if (value) next.group = value;
+              else delete next.group;
+              return next;
+            }),
+          }),
+        } : current);
+        if (value && value !== oldName) {
+          setCollapsedSessionGroups((current) => {
+            if (!current.has(`${project.name}::${oldName}`)) return current;
+            const next = new Set(current);
+            next.delete(`${project.name}::${oldName}`);
+            if (current.has(`${project.name}::${value}`)) next.add(`${project.name}::${value}`);
+            return next;
+          });
+        }
+      }
+      setError("");
+      setSessionGroupDialog(null);
+    } catch (reason) {
+      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+    }
+  };
+
+  const toggleSessionGroupCollapsed = (key: string) => {
+    setCollapsedSessionGroups((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
     });
   };
 
@@ -1967,6 +2080,51 @@ export default function App() {
       </form>
     </div>
   );
+  const sessionGroupDialogContent = sessionGroupDialog && project && (
+    <div
+      className="name-dialog-backdrop"
+      onMouseDown={(event) => { if (event.target === event.currentTarget) setSessionGroupDialog(null); }}
+    >
+      <form
+        className="name-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="session-group-dialog-title"
+        onSubmit={(event) => void submitSessionGroupDialog(event)}
+      >
+        <div className="name-dialog-icon"><FolderInput size={19} /></div>
+        <h2 id="session-group-dialog-title">
+          {sessionGroupDialog.kind === "session" ? t("moveSessionToGroup") : t("renameSessionGroup")}
+        </h2>
+        <p>
+          {sessionGroupDialog.kind === "session"
+            ? t("moveSessionToGroupDescription", { title: sessionGroupDialog.title })
+            : t("renameSessionGroupDescription")}
+        </p>
+        <label htmlFor="session-group-input">{t("sessionGroup")}</label>
+        <input
+          id="session-group-input"
+          value={sessionGroupDialog.name}
+          list="session-group-options"
+          maxLength={80}
+          placeholder={t("sessionGroupPlaceholder")}
+          autoFocus
+          onChange={(event) => setSessionGroupDialog({ ...sessionGroupDialog, name: event.target.value })}
+          onKeyDown={(event) => { if (event.key === "Escape") setSessionGroupDialog(null); }}
+        />
+        <datalist id="session-group-options">
+          {sessionGroups.groups.map(({ name }) => <option key={name} value={name} />)}
+        </datalist>
+        <p className="name-dialog-hint">
+          {sessionGroupDialog.kind === "session" ? t("sessionGroupHint") : t("renameSessionGroupHint")}
+        </p>
+        <div className="name-dialog-actions">
+          <button type="button" className="secondary-button" onClick={() => setSessionGroupDialog(null)}>{t("cancel")}</button>
+          <button type="submit" className="primary-button"><Save size={13} /> {t("save")}</button>
+        </div>
+      </form>
+    </div>
+  );
   const pairingSeconds = syncInfo?.pairingExpiresAt
     ? Math.max(0, Math.ceil((syncInfo.pairingExpiresAt - syncClock) / 1000))
     : 0;
@@ -2343,6 +2501,7 @@ export default function App() {
         </main>
         {nameDialogContent}
         {renameDialogContent}
+        {sessionGroupDialogContent}
         {syncDialogContent}
         {authDialogContent}
         {error && <div className="toast error-toast">{error}<button onClick={() => setError("")}><X size={14} /></button></div>}
@@ -2350,6 +2509,51 @@ export default function App() {
       </div>
     );
   }
+
+  const renderSessionRow = (item: Session) => {
+    const readKey = sessionReadKey(project.name, item.id);
+    const deleting = deletingSessions.has(readKey);
+    const unread = !deleting && unreadSessions.has(readKey);
+    const selected = item.id === session?.id;
+    return (
+      <div key={item.id} className={`session-row-item${deleting ? " deleting" : ""}${selected ? " selected" : ""}`} aria-busy={deleting || undefined}>
+        <button
+          className={`session-row ${selected ? "selected" : ""} ${unread ? "unread" : ""}`}
+          disabled={deleting}
+          onClick={() => void selectSession(item.id)}
+        >
+          {deleting ? <LoaderCircle className="spin" size={15} /> : <MessageSquarePlus size={15} />}
+          <span>{item.title}</span>
+          {unread && <span className="unread-indicator" title={t("unreadMessages")} />}
+        </button>
+        {!deleting && <button
+          className="session-group-button"
+          title={t("moveSessionToGroup")}
+          aria-label={`${t("moveSessionToGroup")}: ${item.title}`}
+          onClick={() => openSessionGroupDialog(item)}
+        >
+          <FolderInput size={12} />
+        </button>}
+        {!deleting && <button
+          className="session-rename-button"
+          title={t("renameSession")}
+          aria-label={`${t("renameSession")}: ${item.title}`}
+          onClick={() => setRenameDialog({ sessionId: item.id, name: item.title })}
+        >
+          <Pencil size={12} />
+        </button>}
+        {!deleting && <button
+          className="session-delete-button"
+          title={t(v2RunActive && selected ? "runningSessionDeleteError" : "deleteSession")}
+          aria-label={`${t("deleteSession")}: ${item.title}`}
+          disabled={v2RunActive && selected}
+          onClick={() => setDeleteDialog({ kind: "session", sessionId: item.id, name: item.title })}
+        >
+          <Trash2 size={13} />
+        </button>}
+      </div>
+    );
+  };
 
   const renderFileEntry = (entry: FileEntry) => {
     const cacheKey = directoryCacheKey(project.name, entry.path);
@@ -2454,41 +2658,41 @@ export default function App() {
           })}
         </div>
         <div className="sidebar-section-title session-heading"><span>{t("sessions")}</span><button className="plain-button" onClick={newSession} title={t("newSession")}><Plus size={16} /></button></div>        <div className="session-list">
-          {sortSessionsByActivity(project.sessions).map((item) => {
-            const readKey = sessionReadKey(project.name, item.id);
-            const deleting = deletingSessions.has(readKey);
-            const unread = !deleting && unreadSessions.has(readKey);
+          {sessionGroups.groups.map(({ name, sessions }) => {
+            const collapseKey = `${project.name}::${name}`;
+            const collapsed = collapsedSessionGroups.has(collapseKey);
             return (
-              <div key={item.id} className={`session-row-item${deleting ? " deleting" : ""}`} aria-busy={deleting || undefined}>
-                <button
-                  className={`session-row ${item.id === session?.id ? "selected" : ""} ${unread ? "unread" : ""}`}
-                  disabled={deleting}
-                  onClick={() => selectSession(item.id)}
-                >
-                  {deleting ? <LoaderCircle className="spin" size={15} /> : <MessageSquarePlus size={15} />}
-                  <span>{item.title}</span>
-                  {unread && <span className="unread-indicator" title={t("unreadMessages")} />}
-                </button>
-                {!deleting && <button
-                  className="session-rename-button"
-                  title={t("renameSession")}
-                  aria-label={`${t("renameSession")}: ${item.title}`}
-                  onClick={() => setRenameDialog({ sessionId: item.id, name: item.title })}
-                >
-                  <Pencil size={12} />
-                </button>}
-                {!deleting && <button
-                  className="session-delete-button"
-                  title={t(v2RunActive && item.id === session?.id ? "runningSessionDeleteError" : "deleteSession")}
-                  aria-label={`${t("deleteSession")}: ${item.title}`}
-                  disabled={v2RunActive && item.id === session?.id}
-                  onClick={() => setDeleteDialog({ kind: "session", sessionId: item.id, name: item.title })}
-                >
-                  <Trash2 size={13} />
-                </button>}
+              <div key={`group:${name}`} className="session-group">
+                <div className="session-group-header">
+                  <button
+                    type="button"
+                    className="session-group-toggle"
+                    aria-expanded={!collapsed}
+                    onClick={() => toggleSessionGroupCollapsed(collapseKey)}
+                  >
+                    {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                    <Folder size={13} />
+                    <span className="session-group-name">{name}</span>
+                    <span className="session-group-count">{sessions.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="session-group-edit"
+                    title={t("renameSessionGroup")}
+                    aria-label={`${t("renameSessionGroup")}: ${name}`}
+                    onClick={() => openRenameGroupDialog(name)}
+                  >
+                    <Pencil size={11} />
+                  </button>
+                </div>
+                {!collapsed && <div className="session-group-sessions">{sessions.map(renderSessionRow)}</div>}
               </div>
             );
           })}
+          {sessionGroups.groups.length > 0 && sessionGroups.ungrouped.length > 0 && (
+            <div className="session-group-label">{t("ungroupedSessions")}</div>
+          )}
+          {sessionGroups.ungrouped.map(renderSessionRow)}
         </div>
         <div className="sidebar-bottom">
           <div className={`execution-mode ${executionStatusClass}`}>
@@ -3463,6 +3667,7 @@ export default function App() {
       {dropActive && <div className="drop-catcher"><ArrowDown size={20} /> {t("dropFilesProject")}</div>}
       {nameDialogContent}
       {renameDialogContent}
+      {sessionGroupDialogContent}
       {syncDialogContent}
       {authDialogContent}
       {deleteDialogContent}

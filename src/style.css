@@ -78,15 +78,18 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .sidebar-section-title { margin: 9px 0 8px; }
 .project-list, .session-list, .file-list { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; scrollbar-color: #363a42 transparent; scrollbar-width: thin; }
 .project-row, .session-row, .file-row { width: 100%; display: flex; align-items: center; gap: 9px; padding: 8px 9px; border: 0; border-radius: 6px; color: var(--subtle); background: transparent; font-size: var(--fs-ui); line-height: 1.4; text-align: left; cursor: pointer; }
-.session-row-item { display: flex; align-items: center; gap: 2px; }
+.session-row-item { display: flex; align-items: center; gap: 2px; border-radius: 6px; }
 .session-row-item .session-row { flex: 1; min-width: 0; }
+.session-row-item:not(.selected):hover { background: #1a1d22; }
+.session-row-item.selected { color: #e7ebdd; background: #20251b; }
+.session-row-item .session-row:hover, .session-row-item .session-row.selected { color: inherit; background: transparent; }
 .session-row-item.deleting { opacity: .55; pointer-events: none; }
 .session-row-item.deleting .session-row { cursor: progress; animation: session-deleting 1.1s ease-in-out infinite; }
 @keyframes session-deleting { 0%, 100% { background: transparent; } 50% { background: #1c1f24; } }
-.session-delete-button, .session-rename-button { flex: 0 0 auto; display: grid; place-items: center; padding: 6px; border: 0; border-radius: 5px; color: var(--meta); background: transparent; opacity: 0; cursor: pointer; }
-.session-row-item:hover .session-delete-button, .session-row-item:hover .session-rename-button, .session-row-item:focus-within .session-delete-button, .session-row-item:focus-within .session-rename-button { opacity: 1; }
+.session-delete-button, .session-rename-button, .session-group-button { flex: 0 0 auto; display: grid; place-items: center; padding: 6px; border: 0; border-radius: 5px; color: var(--meta); background: transparent; opacity: 0; cursor: pointer; }
+.session-row-item:hover .session-delete-button, .session-row-item:hover .session-rename-button, .session-row-item:hover .session-group-button, .session-row-item:focus-within .session-delete-button, .session-row-item:focus-within .session-rename-button, .session-row-item:focus-within .session-group-button { opacity: 1; }
 .session-delete-button:hover { color: #f0a29b; background: #30201f; }
-.session-rename-button:hover { color: #c9e49a; background: #222b1b; }
+.session-rename-button:hover, .session-group-button:hover { color: #c9e49a; background: #222b1b; }
 .session-delete-button:disabled { opacity: .35; cursor: not-allowed; }
 .project-row span, .session-row span, .file-row > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-row svg:first-child { color: #9caa80; }
@@ -171,8 +174,21 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .file-add-button:hover { color: var(--accent); background: #1a1d22; }
 .session-heading { margin-top: 21px; }
 .session-list { max-height: 38%; }
-.session-row { align-items: flex-start; font-size: var(--fs-ui); }
-.session-row svg { flex: 0 0 auto; margin-top: 1px; color: var(--meta); }
+.session-row { align-items: center; font-size: var(--fs-ui); }
+.session-row svg { flex: 0 0 auto; margin-top: 0; color: var(--meta); }
+.session-row .unread-indicator { align-self: center; margin: 0; }
+.session-group { display: flex; flex-direction: column; gap: 2px; }
+.session-group-header { display: flex; align-items: center; gap: 2px; }
+.session-group-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 6px 7px; border: 0; border-radius: 5px; color: var(--subtle); background: transparent; font-size: var(--fs-sm); text-align: left; cursor: pointer; }
+.session-group-toggle:hover { color: var(--text-soft); background: #171b20; }
+.session-group-toggle svg { flex: 0 0 auto; color: var(--meta); }
+.session-group-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.session-group-count { color: var(--meta); font-family: var(--mono); font-size: var(--fs-micro); }
+.session-group-edit { flex: 0 0 auto; display: grid; place-items: center; padding: 5px; border: 0; border-radius: 5px; color: var(--meta); background: transparent; opacity: 0; cursor: pointer; }
+.session-group:hover .session-group-edit, .session-group:focus-within .session-group-edit { opacity: 1; }
+.session-group-edit:hover { color: #c9e49a; background: #222b1b; }
+.session-group-sessions { display: flex; flex-direction: column; gap: 2px; margin-left: 9px; padding-left: 7px; border-left: 1px solid #252a32; }
+.session-group-label { padding: 7px 7px 2px; color: var(--meta); font-family: var(--mono); font-size: var(--fs-micro); letter-spacing: .6px; text-transform: uppercase; }
 .project-row .project-keepalive-pin { flex: 0 0 auto; margin-left: auto; color: var(--accent); }
 .project-row .project-keepalive-pin ~ .row-chevron { margin-left: 0; }
 .work-area { grid-column: 3; grid-row: 2; display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }

@@ -36,6 +36,8 @@ export type StoredSession = {
   title: string;
   /** Set when the user renamed the session, so OpenCode auto-titles can never overwrite it. */
   titleLocked?: boolean;
+  /** Visual sidebar grouping for one large task split across sessions. */
+  group?: string;
   createdAt?: number;
   updatedAt: number;
   /** Shared read marker: both desktop and phone use the same value. */
@@ -352,6 +354,42 @@ export class OpenCodeHost extends EventEmitter {
     if (enabled) project.keepSandboxAlive = true;
     else delete project.keepSandboxAlive;
     await this.saveState(state);
+    void this.publishSyncSnapshot();
+  }
+
+  private normalizeSessionGroup(value: string): string {
+    return value.trim().replace(/\s+/g, " ").slice(0, 80);
+  }
+
+  /** Put one session into a visual group (empty string removes it from the group). */
+  async setSessionGroup(projectName: string, sessionId: string, group: string): Promise<void> {
+    const state = await this.loadState();
+    const { session } = requireProjectSession(state, projectName, sessionId);
+    const normalized = this.normalizeSessionGroup(group);
+    if (normalized) session.group = normalized;
+    else delete session.group;
+    await this.saveState(state);
+    void this.publishSyncSnapshot();
+  }
+
+  /** Rename a group across all sessions of a project (empty target ungroups them). */
+  async renameSessionGroup(projectName: string, from: string, to: string): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project) throw new Error("Project not found.");
+    const oldName = this.normalizeSessionGroup(from);
+    const newName = this.normalizeSessionGroup(to);
+    if (!oldName) throw new Error("Group not found.");
+    let changed = 0;
+    for (const session of project.sessions) {
+      if (session.group !== oldName) continue;
+      changed += 1;
+      if (newName) session.group = newName;
+      else delete session.group;
+    }
+    if (!changed) throw new Error("Group not found.");
+    await this.saveState(state);
+    void this.publishSyncSnapshot();
   }
 
   private async recordSessionActivity(projectName: string, sessionId: string): Promise<void> {

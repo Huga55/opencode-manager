@@ -215,3 +215,49 @@ test("history page size settings persist and validate", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("sessions can be grouped, moved out of a group and a group renamed", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "opencode-host-"));
+  const host = new OpenCodeHost({ userDataPath: dir });
+  try {
+    await host.saveState({
+      workspacePath: "/tmp/workspace",
+      projects: [{
+        name: "demo",
+        model: "opencode/big-pickle",
+        activeSessionId: "s1",
+        sessions: [
+          { id: "s1", title: "First", updatedAt: 2000, messages: [] },
+          { id: "s2", title: "Second", updatedAt: 1900, messages: [] },
+          { id: "s3", title: "Third", updatedAt: 1800, messages: [] },
+        ],
+      }],
+      workspaceProjects: {},
+      sandbox: false,
+      sandboxPath: "",
+      syncEnabled: false,
+    });
+
+    await host.setSessionGroup("demo", "s1", "  Video   reels ");
+    await host.setSessionGroup("demo", "s2", "Video reels");
+    let sessions = (await host.loadState()).projects[0].sessions;
+    assert.equal(sessions.find((session) => session.id === "s1")?.group, "Video reels");
+    assert.equal(sessions.find((session) => session.id === "s2")?.group, "Video reels");
+    assert.equal(sessions.find((session) => session.id === "s3")?.group, undefined);
+
+    await host.renameSessionGroup("demo", "Video reels", "Task A");
+    sessions = (await host.loadState()).projects[0].sessions;
+    assert.equal(sessions.find((session) => session.id === "s1")?.group, "Task A");
+    assert.equal(sessions.find((session) => session.id === "s2")?.group, "Task A");
+
+    await host.setSessionGroup("demo", "s1", "");
+    assert.equal((await host.loadState()).projects[0].sessions.find((session) => session.id === "s1")?.group, undefined);
+    await host.renameSessionGroup("demo", "Task A", "");
+    sessions = (await host.loadState()).projects[0].sessions;
+    assert.equal(sessions.every((session) => session.group === undefined), true);
+    await assert.rejects(() => host.renameSessionGroup("demo", "missing", "X"), /Group not found\./);
+  } finally {
+    await host.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

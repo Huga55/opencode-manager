@@ -25,6 +25,10 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("session:rename", project, sessionId, title),
   setProjectKeepSandboxAlive: (project: string, enabled: boolean) =>
     ipcRenderer.invoke("project:set-keep-sandbox-alive", project, enabled),
+  setSessionGroup: (project: string, sessionId: string, group: string) =>
+    ipcRenderer.invoke("session:set-group", project, sessionId, group),
+  renameSessionGroup: (project: string, from: string, to: string) =>
+    ipcRenderer.invoke("session:rename-group", project, from, to),
   createFile: (project: string, name: string) =>
     ipcRenderer.invoke("file:create", project, name),
   createDirectory: (project: string, name: string) =>
