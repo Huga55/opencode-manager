@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent, PointerEvent as ReactPointerEvent } from "react";
+import type { FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import {
   ArrowDown,
   ArrowLeft,
@@ -9,6 +9,7 @@ import {
   ChevronRight,
   ClipboardPaste,
   Copy,
+  ExternalLink,
   FilePlus2,
   FileText,
   Folder,
@@ -27,6 +28,7 @@ import {
   RefreshCw,
   Save,
   ScrollText,
+  Search,
   Send,
   Settings2,
   Smartphone,
@@ -42,6 +44,8 @@ import { applyV2Event, mergeV2Snapshot, v2Key as chatV2Key } from "./chatV2Store
 import { buildV2Sections, formatDurationMs } from "./chatV2Feed";
 import { mergeSessionUpdatedAt, sortSessionsByActivity } from "./sessionOrder";
 import { directoryCacheEntriesForProject, directoryCacheKey } from "./directoryCache";
+import { findFileSearchMatches, stepFileSearchMatch } from "./fileSearch";
+import { sortFileEntries } from "./fileSort";
 import { V2ActivityBlock, V2FeedMessage, V2SubagentCard } from "./chatV2View";
 import { ModelPicker } from "./modelPicker";
 import {
@@ -201,6 +205,9 @@ export default function App() {
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialog | null>(null);
   const [openFile, setOpenFile] = useState<OpenFile | null>(null);
   const [openMedia, setOpenMedia] = useState<OpenMedia | null>(null);
+  const [fileSearchOpen, setFileSearchOpen] = useState(false);
+  const [fileSearchQuery, setFileSearchQuery] = useState("");
+  const [fileSearchIndex, setFileSearchIndex] = useState(0);
   const [expandedFiles, setExpandedFiles] = useState(true);
   const [expandedDirectories, setExpandedDirectories] = useState<Record<string, boolean>>({});
   const [directoryEntries, setDirectoryEntries] = useState<Record<string, FileEntry[]>>({});
@@ -247,6 +254,11 @@ export default function App() {
   const terminalInput = useRef<HTMLInputElement>(null);
   const terminalScroll = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const fileEditor = useRef<HTMLTextAreaElement>(null);
+  const fileEditorMirror = useRef<HTMLDivElement>(null);
+  const fileEditorMirrorContent = useRef<HTMLPreElement>(null);
+  const fileSearchInput = useRef<HTMLInputElement>(null);
+  const activeFileSearchMark = useRef<HTMLElement | null>(null);
   const project = state?.projects.find((item) => item.name === selectedProject) ?? null;
   const session = activeSession(project);
   const v2Key = project && session ? `${project.name}::${session.id}` : "";
@@ -272,6 +284,93 @@ export default function App() {
   // A run is "active" while the prompt request itself is in flight or OpenCode reports progress.
   const v2RunActive = v2Busy || hasRunningSubagents || v2SessionState?.status === "running" || v2SessionState?.status === "starting" || v2SessionState?.status === "waiting";
   const t = (key: TranslationKey, values?: Record<string, string | number>) => translate(language, key, values);
+  const fileSearchMatches = useMemo(
+    () => openFile?.editable ? findFileSearchMatches(openFile.content, fileSearchQuery) : [],
+    [openFile?.editable, openFile?.content, fileSearchQuery],
+  );
+  const activeFileSearchIndex = fileSearchMatches.length ? Math.min(fileSearchIndex, fileSearchMatches.length - 1) : 0;
+
+  const syncFileEditorMirror = useCallback(() => {
+    const editor = fileEditor.current;
+    const mirror = fileEditorMirror.current;
+    const mirrorContent = fileEditorMirrorContent.current;
+    if (!editor || !mirror || !mirrorContent) return;
+    mirror.style.width = `${editor.clientWidth}px`;
+    mirrorContent.style.transform = `translate(${-editor.scrollLeft}px, ${-editor.scrollTop}px)`;
+  }, []);
+
+  const focusFileSearch = useCallback(() => {
+    setFileSearchOpen(true);
+    window.requestAnimationFrame(() => {
+      fileSearchInput.current?.focus();
+      fileSearchInput.current?.select();
+    });
+  }, []);
+
+  const closeFileSearch = useCallback(() => {
+    setFileSearchOpen(false);
+    setFileSearchQuery("");
+    setFileSearchIndex(0);
+    window.requestAnimationFrame(() => fileEditor.current?.focus());
+  }, []);
+
+  const stepFileSearch = useCallback((delta: number) => {
+    setFileSearchIndex((current) => stepFileSearchMatch(
+      Math.min(current, Math.max(fileSearchMatches.length - 1, 0)),
+      delta,
+      fileSearchMatches.length,
+    ));
+  }, [fileSearchMatches.length]);
+
+  useEffect(() => {
+    setFileSearchOpen(false);
+    setFileSearchQuery("");
+    setFileSearchIndex(0);
+  }, [openFile?.path]);
+
+  useEffect(() => {
+    setFileSearchIndex(0);
+  }, [fileSearchQuery]);
+
+  useEffect(() => {
+    if (!openFile?.editable) return;
+    const editor = fileEditor.current;
+    if (!editor) return;
+    syncFileEditorMirror();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => syncFileEditorMirror());
+    observer.observe(editor);
+    return () => observer.disconnect();
+  }, [openFile?.editable, openFile?.path, syncFileEditorMirror]);
+
+  useEffect(() => {
+    syncFileEditorMirror();
+  }, [openFile?.content, openFile?.editable, syncFileEditorMirror]);
+
+  useEffect(() => {
+    if (!fileSearchOpen || !openFile?.editable || !fileSearchQuery) return;
+    const editor = fileEditor.current;
+    const mark = activeFileSearchMark.current;
+    if (!editor || !mark) return;
+    const top = mark.offsetTop;
+    const bottom = top + mark.offsetHeight;
+    const padding = 22;
+    if (top < editor.scrollTop + padding) {
+      editor.scrollTop = Math.max(0, top - padding - 10);
+    } else if (bottom > editor.scrollTop + editor.clientHeight - padding) {
+      editor.scrollTop = Math.max(0, bottom - editor.clientHeight + padding + 10);
+    }
+    syncFileEditorMirror();
+  }, [fileSearchOpen, fileSearchQuery, activeFileSearchIndex, fileSearchMatches, openFile?.content, openFile?.editable, openFile?.path, syncFileEditorMirror]);
+
+  useEffect(() => {
+    if (!fileSearchOpen) return;
+    const frame = window.requestAnimationFrame(() => {
+      fileSearchInput.current?.focus();
+      fileSearchInput.current?.select();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [fileSearchOpen]);
 
   useEffect(() => {
     if (!project || !session) return;
@@ -1105,9 +1204,7 @@ export default function App() {
           };
           return {
             ...current,
-            [parentKey]: [...entries, nextEntry].sort(
-              (a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name),
-            ),
+            [parentKey]: sortFileEntries([...entries, nextEntry]),
           };
         });
       }
@@ -1127,9 +1224,7 @@ export default function App() {
           if (!entries) return current;
           return {
             ...current,
-            [parentKey]: [...entries, created].sort(
-              (a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name),
-            ),
+            [parentKey]: sortFileEntries([...entries, created]),
           };
         });
       } else {
@@ -1260,6 +1355,38 @@ export default function App() {
     });
   };
 
+  const openFileWithSystem = async (relativePath: string) => {
+    if (!project) return;
+    await runAction(async () => {
+      await window.opencode.openFileExternally(project.name, relativePath);
+    });
+  };
+
+  const renderFileEditorMirror = () => {
+    if (!openFile?.editable) return null;
+    const content = openFile.content;
+    // A trailing newline needs a character in the mirror so its last line matches the textarea height.
+    const trailing = content.endsWith("\n") ? " " : "";
+    if (!fileSearchQuery || !fileSearchMatches.length) return <>{content}{trailing}</>;
+    const parts: ReactNode[] = [];
+    let cursor = 0;
+    fileSearchMatches.forEach((match, index) => {
+      if (match.start > cursor) parts.push(content.slice(cursor, match.start));
+      parts.push(
+        <mark
+          key={`${match.start}-${match.end}`}
+          ref={index === activeFileSearchIndex
+            ? (element) => { activeFileSearchMark.current = element; }
+            : undefined}
+          className={index === activeFileSearchIndex ? "current" : undefined}
+        >{content.slice(match.start, match.end)}</mark>,
+      );
+      cursor = match.end;
+    });
+    if (cursor < content.length) parts.push(content.slice(cursor));
+    return <>{parts}{trailing}</>;
+  };
+
   const deleteFile = async (relativePath: string) => {
     if (!project) return;
     setDeleteDialog(null);
@@ -1292,9 +1419,7 @@ export default function App() {
           if (!entries) return current;
           return {
             ...current,
-            [key]: [...entries, ...added].sort(
-              (a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name),
-            ),
+            [key]: sortFileEntries([...entries, ...added]),
           };
         });
       } else {
@@ -1886,7 +2011,7 @@ export default function App() {
     );
   }
 
-  const renderFileEntry = (entry: FileEntry, depth: number) => {
+  const renderFileEntry = (entry: FileEntry) => {
     const cacheKey = directoryCacheKey(project.name, entry.path);
     const isExpanded = expandedDirectories[cacheKey] ?? false;
     const children = directoryEntries[cacheKey];
@@ -1895,7 +2020,6 @@ export default function App() {
       <div className="file-tree-branch" key={entry.path}>
         <button
           type="button"
-          style={{ paddingLeft: `${6 + Math.min(depth, 5) * 11}px` }}
           title={entry.path}
           aria-expanded={entry.directory ? isExpanded : undefined}
           onDragOver={entry.directory ? (event) => {
@@ -1942,7 +2066,7 @@ export default function App() {
             {isLoading
               ? <p className="empty-files">{t("loadingFiles")}</p>
               : children?.length
-                ? children.map((child) => renderFileEntry(child, depth + 1))
+                ? children.map((child) => renderFileEntry(child))
                 : children ? <p className="empty-files">{t("emptyFolder")}</p> : null}
           </div>
         )}
@@ -2070,7 +2194,7 @@ export default function App() {
           {expandedFiles ? <ChevronDown size={14} /> : <ChevronRight size={14} />}<Folder size={15} />{project.name}
         </button>
         {expandedFiles && <div className="file-list">
-          {project.files.map((entry) => renderFileEntry(entry, 0))}
+          {project.files.map((entry) => renderFileEntry(entry))}
           {project.files.length === 0 && <p className="empty-files">{t("noFilesYet")}</p>}
         </div>}
         <div className="file-add-actions">
@@ -2575,10 +2699,34 @@ export default function App() {
       </main>
       {openFile && (
         <div className="editor-backdrop">
-          <section className="editor-panel" role="dialog" aria-modal="true" aria-label={openFile.path}>
+          <section
+            className="editor-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-label={openFile.path}
+            onKeyDown={(event) => {
+              if (openFile.editable && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
+                event.preventDefault();
+                focusFileSearch();
+              }
+            }}
+          >
             <div className="editor-toolbar">
               <div className="editor-name"><span className="file-icon markdown">{openFile.path.split(".").pop()?.slice(0, 3).toUpperCase()}</span>{openFile.path}{openFile.dirty && <span className="dirty-dot" />}</div>
               <div className="editor-actions">
+                {openFile.editable && (
+                  <button
+                    className={`plain-button${fileSearchOpen ? " active" : ""}`}
+                    onClick={() => fileSearchOpen ? closeFileSearch() : focusFileSearch()}
+                    title={t("searchInFile")}
+                    aria-label={t("searchInFile")}
+                  ><Search size={14} /></button>
+                )}
+                <button
+                  className="open-external-button"
+                  onClick={() => void openFileWithSystem(openFile.path)}
+                  title={t("openWithSystemHint")}
+                ><ExternalLink size={14} /> {t("openWithSystem")}</button>
                 <button
                   className="delete-file-button"
                   title={t("deleteFile")}
@@ -2591,8 +2739,73 @@ export default function App() {
                 <button className="plain-button" onClick={() => setOpenFile(null)} title={t("closeFile")}><X size={16} /></button>
               </div>
             </div>
+            {openFile.editable && fileSearchOpen && (
+              <div className="file-search-bar" role="search">
+                <Search size={14} />
+                <input
+                  ref={fileSearchInput}
+                  className="file-search-input"
+                  value={fileSearchQuery}
+                  placeholder={t("searchInFilePlaceholder")}
+                  aria-label={t("searchInFile")}
+                  spellCheck={false}
+                  onChange={(event) => setFileSearchQuery(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      stepFileSearch(event.shiftKey ? -1 : 1);
+                    } else if (event.key === "Escape") {
+                      event.preventDefault();
+                      closeFileSearch();
+                    }
+                  }}
+                />
+                <span className="file-search-count">
+                  {fileSearchQuery
+                    ? fileSearchMatches.length
+                      ? `${activeFileSearchIndex + 1} / ${fileSearchMatches.length}`
+                      : t("noMatches")
+                    : ""}
+                </span>
+                <button
+                  type="button"
+                  className="plain-button"
+                  onClick={() => stepFileSearch(-1)}
+                  disabled={!fileSearchMatches.length}
+                  title={t("previousMatch")}
+                  aria-label={t("previousMatch")}
+                ><ArrowUp size={14} /></button>
+                <button
+                  type="button"
+                  className="plain-button"
+                  onClick={() => stepFileSearch(1)}
+                  disabled={!fileSearchMatches.length}
+                  title={t("nextMatch")}
+                  aria-label={t("nextMatch")}
+                ><ArrowDown size={14} /></button>
+                <button
+                  type="button"
+                  className="plain-button"
+                  onClick={closeFileSearch}
+                  title={t("closeSearch")}
+                  aria-label={t("closeSearch")}
+                ><X size={14} /></button>
+              </div>
+            )}
             {openFile.editable ? (
-              <textarea className="file-editor" spellCheck={false} value={openFile.content} onChange={(event) => setOpenFile({ ...openFile, content: event.target.value, dirty: true })} />
+              <div className="file-editor-wrap">
+                <div className="file-editor-mirror" ref={fileEditorMirror} aria-hidden="true">
+                  <pre ref={fileEditorMirrorContent}>{renderFileEditorMirror()}</pre>
+                </div>
+                <textarea
+                  ref={fileEditor}
+                  className="file-editor"
+                  spellCheck={false}
+                  value={openFile.content}
+                  onScroll={syncFileEditorMirror}
+                  onChange={(event) => setOpenFile({ ...openFile, content: event.target.value, dirty: true })}
+                />
+              </div>
             ) : (
               <div className="unsupported-file"><FilePlus2 size={22} /><strong>{t("unsupportedPreview")}</strong><span>{t("unsupportedFileDescription")}</span></div>
             )}
@@ -2605,6 +2818,11 @@ export default function App() {
             <div className="editor-toolbar">
               <div className="editor-name"><span className="file-icon">{openMedia.kind.slice(0, 3).toUpperCase()}</span>{openMedia.path}</div>
               <div className="editor-actions">
+                <button
+                  className="open-external-button"
+                  onClick={() => void openFileWithSystem(openMedia.path)}
+                  title={t("openWithSystemHint")}
+                ><ExternalLink size={14} /> {t("openWithSystem")}</button>
                 <button className="plain-button" onClick={() => setOpenMedia(null)} title={t("closeFile")}><X size={16} /></button>
               </div>
             </div>

@@ -249,6 +249,7 @@ export type OpenCodeBridge = {
   createDirectory: (project: string, name: string) => Promise<FileEntry>;
   listDirectory: (project: string, path: string) => Promise<FileEntry[]>;
   readFile: (project: string, path: string) => Promise<{ editable: boolean; content: string }>;
+  openFileExternally: (project: string, path: string) => Promise<void>;
   writeFile: (project: string, path: string, content: string) => Promise<void>;
   deleteFile: (project: string, path: string) => Promise<void>;
   transferFile: (project: string, source: string, destinationDirectory: string, move: boolean) => Promise<FileEntry>;

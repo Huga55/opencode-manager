@@ -17,6 +17,8 @@
     "../src/chatV2Store.ts",
     "../src/chatV2Feed.ts",
     "../src/directoryCache.ts",
+    "../src/fileSort.ts",
+    "../src/fileSearch.ts",
     "../src/formAnswer.ts",
     "../src/types.ts",
     "../electron/chatv2-events.ts",

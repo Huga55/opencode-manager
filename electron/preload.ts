@@ -27,6 +27,8 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("file:list-directory", project, path),
   readFile: (project: string, path: string) =>
     ipcRenderer.invoke("file:read", project, path),
+  openFileExternally: (project: string, path: string) =>
+    ipcRenderer.invoke("file:open-external", project, path),
   writeFile: (project: string, path: string, content: string) =>
     ipcRenderer.invoke("file:write", project, path, content),
   deleteFile: (project: string, path: string) =>

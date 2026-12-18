@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { SyncStatus } from "./sync";
 import { sandboxNameForCwd, type V2Event } from "./chatv2";
 import { LogStore, type AppLogLine } from "./logs";
+import { sortFileEntries } from "../src/fileSort";
 import { ShellEnvResolver } from "./shell-env";
 import {
   DEFAULT_MODEL,
@@ -210,14 +211,13 @@ function assertInsideProject(root: string, target: string): void {
 
 async function getEntries(directory: string, relative = ""): Promise<FileEntry[]> {
   const entries = await readdir(directory, { withFileTypes: true });
-  return entries
+  return sortFileEntries(entries
     .filter((entry) => entry.name !== ".git")
     .map((entry) => ({
       name: entry.name,
       path: path.posix.join(relative, entry.name),
       directory: entry.isDirectory(),
-    }))
-    .sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name));
+    })));
 }
 
 function createWindow(): void {
@@ -682,6 +682,21 @@ ipcMain.handle("file:read", async (_event, projectName: string, relative: string
   }
   if (controlBytes > 4) return { editable: false, content: "" };
   return { editable: true, content: buffer.toString("utf8") };
+});
+
+ipcMain.handle("file:open-external", async (_event, projectName: string, relative: string) => {
+  const state = await loadState();
+  const root = projectPath(state.workspacePath, projectName);
+  const location = safeFilePath(root, relative);
+  const [rootRealPath, locationRealPath, info] = await Promise.all([
+    realpath(root),
+    realpath(location),
+    stat(location),
+  ]);
+  assertInsideProject(rootRealPath, locationRealPath);
+  if (!info.isFile()) throw new Error("This item is not a file.");
+  const error = await shell.openPath(locationRealPath);
+  if (error) throw new Error(error);
 });
 
 ipcMain.handle("file:write", async (_event, projectName: string, relative: string, content: string) => {
