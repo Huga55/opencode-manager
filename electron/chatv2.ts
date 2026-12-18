@@ -14,6 +14,7 @@ import type {
   ChatV2SubagentStatus,
 } from "../src/types";
 import {
+  RESTORED_CONTEXT_MARKER,
   V2EventAdapter,
   arr,
   asObj,
@@ -209,8 +210,15 @@ type ServerHandle = {
 
 type ApiResult = { res: Response; bodyText: string; json: unknown };
 
-/** Parse raw `curl -sS -i` output (optionally inside the old exec begin/end markers). */
-function parseCurlHttpResult(output: string, stripMarkers: boolean): ApiResult {
+/**
+ * Parse raw `curl -sS -i` output (optionally inside the old exec begin/end markers).
+ *
+ * A large POST body makes curl send `Expect: 100-continue`; the server's interim `HTTP/1.1 100
+ * Continue` block then precedes the real response. Treating that first block as the response
+ * turned a successful 200 import into `status=100` and lost the restored session. Skip all 1xx
+ * interim responses and parse the final status/headers/body.
+ */
+export function parseCurlHttpResult(output: string, stripMarkers: boolean): ApiResult {
   const begin = "__CHATV2_HTTP_BEGIN__";
   const end = "__CHATV2_HTTP_END__";
   const beginAt = stripMarkers ? output.indexOf(begin) : -1;
@@ -218,13 +226,34 @@ function parseCurlHttpResult(output: string, stripMarkers: boolean): ApiResult {
   const payload = beginAt >= 0 && endAt > beginAt
     ? output.slice(beginAt + begin.length, endAt)
     : output;
-  const normalized = payload.replace(/\r\n/g, "\n").replace(/^\n/, "");
-  const separator = normalized.indexOf("\n\n");
-  const head = separator >= 0 ? normalized.slice(0, separator) : "";
-  const bodyText = separator >= 0 ? normalized.slice(separator + 2) : normalized;
+  let normalized = payload.replace(/\r\n/g, "\n").replace(/^\n+/, "");
+  // Drop any non-HTTP banner text (sbx progress/output) before the first status line.
+  const firstStatus = /^HTTP\/\d(?:\.\d)?\s+\d{3}/im.exec(normalized);
+  if (firstStatus && firstStatus.index > 0) normalized = normalized.slice(firstStatus.index).replace(/^\n+/, "");
+  let status = 200;
+  let bodyText = normalized;
+  let head = "";
+  let remaining = normalized;
+  for (let guard = 0; guard < 8; guard++) {
+    const separator = remaining.indexOf("\n\n");
+    const block = separator >= 0 ? remaining.slice(0, separator) : "";
+    const statusLine = block.split("\n").find((line) => /^HTTP\//i.test(line.trim())) ?? "";
+    const match = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/i.exec(statusLine.trim());
+    if (!match) break;
+    const code = Number(match[1]);
+    status = code;
+    head = block;
+    bodyText = separator >= 0 ? remaining.slice(separator + 2) : "";
+    // Informational 1xx response (100 Continue, 103 Early Hints): the final response follows.
+    if (code >= 100 && code < 200 && separator >= 0 && /^HTTP\//im.test(bodyText)) {
+      remaining = bodyText.replace(/^\n+/, "");
+      continue;
+    }
+    break;
+  }
   const statusLine = head.split("\n").find((line) => /^HTTP\//i.test(line.trim())) ?? "";
-  const match = /HTTP\/\d(?:\.\d)?\s+(\d{3})/i.exec(statusLine);
-  const status = match ? Number(match[1]) : 200;
+  const match = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/i.exec(statusLine.trim());
+  if (match) status = Number(match[1]);
   let json: unknown = null;
   try { json = bodyText ? JSON.parse(bodyText) : null; } catch { json = null; }
   const res = { ok: status >= 200 && status < 300, status, text: async () => bodyText } as unknown as Response;
@@ -972,7 +1001,7 @@ export class ChatV2Manager extends EventEmitter {
     const headers = (init?.headers as Record<string, string> | undefined) ?? {};
     const body = typeof init?.body === "string" ? init.body : undefined;
     // Build a curl command executed INSIDE the managed sandbox so it can reach 127.0.0.1 there.
-    const curlArgs: string[] = ["curl", "-sS", "-i", "--max-time", String(Math.max(5, Math.ceil(timeoutMs / 1000))), "-X", method];
+    const curlArgs: string[] = ["curl", "-sS", "-i", "-H", "Expect:", "--max-time", String(Math.max(5, Math.ceil(timeoutMs / 1000))), "-X", method];
     for (const [key, value] of Object.entries(headers)) {
       curlArgs.push("-H", `${key}: ${value}`);
     }
@@ -1065,7 +1094,7 @@ export class ChatV2Manager extends EventEmitter {
     const body = typeof init?.body === "string" ? init.body : undefined;
     // Curl argv for the persistent in-sandbox worker. Bodies are streamed after the framed
     // request line so large prompts never touch the Windows/sandbox command line.
-    const curlArgs: string[] = ["-sS", "-i", "--max-time", String(Math.max(5, Math.ceil(timeoutMs / 1000))), "-X", method];
+    const curlArgs: string[] = ["-sS", "-i", "-H", "Expect:", "--max-time", String(Math.max(5, Math.ceil(timeoutMs / 1000))), "-X", method];
     for (const [key, value] of Object.entries(headers)) {
       curlArgs.push("-H", `${key}: ${value}`);
     }
@@ -2097,10 +2126,11 @@ export class ChatV2Manager extends EventEmitter {
     await server.ready;
     const url = `${server.url}/api/session/${encodeURIComponent(sessionId)}/synthetic`;
     const id = `msg_restored_${createHash("sha1").update(`${projectName}\0${sessionId}\0${text}`).digest("hex").slice(0, 24)}`;
+    const syntheticText = `${RESTORED_CONTEXT_MARKER}\nRestored conversation context from an earlier session.\n\n${text}`;
     const { res, bodyText } = await this.apiFetch(server, url, {
       method: "POST",
       headers: this.authHeaders(server, { "content-type": "application/json" }),
-      body: JSON.stringify({ id, text, description: "Restored conversation context", resume: false }),
+      body: JSON.stringify({ id, text: syntheticText, description: "Restored conversation context", resume: false }),
     }, 20000);
     if (!res.ok) {
       throw new Error(`OpenCode rejected the restored context (status=${res.status})${bodyText ? `: ${bodyText.slice(0, 300)}` : ""}`);

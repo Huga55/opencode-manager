@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { ChatV2Manager, formatTranscriptForReplay, sanitizeTranscriptMessage } from "../../electron/chatv2";
+import { ChatV2Manager, formatTranscriptForReplay, parseCurlHttpResult, sanitizeTranscriptMessage } from "../../electron/chatv2";
+import { mapMessageInfo } from "../../electron/chatv2-events";
 import { ChatV2Cache, chatV2CacheKey } from "../../electron/chatv2-cache";
 import type { ChatV2Message } from "../../src/types";
 
@@ -128,4 +129,53 @@ test("a recreated session inherits the locally cached timeline", async () => {
     manager.shutdown();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("curl HTTP parsing skips interim 100 Continue responses before the real response", () => {
+  const output = [
+    "HTTP/1.1 100 Continue",
+    "",
+    "HTTP/1.1 200 OK",
+    "content-type: application/json",
+    "",
+    '{"data":{"id":"ses_restored"}}',
+  ].join("\r\n");
+  const parsed = parseCurlHttpResult(output, false);
+  assert.equal(parsed.res.status, 200, "the final 200 status wins over the interim 100");
+  assert.equal(parsed.res.ok, true);
+  assert.deepEqual(parsed.json, { data: { id: "ses_restored" } });
+  assert.equal(parsed.bodyText, '{"data":{"id":"ses_restored"}}');
+});
+
+test("curl HTTP parsing keeps working for marker-wrapped legacy sandbox output", () => {
+  const output = "banner\n__CHATV2_HTTP_BEGIN__\nHTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\r\n{\"error\":\"missing\"}\n__CHATV2_HTTP_END__";
+  const parsed = parseCurlHttpResult(output, true);
+  assert.equal(parsed.res.status, 404);
+  assert.equal(parsed.res.ok, false);
+  assert.deepEqual(parsed.json, { error: "missing" });
+});
+
+test("internal restored-context synthetic messages stay out of the visible timeline", () => {
+  const hidden = mapMessageInfo({
+    id: "msg_restored_abc123",
+    type: "synthetic",
+    text: "User: earlier\nAssistant: reply",
+    time: { created: 1 },
+  }, { sessionId: "ses_restore" });
+  assert.equal(hidden, null);
+  const markerHidden = mapMessageInfo({
+    id: "msg_other",
+    type: "system",
+    text: "[opencode-manager:restored-context]\ninternal replay",
+    time: { created: 2 },
+  }, { sessionId: "ses_restore" });
+  assert.equal(markerHidden, null);
+  const system = mapMessageInfo({
+    id: "msg_sys",
+    type: "system",
+    text: "normal system notification",
+    time: { created: 3 },
+  }, { sessionId: "ses_restore" });
+  assert.equal(system?.role, "system");
+  assert.equal(system?.parts[0]?.text, "normal system notification");
 });

@@ -114,6 +114,12 @@ export function mapMessageInfo(
   const id = str(info.id);
   const type = str(info.type);
   if (!id || !type) return null;
+  if (type === "synthetic" || type === "system") {
+    const text = str(info.text) ?? "";
+    // Internal replay context injected by the app is model-visible only; it must never render as
+    // a fake user/system bubble in the timeline (including messages created before the marker).
+    if ((type === "synthetic" && id.startsWith("msg_restored_")) || text.startsWith(RESTORED_CONTEXT_MARKER)) return null;
+  }
   const role = roleForType(type);
 
   // Marker messages that belong to the session control plane, not to the visible timeline.
