@@ -40,12 +40,17 @@ export type StoredSession = {
   updatedAt: number;
   /** Shared read marker: both desktop and phone use the same value. */
   seenAt?: number;
-  /** Keep this session's SBX sandbox running instead of stopping it after the idle timeout. */
-  keepSandboxAlive?: boolean;
   messages: StoredMessage[];
 };
 
-export type StoredProject = { name: string; model: string; sessions: StoredSession[]; activeSessionId: string };
+export type StoredProject = {
+  name: string;
+  model: string;
+  sessions: StoredSession[];
+  activeSessionId: string;
+  /** Keep this project's SBX sandbox running instead of stopping it after the idle timeout. */
+  keepSandboxAlive?: boolean;
+};
 
 export type AppState = {
   workspacePath: string;
@@ -60,8 +65,27 @@ export type AppState = {
 
 export const DEFAULT_MODEL = "opencode/big-pickle";
 
+/**
+ * One SBX sandbox serves a whole project, so keep-alive is project-level. Older state stored the
+ * flag on sessions; promote any legacy pin to the project and drop the per-session field.
+ */
+export function normalizeProject(project: StoredProject): StoredProject {
+  const sourceSessions = Array.isArray(project.sessions) ? project.sessions : [];
+  const legacyKeepAlive = sourceSessions.some((session) => (session as StoredSession & { keepSandboxAlive?: boolean }).keepSandboxAlive === true);
+  const sessions = sourceSessions.map((session) => {
+    if (!("keepSandboxAlive" in session)) return session;
+    const { keepSandboxAlive: _legacy, ...rest } = session as StoredSession & { keepSandboxAlive?: boolean };
+    return rest;
+  });
+  const keepSandboxAlive = project.keepSandboxAlive === true || legacyKeepAlive;
+  const next: StoredProject = { ...project, sessions };
+  if (keepSandboxAlive) next.keepSandboxAlive = true;
+  else delete next.keepSandboxAlive;
+  return next;
+}
+
 export function withDefaultModel(projects: StoredProject[]): StoredProject[] {
-  return projects.map((project) => ({ ...project, model: project.model || DEFAULT_MODEL }));
+  return projects.map((project) => normalizeProject({ ...project, model: project.model || DEFAULT_MODEL }));
 }
 
 export function sandboxExecutable(state: AppState): string {
@@ -157,10 +181,16 @@ export class OpenCodeHost extends EventEmitter {
   async loadState(): Promise<AppState> {
     try {
       const state = JSON.parse(await readFile(this.statePath, "utf8")) as Partial<AppState>;
+      const workspaceProjects: Record<string, StoredProject[]> = {};
+      if (state.workspaceProjects && typeof state.workspaceProjects === "object") {
+        for (const [workspace, projects] of Object.entries(state.workspaceProjects)) {
+          workspaceProjects[workspace] = Array.isArray(projects) ? withDefaultModel(projects) : [];
+        }
+      }
       return {
         workspacePath: typeof state.workspacePath === "string" ? state.workspacePath : "",
         projects: Array.isArray(state.projects) ? withDefaultModel(state.projects) : [],
-        workspaceProjects: state.workspaceProjects && typeof state.workspaceProjects === "object" ? state.workspaceProjects : {},
+        workspaceProjects,
         sandbox: state.sandbox === true,
         sandboxPath: typeof state.sandboxPath === "string" ? state.sandboxPath : "",
         sandboxMemory: typeof state.sandboxMemory === "string" ? state.sandboxMemory : "",
@@ -254,13 +284,12 @@ export class OpenCodeHost extends EventEmitter {
     return seenAt;
   }
 
-  async setSessionKeepSandboxAlive(projectName: string, sessionId: string, enabled: boolean): Promise<void> {
+  async setProjectKeepSandboxAlive(projectName: string, enabled: boolean): Promise<void> {
     const state = await this.loadState();
     const project = state.projects.find((item) => item.name === projectName);
-    const session = project?.sessions.find((item) => item.id === sessionId);
-    if (!project || !session) throw new Error("Session not found.");
-    if (enabled) session.keepSandboxAlive = true;
-    else delete session.keepSandboxAlive;
+    if (!project) throw new Error("Project not found.");
+    if (enabled) project.keepSandboxAlive = true;
+    else delete project.keepSandboxAlive;
     await this.saveState(state);
   }
 
@@ -379,7 +408,7 @@ export class OpenCodeHost extends EventEmitter {
         keepSandboxAlive: async (projectName) => {
           const state = await this.loadState();
           const project = state.projects.find((item) => item.name === projectName);
-          return Boolean(project?.sessions.some((session) => session.keepSandboxAlive === true));
+          return project?.keepSandboxAlive === true;
         },
       });
       this.chatV2.setSandboxLimits(this.sandboxMemory, this.sandboxCpus);

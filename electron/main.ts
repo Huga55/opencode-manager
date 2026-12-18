@@ -640,8 +640,8 @@ ipcMain.handle("session:mark-seen", (_event, projectName: string, sessionId: str
 ipcMain.handle("session:rename", async (_event, projectName: string, sessionId: string, title: string) =>
   getHost().renameSession(projectName, sessionId, title));
 
-ipcMain.handle("session:set-keep-sandbox-alive", async (_event, projectName: string, sessionId: string, enabled: boolean) =>
-  getHost().setSessionKeepSandboxAlive(projectName, sessionId, enabled));
+ipcMain.handle("project:set-keep-sandbox-alive", async (_event, projectName: string, enabled: boolean) =>
+  getHost().setProjectKeepSandboxAlive(projectName, enabled));
 
 ipcMain.handle("file:create", async (_event, projectName: string, name: string) => {
   const state = await loadState();

@@ -223,8 +223,8 @@ export class ChatV2Manager extends EventEmitter {
     cacheDir?: string;
     log?: (msg: string) => void;
     now?: () => number;
-    /** True while any session of this project keeps its SBX sandbox alive through idle periods. */
-    keepSandboxAlive?: (projectName: string, cwd: string) => boolean | Promise<boolean>;
+    /** True while the project's SBX sandbox stays alive through idle periods. */
+    keepSandboxAlive?: (projectName: string) => boolean | Promise<boolean>;
   }) {
     super();
     this.adapter = new V2EventAdapter({
@@ -338,7 +338,7 @@ export class ChatV2Manager extends EventEmitter {
   private async isSandboxKeepAlive(server: ServerHandle): Promise<boolean> {
     if (!server.sandboxExe || !this.opts.keepSandboxAlive) return false;
     try {
-      return (await this.opts.keepSandboxAlive(server.projectName, server.cwd)) === true;
+      return (await this.opts.keepSandboxAlive(server.projectName)) === true;
     } catch (error) {
       this.log(`keep-alive check failed for ${server.projectName}: ${this.errMsg(error)}`);
       return false;

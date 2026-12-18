@@ -98,7 +98,7 @@ test("shared read markers and manual session titles persist in host state", asyn
   }
 });
 
-test("per-session SBX keep-alive flag persists and clears", async () => {
+test("per-project SBX keep-alive flag persists, clears, and migrates legacy session pins", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "opencode-host-"));
   const host = new OpenCodeHost({ userDataPath: dir });
   try {
@@ -109,7 +109,8 @@ test("per-session SBX keep-alive flag persists and clears", async () => {
         model: "opencode/big-pickle",
         activeSessionId: "s1",
         sessions: [
-          { id: "s1", title: "First", updatedAt: 1000, messages: [] },
+          // Legacy shape from when keep-alive lived on sessions.
+          { id: "s1", title: "First", updatedAt: 1000, messages: [], keepSandboxAlive: true } as never,
           { id: "s2", title: "Second", updatedAt: 900, messages: [] },
         ],
       }],
@@ -119,18 +120,18 @@ test("per-session SBX keep-alive flag persists and clears", async () => {
       syncEnabled: false,
     });
 
-    await host.setSessionKeepSandboxAlive("demo", "s1", true);
-    await host.setSessionKeepSandboxAlive("demo", "s2", true);
-    let sessions = (await host.loadState()).projects[0].sessions;
-    assert.equal(sessions.find((session) => session.id === "s1")?.keepSandboxAlive, true);
-    assert.equal(sessions.find((session) => session.id === "s2")?.keepSandboxAlive, true);
+    const migrated = (await host.loadState()).projects[0];
+    assert.equal(migrated.keepSandboxAlive, true, "a legacy session pin promotes to the project");
+    assert.equal("keepSandboxAlive" in migrated.sessions[0], false, "the session field is dropped");
 
-    await host.setSessionKeepSandboxAlive("demo", "s1", false);
-    sessions = (await host.loadState()).projects[0].sessions;
-    assert.equal(sessions.find((session) => session.id === "s1")?.keepSandboxAlive, undefined);
-    assert.equal(sessions.find((session) => session.id === "s2")?.keepSandboxAlive, true);
+    await host.setProjectKeepSandboxAlive("demo", false);
+    assert.equal((await host.loadState()).projects[0].keepSandboxAlive, undefined);
 
-    await assert.rejects(() => host.setSessionKeepSandboxAlive("demo", "missing", true), /Session not found\./);
+    await host.setProjectKeepSandboxAlive("demo", true);
+    assert.equal((await host.loadState()).projects[0].keepSandboxAlive, true);
+    assert.equal((await host.loadState()).projects[0].sessions.some((session) => "keepSandboxAlive" in session), false);
+
+    await assert.rejects(() => host.setProjectKeepSandboxAlive("missing", true), /Project not found\./);
   } finally {
     await host.shutdown();
     await rm(dir, { recursive: true, force: true });

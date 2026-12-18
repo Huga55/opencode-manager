@@ -297,10 +297,8 @@ export default function App() {
     : null;
   const v2Sections = useMemo(() => buildV2Sections(v2Snapshot?.messages ?? [], language), [v2Snapshot?.messages, language]);
   const v2HasErrorPart = useMemo(() => (v2Snapshot?.messages ?? []).some((message) => message.parts.some((part) => part.kind === "error")), [v2Snapshot?.messages]);
-  const keepAliveSessions = useMemo(
-    () => (state?.projects ?? []).flatMap((item) => item.sessions
-      .filter((entry) => entry.keepSandboxAlive === true)
-      .map((entry) => ({ projectName: item.name, session: entry }))),
+  const keepAliveProjects = useMemo(
+    () => (state?.projects ?? []).filter((item) => item.keepSandboxAlive === true),
     [state?.projects],
   );
   const mediaPhotos = useMemo(() => {
@@ -986,20 +984,17 @@ export default function App() {
     }
   };
 
-  const setSessionKeepAlive = async (projectName: string, sessionId: string, enabled: boolean) => {
+  const setProjectKeepAlive = async (projectName: string, enabled: boolean) => {
     await runAction(async () => {
-      await window.opencode.setSessionKeepSandboxAlive(projectName, sessionId, enabled);
+      await window.opencode.setProjectKeepSandboxAlive(projectName, enabled);
       setState((current) => current ? {
         ...current,
-        projects: current.projects.map((item) => item.name !== projectName ? item : {
-          ...item,
-          sessions: item.sessions.map((entry) => {
-            if (entry.id !== sessionId) return entry;
-            const next = { ...entry };
-            if (enabled) next.keepSandboxAlive = true;
-            else delete next.keepSandboxAlive;
-            return next;
-          }),
+        projects: current.projects.map((item) => {
+          if (item.name !== projectName) return item;
+          const next = { ...item };
+          if (enabled) next.keepSandboxAlive = true;
+          else delete next.keepSandboxAlive;
+          return next;
         }),
       } : current);
     });
@@ -1873,25 +1868,27 @@ export default function App() {
           <button className="plain-button" onClick={() => setKeepAliveDialog(false)} title={t("closeFile")}><X size={16} /></button>
         </div>
         <div className="keep-alive-list">
-          {keepAliveSessions.length ? keepAliveSessions.map(({ projectName, session: keptSession }) => (
-            <div key={`${projectName}::${keptSession.id}`} className="keep-alive-row">
-              <div className="keep-alive-row-text">
-                <strong>{keptSession.title}</strong>
-                <span>{projectName}</span>
+          {state?.projects.length ? state.projects.map((item) => {
+            const enabled = item.keepSandboxAlive === true;
+            return (
+              <div key={item.name} className="keep-alive-row">
+                <div className="keep-alive-row-text">
+                  <strong>{item.name}</strong>
+                </div>
+                <button
+                  type="button"
+                  className={`sync-permission-toggle${enabled ? " enabled" : ""}`}
+                  aria-pressed={enabled}
+                  title={enabled ? t("keepSbxAliveHintOn") : t("keepSbxAliveHintOff")}
+                  aria-label={`${t("keepSbxAlive")}: ${item.name}`}
+                  onClick={() => void setProjectKeepAlive(item.name, !enabled)}
+                >
+                  <span className="switch"><span /></span>
+                  <span>{t("keepSbxAlive")}</span>
+                </button>
               </div>
-              <button
-                type="button"
-                className="sync-permission-toggle enabled"
-                aria-pressed="true"
-                title={t("keepSbxAliveHintOn")}
-                aria-label={`${t("keepSbxAlive")}: ${keptSession.title}`}
-                onClick={() => void setSessionKeepAlive(projectName, keptSession.id, false)}
-              >
-                <span className="switch"><span /></span>
-                <span>{t("keepSbxAlive")}</span>
-              </button>
-            </div>
-          )) : <p className="keep-alive-empty">{t("keepSbxAliveEmpty")}</p>}
+            );
+          }) : <p className="keep-alive-empty">{t("keepSbxAliveEmpty")}</p>}
         </div>
       </section>
     </div>
@@ -2180,7 +2177,9 @@ export default function App() {
           <div className="project-list">
             {state.projects.map((item) => (
               <button key={item.name} className="project-row" onClick={() => openProject(item.name)}>
-                <Folder size={16} /><span>{item.name}</span><ChevronRight size={14} className="row-chevron" />
+                <Folder size={16} /><span>{item.name}</span>
+                {item.keepSandboxAlive && <Pin className="project-keepalive-pin" size={12} aria-label={t("keepSbxAlive")} />}
+                <ChevronRight size={14} className="row-chevron" />
               </button>
             ))}
             {state.projects.length === 0 && <div className="empty-sidebar">{t("emptyProjects")}</div>}
@@ -2318,6 +2317,7 @@ export default function App() {
             return (
               <button key={item.name} className={`project-row ${item.name === project.name ? "selected" : ""} ${hasUnread ? "unread" : ""}`} onClick={() => openProject(item.name)}>
                 <Folder size={16} /><span>{item.name}</span>
+                {item.keepSandboxAlive && <Pin className="project-keepalive-pin" size={12} aria-label={t("keepSbxAlive")} />}
                 {hasUnread && <span className="unread-indicator" title={t("unreadMessages")} />}
                 <ChevronRight size={14} className="row-chevron" />
               </button>
@@ -2338,7 +2338,6 @@ export default function App() {
                 >
                   {deleting ? <LoaderCircle className="spin" size={15} /> : <MessageSquarePlus size={15} />}
                   <span>{item.title}</span>
-                  {item.keepSandboxAlive && <Pin className="session-keepalive-pin" size={11} aria-label={t("keepSbxAlive")} />}
                   {unread && <span className="unread-indicator" title={t("unreadMessages")} />}
                 </button>
                 {!deleting && <button
@@ -2377,7 +2376,7 @@ export default function App() {
           <button className="keep-alive-link" onClick={() => setKeepAliveDialog(true)} title={t("keepSbxAliveListHint")}>
             <Pin size={13} />
             <span>{t("keepSbxAliveList")}</span>
-            <span className={`keep-alive-count${keepAliveSessions.length ? " active" : ""}`}>{keepAliveSessions.length}</span>
+            <span className={`keep-alive-count${keepAliveProjects.length ? " active" : ""}`}>{keepAliveProjects.length}</span>
           </button>
           {!environment?.sandbox && <button className="sandbox-config" onClick={chooseSandboxExecutable} disabled={v2RunActive}>{t("selectSbxExecutable")}</button>}
           {!environment?.sandbox && environment?.sandboxDiagnostic && <details className="environment-details">
@@ -2444,18 +2443,11 @@ export default function App() {
             <span />{executionLabel}
           </span>
           <div className="toolbar-controls">
-            {session && (
-              <button
-                type="button"
-                className={`keep-alive-toggle${session.keepSandboxAlive ? " active" : ""}`}
-                aria-pressed={Boolean(session.keepSandboxAlive)}
-                title={session.keepSandboxAlive ? t("keepSbxAliveHintOn") : t("keepSbxAliveHintOff")}
-                onClick={() => void setSessionKeepAlive(project.name, session.id, !session.keepSandboxAlive)}
-              >
-                <Pin size={13} />
-                <span className="keep-alive-label">{t("keepSbxAlive")}</span>
-                <span className="switch"><span /></span>
-              </button>
+            {project.keepSandboxAlive && (
+              <span className="project-alive-indicator" title={t("keepSbxAliveHintOn")}>
+                <Pin size={12} />
+                <span>{t("keepSbxAliveBadge")}</span>
+              </span>
             )}
             {view === "chat" && <>
               <button

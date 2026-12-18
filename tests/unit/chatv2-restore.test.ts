@@ -62,12 +62,12 @@ test("stored transcripts drop native payloads and cap huge strings", () => {
   assert.ok(typeof sanitized.output === "string" && sanitized.output.length < 50_000);
 });
 
-test("idle sweep respects the per-session sandbox keep-alive predicate", async () => {
-  const checks: Array<{ projectName: string; cwd: string }> = [];
+test("idle sweep respects the per-project sandbox keep-alive predicate", async () => {
+  const checks: string[] = [];
   const manager = new ChatV2Manager({
     gitBashPath: process.env.SHELL || "/bin/bash",
-    keepSandboxAlive: (projectName, cwd) => {
-      checks.push({ projectName, cwd });
+    keepSandboxAlive: (projectName) => {
+      checks.push(projectName);
       return projectName === "kept";
     },
   });
@@ -97,7 +97,7 @@ test("idle sweep respects the per-session sandbox keep-alive predicate", async (
   internals.lastActivity.set(idle.key, Date.now() - 60 * 60 * 1000);
   try {
     await internals.sweepIdleServers();
-    assert.deepEqual(checks.map((check) => check.projectName).sort(), ["idle", "kept"]);
+    assert.deepEqual(checks.sort(), ["idle", "kept"]);
     assert.deepEqual(stopped, [idle.key]);
     assert.equal(fetched, 1, "a keep-alive sandbox skips the active-session probe");
   } finally {
