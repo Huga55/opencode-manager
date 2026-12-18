@@ -559,6 +559,10 @@ ipcMain.handle("app:set-sandbox-limits", async (_event, memory: string, cpus: nu
   await getHost().setSandboxLimits(memory, cpus);
 });
 
+ipcMain.handle("app:set-history-page-sizes", async (_event, initial: number, older: number) => {
+  await getHost().setHistoryPageSizes(initial, older);
+});
+
 ipcMain.handle("project:recreate-sandbox", async (_event, projectName: string, memory: string, cpus: number) => {
   await getHost().recreateProjectSandbox(projectName, memory, cpus);
 });

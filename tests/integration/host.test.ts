@@ -193,3 +193,25 @@ test("per-project SBX limits persist and load from host state", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("history page size settings persist and validate", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "opencode-host-"));
+  const host = new OpenCodeHost({ userDataPath: dir });
+  try {
+    const initial = await host.loadState();
+    assert.equal(initial.historyInitialPageSize, 20, "chat open defaults to the newest 20 records");
+    assert.equal(initial.historyOlderPageSize, 100);
+
+    await host.setHistoryPageSizes(10, 50);
+    const saved = await host.loadState();
+    assert.equal(saved.historyInitialPageSize, 10);
+    assert.equal(saved.historyOlderPageSize, 50);
+
+    await assert.rejects(() => host.setHistoryPageSizes(4, 50), /between 5 and 200/);
+    await assert.rejects(() => host.setHistoryPageSizes(10, 201), /between 5 and 200/);
+    await assert.rejects(() => host.setHistoryPageSizes(10.5, 50), /whole number/);
+  } finally {
+    await host.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

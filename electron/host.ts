@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { ChatV2Manager, isMissingSessionMessage, isV2SessionMissingError, type V2Event, type V2RuntimeStatus } from "./chatv2";
+import { ChatV2Manager, DEFAULT_HISTORY_INITIAL_PAGE_SIZE, DEFAULT_HISTORY_OLDER_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE, MIN_HISTORY_PAGE_SIZE, isMissingSessionMessage, isV2SessionMissingError, type V2Event, type V2RuntimeStatus } from "./chatv2";
 import { type ChatV2SessionState, type ChatV2Snapshot } from "../src/types";
 import { DesktopSyncServer, type SyncCommand, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus } from "./sync";
 import { mapV2MessagesToSync, v2RunStatusToSync, V2PartRouter } from "./sync-v2";
@@ -63,6 +63,8 @@ export type AppState = {
   sandboxPath: string;
   sandboxMemory?: string;
   sandboxCpus?: number;
+  historyInitialPageSize?: number;
+  historyOlderPageSize?: number;
   syncEnabled: boolean;
 };
 
@@ -148,6 +150,8 @@ export class OpenCodeHost extends EventEmitter {
   private syncServer?: DesktopSyncServer;
   private sandboxMemory = "";
   private sandboxCpus = 0;
+  private historyInitialPageSize = DEFAULT_HISTORY_INITIAL_PAGE_SIZE;
+  private historyOlderPageSize = DEFAULT_HISTORY_OLDER_PAGE_SIZE;
   private projectSandboxLimits = new Map<string, { memory: string; cpus: number }>();
   private readonly pendingPrompts = new Set<string>();
   /** Recovered conversation text to attach to the next prompt when it could not be injected. */
@@ -199,14 +203,39 @@ export class OpenCodeHost extends EventEmitter {
         sandboxPath: typeof parsed.sandboxPath === "string" ? parsed.sandboxPath : "",
         sandboxMemory: typeof parsed.sandboxMemory === "string" ? parsed.sandboxMemory : "",
         sandboxCpus: typeof parsed.sandboxCpus === "number" && Number.isFinite(parsed.sandboxCpus) ? parsed.sandboxCpus : 0,
+        historyInitialPageSize: this.clampHistoryPageSize(parsed.historyInitialPageSize, DEFAULT_HISTORY_INITIAL_PAGE_SIZE),
+        historyOlderPageSize: this.clampHistoryPageSize(parsed.historyOlderPageSize, DEFAULT_HISTORY_OLDER_PAGE_SIZE),
         syncEnabled: parsed.syncEnabled === true,
       };
       this.applyProjectSandboxLimits(state);
+      this.applyHistoryPageSizes(state);
       return state;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      return { workspacePath: "", projects: [], workspaceProjects: {}, sandbox: false, sandboxPath: "", sandboxMemory: "", sandboxCpus: 0, syncEnabled: false };
+      return {
+        workspacePath: "",
+        projects: [],
+        workspaceProjects: {},
+        sandbox: false,
+        sandboxPath: "",
+        sandboxMemory: "",
+        sandboxCpus: 0,
+        historyInitialPageSize: DEFAULT_HISTORY_INITIAL_PAGE_SIZE,
+        historyOlderPageSize: DEFAULT_HISTORY_OLDER_PAGE_SIZE,
+        syncEnabled: false,
+      };
     }
+  }
+
+  private clampHistoryPageSize(value: unknown, fallback: number): number {
+    if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+    return Math.min(MAX_HISTORY_PAGE_SIZE, Math.max(MIN_HISTORY_PAGE_SIZE, Math.trunc(value)));
+  }
+
+  private applyHistoryPageSizes(state: AppState): void {
+    this.historyInitialPageSize = this.clampHistoryPageSize(state.historyInitialPageSize, DEFAULT_HISTORY_INITIAL_PAGE_SIZE);
+    this.historyOlderPageSize = this.clampHistoryPageSize(state.historyOlderPageSize, DEFAULT_HISTORY_OLDER_PAGE_SIZE);
+    this.chatV2?.setHistoryPageSizes(this.historyInitialPageSize, this.historyOlderPageSize);
   }
 
   /** Mirror persisted per-project SBX limits into the server manager. */
@@ -345,6 +374,25 @@ export class OpenCodeHost extends EventEmitter {
     this.chatV2?.setSandboxLimits(limits.memory, limits.cpus);
   }
 
+  /** Save app-wide lazy history page sizes (initial newest page and each "load older" page). */
+  async setHistoryPageSizes(initial: number, older: number): Promise<void> {
+    const validate = (value: number, label: string): number => {
+      if (!Number.isInteger(value) || value < MIN_HISTORY_PAGE_SIZE || value > MAX_HISTORY_PAGE_SIZE) {
+        throw new Error(`${label} must be a whole number between ${MIN_HISTORY_PAGE_SIZE} and ${MAX_HISTORY_PAGE_SIZE} messages.`);
+      }
+      return value;
+    };
+    const initialSize = validate(initial, "Messages on chat open");
+    const olderSize = validate(older, "Messages per older page");
+    const state = await this.loadState();
+    state.historyInitialPageSize = initialSize;
+    state.historyOlderPageSize = olderSize;
+    await this.saveState(state);
+    this.historyInitialPageSize = initialSize;
+    this.historyOlderPageSize = olderSize;
+    this.chatV2?.setHistoryPageSizes(initialSize, olderSize);
+  }
+
   /** Recreate one project's SBX sandbox with its own saved memory/CPU limits. */
   async recreateProjectSandbox(projectName: string, memory: string, cpus: number): Promise<void> {
     const limits = this.normalizeSandboxLimits(memory, cpus);
@@ -457,6 +505,7 @@ export class OpenCodeHost extends EventEmitter {
         },
       });
       this.chatV2.setSandboxLimits(this.sandboxMemory, this.sandboxCpus);
+      this.chatV2.setHistoryPageSizes(this.historyInitialPageSize, this.historyOlderPageSize);
       this.chatV2.replaceProjectSandboxLimits(this.projectSandboxLimits);
       this.chatV2.on("runtime", (status: V2RuntimeStatus) => {
         this.emit("runtime", status);
@@ -722,6 +771,7 @@ export class OpenCodeHost extends EventEmitter {
     const state = await this.loadState();
     this.sandboxMemory = state.sandboxMemory ?? "";
     this.sandboxCpus = state.sandboxCpus ?? 0;
+    this.applyHistoryPageSizes(state);
     for (const project of state.projects) {
       for (const session of project.sessions) {
         this.sessionTitles.set(`${project.name}::${session.id}`, session.title);

@@ -774,15 +774,15 @@ server.listen(0, "127.0.0.1", () => {
   try {
     await withHome(home, async () => {
       const initial = await manager.getSnapshot("p", workspace, null, "ses_lazy");
-      assert.equal(initial.messages.length, 80, "opening the chat loads only the newest window");
+      assert.equal(initial.messages.length, 20, "opening the chat loads only the newest window");
       assert.equal(initial.hasOlderHistory, true, "older pages are announced as loadable on demand");
-      assert.equal(initial.messages[0]?.id, "msg_041");
+      assert.equal(initial.messages[0]?.id, "msg_101");
       assert.equal(initial.messages.at(-1)?.id, "msg_120");
 
       const beforeOlder = (await readFile(requests, "utf8")).trim().split(/\r?\n/).filter((line) => line.includes("/message?"));
       assert.equal(beforeOlder.length, 1, "initial snapshot makes one message request, not a full-history crawl");
       assert.match(beforeOlder[0]!, /[?&]order=desc(?:&|$)/);
-      assert.match(beforeOlder[0]!, /[?&]limit=80(?:&|$)/);
+      assert.match(beforeOlder[0]!, /[?&]limit=20(?:&|$)/);
       assert.doesNotMatch(beforeOlder[0]!, /cursor=/);
 
       const older = await manager.loadOlderHistory("p", workspace, null, "ses_lazy");
@@ -798,7 +798,7 @@ server.listen(0, "127.0.0.1", () => {
     });
     const allRequests = (await readFile(requests, "utf8")).trim().split(/\r?\n/).filter((line) => line.includes("/message?"));
     assert.ok(allRequests.length >= 2, "load-older issued a separate request");
-    assert.ok(allRequests.some((line) => /cursor=older%3A40/.test(line)), "older request uses the opaque cursor from the first page");
+    assert.ok(allRequests.some((line) => /cursor=older%3A100/.test(line)), "older request uses the opaque cursor from the first page");
   } finally {
     manager.shutdown();
     await new Promise((resolve) => setTimeout(resolve, 300));

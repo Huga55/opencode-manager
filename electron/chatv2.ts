@@ -106,8 +106,10 @@ const REPLAY_MAX_CHARS = 24_000;
 /** OpenCode sends an SSE heartbeat every ~15s; silence for this long means the stream is dead. */
 const SSE_STALL_TIMEOUT_MS = 45_000;
 /** Chat opens load only the newest window; older pages are fetched on demand. */
-const HISTORY_INITIAL_PAGE_SIZE = 80;
-const HISTORY_OLDER_PAGE_SIZE = 100;
+export const DEFAULT_HISTORY_INITIAL_PAGE_SIZE = 20;
+export const DEFAULT_HISTORY_OLDER_PAGE_SIZE = 100;
+export const MIN_HISTORY_PAGE_SIZE = 5;
+export const MAX_HISTORY_PAGE_SIZE = 200;
 
 function rawMessageTime(value: unknown): number {
   const time = asObj(asObj(value)?.time);
@@ -237,6 +239,9 @@ export class ChatV2Manager extends EventEmitter {
   private snapshotRequests = new Map<string, Promise<ChatV2Snapshot>>();
   private sandboxMemory = "";
   private sandboxCpus = 0;
+  /** Raw OpenCode message page sizes: newest page on chat open, page per "load older". */
+  private historyInitialPageSize = DEFAULT_HISTORY_INITIAL_PAGE_SIZE;
+  private historyOlderPageSize = DEFAULT_HISTORY_OLDER_PAGE_SIZE;
   /** Per-project overrides keyed by lower-cased workspace cwd; persist in host state. */
   private projectSandboxLimits = new Map<string, { memory: string; cpus: number }>();
   /** In-flight server starts, so two concurrent snapshots cannot spawn two servers (and two sandboxes). */
@@ -305,6 +310,14 @@ export class ChatV2Manager extends EventEmitter {
   setSandboxLimits(memory: string, cpus: number): void {
     this.sandboxMemory = memory.trim().toLowerCase();
     this.sandboxCpus = Math.max(0, Math.trunc(cpus));
+  }
+
+  setHistoryPageSizes(initial: number, older: number): void {
+    const clamp = (value: number, fallback: number) => Number.isFinite(value)
+      ? Math.min(MAX_HISTORY_PAGE_SIZE, Math.max(MIN_HISTORY_PAGE_SIZE, Math.trunc(value)))
+      : fallback;
+    this.historyInitialPageSize = clamp(initial, DEFAULT_HISTORY_INITIAL_PAGE_SIZE);
+    this.historyOlderPageSize = clamp(older, DEFAULT_HISTORY_OLDER_PAGE_SIZE);
   }
 
   /** Set/clear the per-project limits override (used when the sandbox is recreated). */
@@ -2143,7 +2156,8 @@ export class ChatV2Manager extends EventEmitter {
       const pageTimeoutMs = server.sandboxExe ? 90_000 : 30_000;
       const existingPaging = this.historyPaging.get(pagingKey);
       const query = new URLSearchParams();
-      query.set("limit", String(HISTORY_INITIAL_PAGE_SIZE));
+      const initialLimit = this.historyInitialPageSize;
+      query.set("limit", String(initialLimit));
       query.set("order", "desc");
       try {
         const { res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(sessionId)}/message?${query.toString()}`, { method: "GET", headers: this.authHeaders(server) }, pageTimeoutMs);
@@ -2162,7 +2176,7 @@ export class ChatV2Manager extends EventEmitter {
           }
           // OpenCode returns both cursor tokens even on the last page; following one yields an
           // empty page. A short page therefore means there is no older page left.
-          const next = rawMessages.length >= HISTORY_INITIAL_PAGE_SIZE ? str(asObj(body?.cursor)?.next) : undefined;
+          const next = rawMessages.length >= initialLimit ? str(asObj(body?.cursor)?.next) : undefined;
           let paging: HistoryPagingState;
           if (existingPaging?.loadedOlder) {
             // Keep the already advanced older-page cursor; the newest page may overlap pages we
@@ -2452,10 +2466,11 @@ export class ChatV2Manager extends EventEmitter {
       };
     }
     const pageTimeoutMs = server.sandboxExe ? 90_000 : 30_000;
+    const olderLimit = this.historyOlderPageSize;
     const query = new URLSearchParams();
-    query.set("limit", String(HISTORY_OLDER_PAGE_SIZE));
+    query.set("limit", String(olderLimit));
     query.set("cursor", cursor);
-    this.log(`loading older history sessionId=${sessionId} mode=${mode} limit=${HISTORY_OLDER_PAGE_SIZE}`);
+    this.log(`loading older history sessionId=${sessionId} mode=${mode} limit=${olderLimit}`);
     const { res, json, bodyText } = await this.apiFetch(
       server,
       `${server.url}/api/session/${encodeURIComponent(sessionId)}/message?${query.toString()}`,
@@ -2473,7 +2488,7 @@ export class ChatV2Manager extends EventEmitter {
       for (const part of mapped.parts) part.sessionId = sessionId;
       older.push(mapped);
     }
-    const nextCursor = rawItems.length >= HISTORY_OLDER_PAGE_SIZE ? str(asObj(body?.cursor)?.next) : undefined;
+    const nextCursor = rawItems.length >= olderLimit ? str(asObj(body?.cursor)?.next) : undefined;
     paging = {
       ...paging,
       olderCursor: nextCursor,

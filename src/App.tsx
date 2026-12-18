@@ -276,6 +276,9 @@ export default function App() {
   const [sandboxLimitsOpen, setSandboxLimitsOpen] = useState(false);
   const [sandboxMemoryDraft, setSandboxMemoryDraft] = useState("");
   const [sandboxCpusDraft, setSandboxCpusDraft] = useState("0");
+  const [historySettingsOpen, setHistorySettingsOpen] = useState(false);
+  const [historyInitialDraft, setHistoryInitialDraft] = useState("20");
+  const [historyOlderDraft, setHistoryOlderDraft] = useState("100");
   const [recreateSbxOpen, setRecreateSbxOpen] = useState(false);
   const [recreateMemoryDraft, setRecreateMemoryDraft] = useState("");
   const [recreateCpusDraft, setRecreateCpusDraft] = useState("0");
@@ -1704,6 +1707,22 @@ export default function App() {
     });
   };
 
+  const openHistorySettings = () => {
+    setHistoryInitialDraft(String(state?.historyInitialPageSize ?? 20));
+    setHistoryOlderDraft(String(state?.historyOlderPageSize ?? 100));
+    setHistorySettingsOpen(true);
+  };
+
+  const saveHistorySettings = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    await runAction(async () => {
+      await window.opencode.setHistoryPageSizes(Number(historyInitialDraft) || 20, Number(historyOlderDraft) || 100);
+      await refresh();
+      setHistorySettingsOpen(false);
+      setStatus(t("historySettingsSaved"));
+    });
+  };
+
   const openRecreateSbx = () => {
     if (!project) return;
     if (v2RunActive) {
@@ -2477,6 +2496,11 @@ export default function App() {
             <span>{t("keepSbxAliveList")}</span>
             <span className={`keep-alive-count${keepAliveProjects.length ? " active" : ""}`}>{keepAliveProjects.length}</span>
           </button>
+          <button className="keep-alive-link" onClick={openHistorySettings} title={t("historySettingsHint")}>
+            <ScrollText size={13} />
+            <span>{t("historySettings")}</span>
+            <span className="keep-alive-count">{state?.historyInitialPageSize ?? 20}/{state?.historyOlderPageSize ?? 100}</span>
+          </button>
           {!environment?.sandbox && <button className="sandbox-config" onClick={chooseSandboxExecutable} disabled={v2RunActive}>{t("selectSbxExecutable")}</button>}
           {!environment?.sandbox && environment?.sandboxDiagnostic && <details className="environment-details">
             <summary>{t("sbxCheckDetails")}</summary><pre>{localizeProbeDiagnostic(environment.sandboxDiagnostic, language)}</pre>
@@ -2609,7 +2633,7 @@ export default function App() {
             }
           }}
         >
-          {!v2Snapshot?.messages?.length && !sendingBubble ? (
+          {!v2Snapshot?.messages?.length && !sendingBubble && !v2Snapshot?.hasOlderHistory ? (
               <div className="chat-empty">
                 <div className="chat-empty-icon"><Terminal size={23} /></div>
                 <span className="eyebrow">{t("readyWhenYouAre")}</span>
@@ -2633,6 +2657,9 @@ export default function App() {
                     {loadingOlderHistory ? <LoaderCircle className="spin" size={13} /> : <ArrowUp size={13} />}
                     <span>{loadingOlderHistory ? t("loadingOlderMessages") : t("loadOlderMessages")}</span>
                   </button>
+                )}
+                {!v2Snapshot?.messages?.length && v2Snapshot?.hasOlderHistory && (
+                  <p className="load-older-empty">{t("olderHistoryOnly")}</p>
                 )}
                 {v2Sections.map((section) => (
                   <section key={section.key} className="v2-day">
@@ -3240,6 +3267,38 @@ export default function App() {
             />
             <div className="name-dialog-actions">
               <button type="button" className="secondary-button" onClick={() => setSandboxLimitsOpen(false)}>{t("cancel")}</button>
+              <button type="submit" className="primary-button"><Save size={13} /> {t("save")}</button>
+            </div>
+          </form>
+        </div>
+      )}
+      {historySettingsOpen && (
+        <div className="name-dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setHistorySettingsOpen(false); }}>
+          <form className="name-dialog" role="dialog" aria-modal="true" aria-labelledby="history-settings-title" onSubmit={(event) => void saveHistorySettings(event)}>
+            <h2 id="history-settings-title">{t("historySettingsTitle")}</h2>
+            <p>{t("historySettingsDialogHint")}</p>
+            <label htmlFor="history-initial-input">{t("historyInitialPageSize")}</label>
+            <input
+              id="history-initial-input"
+              type="number"
+              min={5}
+              max={200}
+              value={historyInitialDraft}
+              autoFocus
+              onChange={(event) => setHistoryInitialDraft(event.target.value)}
+            />
+            <label htmlFor="history-older-input">{t("historyOlderPageSize")}</label>
+            <input
+              id="history-older-input"
+              type="number"
+              min={5}
+              max={200}
+              value={historyOlderDraft}
+              onChange={(event) => setHistoryOlderDraft(event.target.value)}
+            />
+            <p className="name-dialog-hint">{t("historySettingsHint")}</p>
+            <div className="name-dialog-actions">
+              <button type="button" className="secondary-button" onClick={() => setHistorySettingsOpen(false)}>{t("cancel")}</button>
               <button type="submit" className="primary-button"><Save size={13} /> {t("save")}</button>
             </div>
           </form>

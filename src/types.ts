@@ -53,6 +53,8 @@ export type AppState = {
   sandboxPath: string;
   sandboxMemory?: string;
   sandboxCpus?: number;
+  historyInitialPageSize?: number;
+  historyOlderPageSize?: number;
   gitBashInstalled: boolean;
   version: string;
 };
@@ -244,6 +246,7 @@ export type OpenCodeBridge = {
   setWorkspace: (path: string) => Promise<string>;
   setSandbox: (sandbox: boolean) => Promise<void>;
   setSandboxLimits: (memory: string, cpus: number) => Promise<void>;
+  setHistoryPageSizes: (initial: number, older: number) => Promise<void>;
   recreateProjectSandbox: (project: string, memory: string, cpus: number) => Promise<void>;
   createProject: (name: string) => Promise<Project>;
   openProject: (name: string) => Promise<Project>;
