@@ -3,7 +3,7 @@ import { autoUpdater } from "electron-updater";
 import { spawn, type ChildProcess } from "node:child_process";
 import { constants, createReadStream, existsSync } from "node:fs";
 import { Readable } from "node:stream";
-import { copyFile, cp, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { copyFile, cp, lstat, mkdir, readFile, readdir, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SyncStatus } from "./sync";
@@ -708,21 +708,32 @@ ipcMain.handle("file:write", async (_event, projectName: string, relative: strin
   await writeFile(location, content, "utf8");
 });
 
+async function deleteEntryRecursive(target: string): Promise<void> {
+  const info = await lstat(target);
+  if (!info.isDirectory()) {
+    await unlink(target);
+    return;
+  }
+  const children = await readdir(target);
+  for (const child of children) {
+    await deleteEntryRecursive(path.join(target, child));
+  }
+  await rmdir(target);
+}
+
 ipcMain.handle("file:delete", async (_event, projectName: string, relative: string) => {
   const state = await loadState();
   const root = projectPath(state.workspacePath, projectName);
   const location = safeFilePath(root, relative);
-  const [rootRealPath, parentRealPath, info] = await Promise.all([
+  const [rootRealPath, parentRealPath] = await Promise.all([
     realpath(root),
     realpath(path.dirname(location)),
-    lstat(location),
   ]);
   const parentRelative = path.relative(rootRealPath, parentRealPath);
   if (parentRelative === ".." || parentRelative.startsWith(`..${path.sep}`) || path.isAbsolute(parentRelative)) {
     throw new Error("File path is outside the project.");
   }
-  if (!info.isFile()) throw new Error("This item is not a file.");
-  await unlink(location);
+  await deleteEntryRecursive(path.join(parentRealPath, path.basename(location)));
 });
 
 ipcMain.handle("file:transfer", async (_event, projectName: string, source: string, destinationDirectory: string, move: boolean) => {

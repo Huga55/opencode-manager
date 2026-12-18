@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import {
   ArrowDown,
@@ -6,6 +6,7 @@ import {
   ArrowUp,
   Bell,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   ClipboardPaste,
   Copy,
@@ -44,7 +45,7 @@ import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate
 import { applyV2Event, mergeV2Snapshot, v2Key as chatV2Key } from "./chatV2Store";
 import { buildV2Sections, formatDurationMs } from "./chatV2Feed";
 import { mergeSessionUpdatedAt, sortSessionsByActivity } from "./sessionOrder";
-import { directoryCacheEntriesForProject, directoryCacheKey } from "./directoryCache";
+import { directoryCacheEntriesForProject, directoryCacheEntry, directoryCacheKey } from "./directoryCache";
 import { findFileSearchMatches, stepFileSearchMatch } from "./fileSearch";
 import { sortFileEntries } from "./fileSort";
 import { V2ActivityBlock, V2FeedMessage, V2SubagentCard } from "./chatV2View";
@@ -71,7 +72,9 @@ const MEDIA_EXTENSIONS: Record<string, MediaKind> = {
 function mediaKind(fileName: string): MediaKind | null {
   return MEDIA_EXTENSIONS[fileName.split(".").pop()?.toLowerCase() ?? ""] ?? null;
 }
-type DeleteDialog = { kind: "session"; sessionId: string; name: string } | { kind: "file"; path: string };
+type DeleteDialog =
+  | { kind: "session"; sessionId: string; name: string }
+  | { kind: "file"; path: string; name: string; directory: boolean };
 const UNREAD_SESSIONS_STORAGE_KEY = "opencode-manager-unread-sessions";
 const FILES_PANEL_WIDTH_STORAGE_KEY = "opencode-manager-files-panel-width";
 const FILES_PANEL_MIN_WIDTH = 240;
@@ -282,6 +285,7 @@ export default function App() {
   const fileEditorMirrorContent = useRef<HTMLPreElement>(null);
   const fileSearchInput = useRef<HTMLInputElement>(null);
   const activeFileSearchMark = useRef<HTMLElement | null>(null);
+  const fileRenameInput = useRef<HTMLInputElement>(null);
   const project = state?.projects.find((item) => item.name === selectedProject) ?? null;
   const session = activeSession(project);
   const v2Key = project && session ? `${project.name}::${session.id}` : "";
@@ -299,6 +303,21 @@ export default function App() {
       .map((entry) => ({ projectName: item.name, session: entry }))),
     [state?.projects],
   );
+  const mediaPhotos = useMemo(() => {
+    if (!openMedia || openMedia.kind !== "image" || !project) return [];
+    const slash = openMedia.path.lastIndexOf("/");
+    const directory = slash >= 0 ? openMedia.path.slice(0, slash) : "";
+    const source = directory
+      ? directoryEntries[directoryCacheKey(project.name, directory)]
+      : project.files;
+    const photos = (source ?? []).filter((entry) => !entry.directory && mediaKind(entry.name) === "image");
+    if (photos.some((entry) => entry.path === openMedia.path)) return photos;
+    const fallbackName = slash >= 0 ? openMedia.path.slice(slash + 1) : openMedia.path;
+    return [{ name: fallbackName, path: openMedia.path, directory: false }, ...photos];
+  }, [openMedia, directoryEntries, project]);
+  const mediaPhotoIndex = openMedia?.kind === "image"
+    ? mediaPhotos.findIndex((entry) => entry.path === openMedia.path)
+    : -1;
   const toggleV2Activity = useCallback((key: string) => {
     setExpandedV2Activities((current) => {
       const next = new Set(current);
@@ -653,6 +672,34 @@ export default function App() {
     window.addEventListener("resize", handleResize);
     return () => window.removeEventListener("resize", handleResize);
   }, []);
+
+  useLayoutEffect(() => {
+    if (!fileRename) return;
+    const input = fileRenameInput.current;
+    if (!input) return;
+    input.focus();
+    const dot = fileRename.name.lastIndexOf(".");
+    const selectionEnd = !fileRename.directory && dot > 0 ? dot : fileRename.name.length;
+    input.setSelectionRange(0, selectionEnd);
+  }, [fileRename]);
+
+  useEffect(() => {
+    if (!openMedia || openMedia.kind !== "image" || !project || mediaPhotos.length < 2 || mediaPhotoIndex < 0) return;
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      event.preventDefault();
+      const delta = event.key === "ArrowRight" ? 1 : -1;
+      const next = mediaPhotos[(mediaPhotoIndex + delta + mediaPhotos.length) % mediaPhotos.length];
+      setOpenMedia({
+        path: next.path,
+        kind: "image",
+        url: `ocfile://media?project=${encodeURIComponent(project.name)}&path=${encodeURIComponent(next.path)}`,
+      });
+    };
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [openMedia, mediaPhotos, mediaPhotoIndex, project]);
 
   useEffect(() => {
     window.localStorage.setItem(UNREAD_SESSIONS_STORAGE_KEY, JSON.stringify([...unreadSessions]));
@@ -1407,6 +1454,16 @@ export default function App() {
     });
   };
 
+  const stepOpenMediaPhoto = (delta: number) => {
+    if (!project || !openMedia || openMedia.kind !== "image" || mediaPhotos.length < 2 || mediaPhotoIndex < 0) return;
+    const next = mediaPhotos[(mediaPhotoIndex + delta + mediaPhotos.length) % mediaPhotos.length];
+    setOpenMedia({
+      path: next.path,
+      kind: "image",
+      url: `ocfile://media?project=${encodeURIComponent(project.name)}&path=${encodeURIComponent(next.path)}`,
+    });
+  };
+
   const toggleDirectory = async (entry: FileEntry) => {
     if (!project || !entry.directory) return;
     const key = directoryCacheKey(project.name, entry.path);
@@ -1471,12 +1528,28 @@ export default function App() {
 
   const deleteFile = async (relativePath: string) => {
     if (!project) return;
+    const projectName = project.name;
     setDeleteDialog(null);
     await runAction(async () => {
-      await window.opencode.deleteFile(project.name, relativePath);
-      setOpenFile(null);
+      await window.opencode.deleteFile(projectName, relativePath);
+      const isInsideDeleted = (candidatePath: string) => candidatePath === relativePath || candidatePath.startsWith(`${relativePath}/`);
+      setOpenFile((current) => current && isInsideDeleted(current.path) ? null : current);
+      setOpenMedia((current) => current && isInsideDeleted(current.path) ? null : current);
+      setFileClipboard((current) => current && current.project === projectName && isInsideDeleted(current.path) ? null : current);
+      const isDeletedDirectoryKey = (key: string) => {
+        const entry = directoryCacheEntry(key);
+        return entry?.projectName === projectName && isInsideDeleted(entry.directory);
+      };
       setDirectoryEntries((current) => Object.fromEntries(
-        Object.entries(current).map(([key, entries]) => [key, entries.filter((entry) => entry.path !== relativePath)]),
+        Object.entries(current)
+          .filter(([key]) => !isDeletedDirectoryKey(key))
+          .map(([key, entries]) => [key, entries.filter((entry) => !isInsideDeleted(entry.path))]),
+      ));
+      setExpandedDirectories((current) => Object.fromEntries(
+        Object.entries(current).filter(([key]) => !isDeletedDirectoryKey(key)),
+      ));
+      setLoadingDirectories((current) => Object.fromEntries(
+        Object.entries(current).filter(([key]) => !isDeletedDirectoryKey(key)),
       ));
       await refresh();
     });
@@ -1705,11 +1778,13 @@ export default function App() {
         }}
       >
         <div className="name-dialog-icon danger-dialog-icon"><Trash2 size={19} /></div>
-        <h2 id="delete-dialog-title">{t(deleteDialog.kind === "session" ? "confirmDeleteSessionTitle" : "confirmDeleteFileTitle")}</h2>
+        <h2 id="delete-dialog-title">{t(deleteDialog.kind === "session"
+          ? "confirmDeleteSessionTitle"
+          : deleteDialog.directory ? "confirmDeleteFolderTitle" : "confirmDeleteFileTitle")}</h2>
         <p id="delete-dialog-description">
           {deleteDialog.kind === "session"
             ? t("confirmDeleteSessionDescription", { name: deleteDialog.name })
-            : t("confirmDeleteFileDescription", { file: deleteDialog.path, project: project.name })}
+            : t(deleteDialog.directory ? "confirmDeleteFolderDescription" : "confirmDeleteFileDescription", { file: deleteDialog.path, project: project.name })}
         </p>
         <div className="name-dialog-actions">
           <button type="button" className="secondary-button" onClick={() => setDeleteDialog(null)}>{t("cancel")}</button>
@@ -2180,7 +2255,7 @@ export default function App() {
               directory: entry.directory ? entry.path : entry.path.split("/").slice(0, -1).join("/"),
             });
           }}
-          className={`file-row ${entry.directory ? "file-directory" : ""} ${openFile?.path === entry.path || openMedia?.path === entry.path ? "selected" : ""} ${dropTargetDirectory === entry.path ? "drop-target" : ""}`}
+          className={`file-row ${entry.directory ? "file-directory" : ""} ${openFile?.path === entry.path || openMedia?.path === entry.path ? "selected" : ""} ${dropTargetDirectory === entry.path ? "drop-target" : ""} ${fileClipboard?.mode === "cut" && fileClipboard.project === project.name && fileClipboard.path === entry.path ? "file-cut" : ""}`}
         >
           {entry.directory
             ? isLoading
@@ -2895,7 +2970,12 @@ export default function App() {
                   className="delete-file-button"
                   title={t("deleteFile")}
                   aria-label={t("deleteFile")}
-                  onClick={() => setDeleteDialog({ kind: "file", path: openFile.path })}
+                  onClick={() => setDeleteDialog({
+                    kind: "file",
+                    path: openFile.path,
+                    name: openFile.path.split("/").pop() ?? openFile.path,
+                    directory: false,
+                  })}
                 >
                   <Trash2 size={14} /> {t("delete")}
                 </button>
@@ -2995,6 +3075,25 @@ export default function App() {
               {openMedia.kind === "video" && <video src={openMedia.url} controls playsInline />}
               {openMedia.kind === "audio" && <audio src={openMedia.url} controls />}
             </div>
+            {openMedia.kind === "image" && mediaPhotos.length > 1 && mediaPhotoIndex >= 0 && (
+              <>
+                <button
+                  type="button"
+                  className="media-nav media-nav-prev"
+                  onClick={() => stepOpenMediaPhoto(-1)}
+                  title={t("previousPhoto")}
+                  aria-label={t("previousPhoto")}
+                ><ChevronLeft size={24} /></button>
+                <button
+                  type="button"
+                  className="media-nav media-nav-next"
+                  onClick={() => stepOpenMediaPhoto(1)}
+                  title={t("nextPhoto")}
+                  aria-label={t("nextPhoto")}
+                ><ChevronRight size={24} /></button>
+                <span className="media-counter">{mediaPhotoIndex + 1} / {mediaPhotos.length}</span>
+              </>
+            )}
           </section>
         </div>
       )}
@@ -3147,13 +3246,11 @@ export default function App() {
               setFileClipboard({ mode: "cut", project: project.name, path: fileContext.entry!.path });
               setFileContext(null);
             }}>{t("cutFile")}</button>
-            {!fileContext.entry.directory && (
-              <button type="button" className="danger" onClick={() => {
-                const path = fileContext.entry!.path;
-                setFileContext(null);
-                setDeleteDialog({ kind: "file", path });
-              }}>{t("delete")}</button>
-            )}
+            <button type="button" className="danger" onClick={() => {
+              const entry = fileContext.entry!;
+              setFileContext(null);
+              setDeleteDialog({ kind: "file", path: entry.path, name: entry.name, directory: entry.directory });
+            }}>{t("delete")}</button>
           </>}
         </div>
       )}
@@ -3167,6 +3264,7 @@ export default function App() {
             <p>{fileRename.path}</p>
             <label htmlFor="rename-file-input">{t("fileName")}</label>
             <input
+              ref={fileRenameInput}
               id="rename-file-input"
               value={fileRenameDraft}
               maxLength={255}
