@@ -588,6 +588,32 @@ test("an active subagent keeps the server busy and stopping it clears the runnin
   );
 });
 
+test("an unexpectedly stopped server fails in-flight sessions and cancels subagents", () => {
+  const events: ChatV2Event[] = [];
+  let clock = 1_800;
+  const adapter = new V2EventAdapter({ emit: (event) => events.push(event), now: () => ++clock });
+  const send = (type: string, data: Record<string, unknown>) =>
+    adapter.handleRaw(PROJECT, { id: `evt_srv_${events.length}_${type}`, type, data: { sessionID: SESSION, ...data } });
+  send("session.execution.started", {});
+  send("session.step.started", { assistantMessageID: "msg_srv" });
+  send("session.text.started", { assistantMessageID: "msg_srv", ordinal: 0 });
+  send("session.text.delta", { assistantMessageID: "msg_srv", ordinal: 0, delta: "partial" });
+  const child = "ses_child_srv";
+  adapter.registerSubagent(PROJECT, SESSION, child, { status: "running" });
+  adapter.setStatus(PROJECT, "ses_done", "completed");
+
+  const ids = new Set([SESSION, child, "ses_done"]);
+  adapter.markSubagentsStopped(PROJECT, ids);
+  adapter.markServerStopped(PROJECT, ids, "OpenCode server stopped unexpectedly (code 1): agent exited with code 137");
+
+  const state = adapter.stateSnapshot(PROJECT, SESSION);
+  assert.equal(state.status, "failed");
+  assert.match(state.error ?? "", /code 137/);
+  assert.equal(state.subagents?.[0]?.status, "cancelled");
+  assert.equal(adapter.sessionMessages(SESSION).find((message) => message.id === "msg_srv")?.status, "error");
+  assert.equal(adapter.stateSnapshot(PROJECT, "ses_done").status, "completed", "finished sessions stay finished");
+});
+
 test("a failed child execution clears the active subagent flag", () => {
   const events: ChatV2Event[] = [];
   let now = 1_500;

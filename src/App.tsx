@@ -489,8 +489,13 @@ export default function App() {
   useEffect(() => {
     const key = project && session ? chatV2Key(project.name, session.id) : "";
     if (!key || !project || !session) return;
+    const runtimeKey = `${project.name}::${sandbox ? "sandbox" : "local"}`;
     const refresh = () => {
       if (document.visibilityState !== "visible") return;
+      // Background focus refresh must not cold-start a sandbox/server that already stopped
+      // (e.g. after a crash or idle stop); opening the session or sending a prompt can wake it.
+      const runtimeState = v2Runtime[runtimeKey]?.state;
+      if (runtimeState && runtimeState !== "running") return;
       const now = Date.now();
       if (now - (v2SnapshotFetchedAt.current[key] ?? 0) < 10_000) return;
       v2SnapshotFetchedAt.current[key] = now;
@@ -508,7 +513,7 @@ export default function App() {
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [project?.name, session?.id, sandbox]);
+  }, [project?.name, session?.id, sandbox, v2Runtime]);
   const diagnosticSuffix = (value?: string) => value ? `\n${localizeProbeDiagnostic(value, language)}` : "";
   const markSessionRead = useCallback((projectName: string, sessionId: string) => {
     const key = sessionReadKey(projectName, sessionId);

@@ -1140,12 +1140,24 @@ export class ChatV2Manager extends EventEmitter {
       };
       child.stdout.on("data", onData);
       child.stderr.on("data", onData);
+      const formatRecentExit = (lines: string[]) => lines
+        .map((line) => line
+          .replace(/\u001b\[[0-9;]*[A-Za-z]/g, "")
+          .replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, "")
+          .replace(/[\u0000-\u001f]/g, " ")
+          .trim())
+        .filter(Boolean)
+        .join(" | ")
+        .slice(0, 300);
       child.on("error", (error) => {
         if (handle.child !== child) return;
         stopStartupTimers();
         const err = error instanceof Error ? error : new Error(String(error));
         if (!resolvedUrl) failReady(new Error(`Failed to start OpenCode serve (${mode}, cwd=${cwd}): ${this.errMsg(err)}`));
-        this.cleanupIfCurrent(key, handle);
+        const failureReason = resolvedUrl && readySettled
+          ? `OpenCode server process error (${mode}): ${this.errMsg(err)}`
+          : undefined;
+        this.cleanupIfCurrent(key, handle, failureReason);
       });
       child.on("close", (code, signal) => {
         if (handle.child !== child) return;
@@ -1159,19 +1171,23 @@ export class ChatV2Manager extends EventEmitter {
           const tail = recent.length ? ` Recent output: ${recent.slice(-8).join(" | ")}` : "";
           failReady(new Error(`OpenCode serve exited before becoming ready (${mode}, code ${code ?? "unknown"}, signal ${signal ?? "unknown"}, cwd=${cwd}).${tail} Check that 'opencode serve' works in this project.`));
         }
-        this.cleanupIfCurrent(key, handle);
+        const recentExit = formatRecentExit(recent.slice(-2));
+        const failureReason = resolvedUrl && readySettled
+          ? `OpenCode server stopped unexpectedly (${mode}, code ${code ?? "null"}${signal ? `, signal ${signal}` : ""})${recentExit ? `: ${recentExit}` : ""}`
+          : undefined;
+        this.cleanupIfCurrent(key, handle, failureReason);
       });
     };
     attachChild(child, initialLimits);
     return handle;
   }
 
-  private cleanupIfCurrent(key: string, handle: ServerHandle) {
+  private cleanupIfCurrent(key: string, handle: ServerHandle, failureReason?: string) {
     // A killed/restarted child fires `close` later; it must not tear down the replacement server.
-    if (this.servers.get(key) === handle) this.cleanupServer(key);
+    if (this.servers.get(key) === handle) this.cleanupServer(key, failureReason);
   }
 
-  private cleanupServer(key: string) {
+  private cleanupServer(key: string, failureReason?: string) {
     const server = this.servers.get(key);
     if (!server) return;
     this.servers.delete(key);
@@ -1190,6 +1206,7 @@ export class ChatV2Manager extends EventEmitter {
     }
     // If the server died while a background subagent was active, its child process died with it.
     this.adapter.markSubagentsStopped(server.projectName, server.sessions);
+    if (failureReason) this.adapter.markServerStopped(server.projectName, server.sessions, failureReason);
     try { server.sseAbort?.abort(); } catch { /* */ }
     if (process.platform !== "win32" && server.child.pid) {
       // Kill the whole process group (shell + `opencode serve`) so no server is orphaned.

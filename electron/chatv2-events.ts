@@ -450,6 +450,28 @@ export class V2EventAdapter {
     }
   }
 
+  /**
+   * The server process/sandbox exited unexpectedly while sessions were in flight. Fail root
+   * sessions (and finish streaming messages) so the UI stops spinning and shows the real reason;
+   * active subagents are already handled by `markSubagentsStopped`.
+   */
+  markServerStopped(projectName: string, sessionIds: Iterable<string>, reason: string): void {
+    for (const sessionId of new Set(sessionIds)) {
+      if (this.subagents.has(this.sessionKey(projectName, sessionId))) continue;
+      const state = this.state(projectName, sessionId);
+      const inFlight = state.status === "running" || state.status === "starting" || state.status === "waiting"
+        || state.status === "needs-input" || state.status === "stale";
+      if (!inFlight) continue;
+      this.executing.delete(this.sessionKey(projectName, sessionId));
+      this.finishTurn(projectName, sessionId, "failed");
+      for (const permission of state.pendingPermissions) {
+        this.emit({ type: "permission-resolved", projectName, sessionId, requestId: permission.id });
+      }
+      state.pendingPermissions = [];
+      this.setStatus(projectName, sessionId, "failed", reason);
+    }
+  }
+
   /** Re-read a child session's state after an HTTP snapshot and propagate it to its parent. */
   noteSessionState(projectName: string, sessionId: string): void {
     this.syncSubagentStatus(projectName, sessionId);
