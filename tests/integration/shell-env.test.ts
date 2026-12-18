@@ -541,3 +541,41 @@ exit 0
     await rm(root, { recursive: true, force: true }).catch(() => undefined);
   }
 });
+
+test("a large sandbox HTTP response survives chunked UTF-8 transfer intact", { skip, timeout: 60_000 }, async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "chatv2-sbx-large-"));
+  const workspace = path.join(root, "workspace");
+  const bodyPath = path.join(root, "body.json");
+  const body = JSON.stringify({ data: [{ text: "привет ".repeat(400_000) }] });
+  await mkdir(workspace, { recursive: true });
+  await writeFile(bodyPath, body, "utf8");
+
+  const fakeSbx = path.join(root, "sbx-fake");
+  await writeFile(fakeSbx, `#!/usr/bin/env bash
+if [ "$1" = "exec" ]; then
+  printf '\\n__CHATV2_HTTP_BEGIN__\\n'
+  printf 'HTTP/1.1 200 OK\\r\\ncontent-type: application/json\\r\\n\\r\\n'
+  cat ${JSON.stringify(bodyPath)}
+  printf '\\n__CHATV2_HTTP_END__\\n'
+  exit 0
+fi
+exit 0
+`, "utf8");
+  await chmod(fakeSbx, 0o755);
+
+  const manager = new ChatV2Manager({ gitBashPath: BASH });
+  try {
+    const fetchViaSandbox = (manager as unknown as {
+      fetchViaSandbox: (server: unknown, url: string, init: undefined, timeoutMs: number) => Promise<{ res: Response; bodyText: string; json: unknown }>;
+    }).fetchViaSandbox.bind(manager);
+    const handle = { key: "sandbox::p", projectName: "p", cwd: workspace, sandboxExe: fakeSbx, sandboxName: "sandbox-test", url: "http://127.0.0.1:1" };
+    const result = await fetchViaSandbox(handle, "http://127.0.0.1:1/api/session/ses_large/message", undefined, 30_000);
+    assert.equal(result.res.status, 200);
+    assert.equal(result.bodyText.trimEnd(), body, "multi-MB UTF-8 payload must not be truncated or corrupted");
+    assert.deepEqual(result.json, JSON.parse(body));
+  } finally {
+    manager.shutdown();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
+});

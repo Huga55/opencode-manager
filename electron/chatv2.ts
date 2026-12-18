@@ -836,6 +836,7 @@ export class ChatV2Manager extends EventEmitter {
     const command = this.sandboxExecCommand(server, inner, body !== undefined);
     const safeCmd = command.replace(/(Authorization:\s*Basic\s+)[A-Za-z0-9+/=]+/gi, "$1[redacted]");
     this.log(`sandbox http ${method} ${url} cmd=${safeCmd}`);
+    const startedAt = Date.now();
     const launch = await this.shellEnv.launch(command, true);
     const posix = process.platform !== "win32";
     const output = await new Promise<string>((resolve, reject) => {
@@ -851,23 +852,36 @@ export class ChatV2Manager extends EventEmitter {
         child.stdin.write(body);
         child.stdin.end();
       }
-      let buf = "";
-      let err = "";
+      const outChunks: Buffer[] = [];
+      const errChunks: Buffer[] = [];
+      let outBytes = 0;
+      const outText = () => Buffer.concat(outChunks).toString("utf8");
+      const errText = () => Buffer.concat(errChunks).toString("utf8");
       const timer = setTimeout(() => {
         this.killChildTree(child, posix);
+        const err = errText();
+        const buf = Buffer.concat(outChunks, Math.min(outBytes, 4096)).toString("utf8");
         const detail = [err.trim() ? `stderr=${err.trim().slice(0, 400)}` : "", buf.trim() ? `stdout=${buf.trim().slice(0, 400)}` : ""].filter(Boolean).join(" | ");
         reject(new Error(`timeout after ${timeoutMs}ms${detail ? ` (${detail})` : ""}`));
       }, timeoutMs);
-      child.stdout.on("data", (chunk: Buffer) => { buf += chunk.toString(); });
-      child.stderr.on("data", (chunk: Buffer) => { err += chunk.toString(); });
+      // Accumulate Buffers instead of concatenating decoded chunks: large session-history pages
+      // (tens of MB) must neither go quadratic nor split UTF-8 characters at chunk boundaries.
+      child.stdout.on("data", (chunk: Buffer) => { outChunks.push(chunk); outBytes += chunk.length; });
+      child.stderr.on("data", (chunk: Buffer) => { errChunks.push(chunk); });
       child.once("error", (error) => { clearTimeout(timer); reject(error); });
       child.once("close", (code) => {
         clearTimeout(timer);
+        const buf = outText();
+        const err = errText();
         if (code === 0 || buf.includes("\r\n\r\n") || buf.includes("\n\n")) resolve(buf);
         else reject(new Error(err.trim() || buf.trim() || `sandbox curl exited with code ${code ?? "unknown"}`));
       });
     });
 
+    const elapsedMs = Date.now() - startedAt;
+    if (elapsedMs > 5_000 || output.length > 1_000_000) {
+      this.log(`sandbox http slow response ${method} ${url} ms=${elapsedMs} chars=${output.length}`);
+    }
     const begin = "__CHATV2_HTTP_BEGIN__";
     const end = "__CHATV2_HTTP_END__";
     const beginAt = output.indexOf(begin);
@@ -1991,13 +2005,17 @@ export class ChatV2Manager extends EventEmitter {
       let guard = 0;
       let historyOk = false;
       let historyComplete = true;
+      // Long sessions (hundreds of messages with tool output) produce multi-megabyte JSON pages;
+      // OpenCode can take seconds just to serialize one page, and `sbx exec` adds transfer time.
+      // The old 15s cap timed out every snapshot, leaving the chat stuck on stale cache.
+      const pageTimeoutMs = server.sandboxExe ? 90_000 : 30_000;
       while (guard++ < 20) {
         const query = new URLSearchParams();
         query.set("limit", "200");
         if (!cursor) query.set("order", "asc");
         if (cursor) query.set("cursor", cursor);
         try {
-          const { res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(sessionId)}/message?${query.toString()}`, { method: "GET", headers: this.authHeaders(server) }, 15000);
+          const { res, json } = await this.apiFetch(server, `${server.url}/api/session/${encodeURIComponent(sessionId)}/message?${query.toString()}`, { method: "GET", headers: this.authHeaders(server) }, pageTimeoutMs);
           if (!res.ok) { historyComplete = false; this.log(`snapshot messages page failed status=${res.status} sessionId=${sessionId}`); break; }
           historyOk = true;
           const body = asObj(json);
