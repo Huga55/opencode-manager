@@ -192,6 +192,11 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .view-switch button:hover { color: #c9cdd4; }
 .view-switch button.selected { color: #dce5ce; background: #272d20; }
 .toolbar-controls { display: flex; align-items: center; gap: 9px; }
+.toolbar-more { position: relative; display: flex; align-items: center; }
+.toolbar-more-menu { position: absolute; z-index: 40; top: calc(100% + 6px); right: 0; min-width: 230px; padding: 5px; border: 1px solid #34383f; border-radius: 9px; background: #15181d; box-shadow: 0 18px 42px #000b; }
+.toolbar-more-menu button { display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 10px; border: 0; border-radius: 6px; color: var(--text-soft); background: transparent; font-size: var(--fs-sm); text-align: left; white-space: nowrap; cursor: pointer; }
+.toolbar-more-menu button:hover, .toolbar-more-menu button:focus-visible { color: var(--text); background: #222b1b; outline: none; }
+.toolbar-more-menu button svg { flex: 0 0 auto; color: var(--accent); }
 .project-alive-indicator { display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; border: 1px solid #3d4b30; border-radius: 6px; color: #c7e69a; background: #1a2016; font-family: var(--mono); font-size: var(--fs-micro); letter-spacing: .25px; white-space: nowrap; }
 .project-alive-indicator svg { flex: 0 0 auto; color: var(--accent); }
 .execution-indicator { display: inline-flex; align-items: center; gap: 6px; padding: 6px 9px; border: 1px solid #373b43; border-radius: 6px; color: var(--subtle); background: #15181c; font-family: var(--mono); font-size: var(--fs-micro); letter-spacing: .25px; white-space: nowrap; }

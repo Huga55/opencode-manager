@@ -23,6 +23,7 @@ import {
   MessageSquarePlus,
   MessageSquareText,
   Mic,
+  MoreHorizontal,
   Paperclip,
   Pencil,
   Pin,
@@ -279,6 +280,8 @@ export default function App() {
   const [historySettingsOpen, setHistorySettingsOpen] = useState(false);
   const [historyInitialDraft, setHistoryInitialDraft] = useState("20");
   const [historyOlderDraft, setHistoryOlderDraft] = useState("100");
+  const [toolbarMenuOpen, setToolbarMenuOpen] = useState(false);
+  const toolbarMenuRef = useRef<HTMLDivElement>(null);
   const [recreateSbxOpen, setRecreateSbxOpen] = useState(false);
   const [recreateMemoryDraft, setRecreateMemoryDraft] = useState("");
   const [recreateCpusDraft, setRecreateCpusDraft] = useState("0");
@@ -730,6 +733,22 @@ export default function App() {
     window.addEventListener("mousedown", close);
     return () => window.removeEventListener("mousedown", close);
   }, [fileContext]);
+
+  useEffect(() => {
+    if (!toolbarMenuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (!toolbarMenuRef.current?.contains(event.target as Node)) setToolbarMenuOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setToolbarMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [toolbarMenuOpen]);
 
   useEffect(() => {
     const handleFocus = () => {
@@ -2611,9 +2630,36 @@ export default function App() {
               />
               <button className="icon-button" title={t("newSession")} onClick={newSession}><MessageSquarePlus size={16} /></button>
             </>}
-            <button className="icon-button" title={t("runtimeInfo")} onClick={() => void openSbxInfo()}><Info size={15} /></button>
-            <button className="icon-button" title={t("logs")} onClick={() => setLogsOpen(true)}><ScrollText size={15} /></button>
-            <button className="icon-button" title={t("checkOpenCodeAndSbx")} onClick={checkEnvironment}><RefreshCw size={15} /></button>
+            <div className="toolbar-more" ref={toolbarMenuRef}>
+              <button
+                type="button"
+                className={`icon-button ${toolbarMenuOpen ? "active" : ""}`}
+                title={t("moreActions")}
+                aria-label={t("moreActions")}
+                aria-haspopup="menu"
+                aria-expanded={toolbarMenuOpen}
+                onClick={() => setToolbarMenuOpen((open) => !open)}
+              ><MoreHorizontal size={17} /></button>
+              {toolbarMenuOpen && (
+                <div className="toolbar-more-menu" role="menu">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => { setToolbarMenuOpen(false); void openSbxInfo(); }}
+                  ><Info size={15} /><span>{t("runtimeInfo")}</span></button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => { setToolbarMenuOpen(false); setLogsOpen(true); }}
+                  ><ScrollText size={15} /><span>{t("logs")}</span></button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => { setToolbarMenuOpen(false); void checkEnvironment(); }}
+                  ><RefreshCw size={15} /><span>{t("checkOpenCodeAndSbx")}</span></button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
         {view === "chat" ? <div
