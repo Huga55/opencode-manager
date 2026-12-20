@@ -1335,7 +1335,7 @@ export default function App() {
     }
   };
 
-  const send = async () => {
+  const send = async (delivery?: "steer" | "queue") => {
     const prompt = draft;
     const command = prompt.trim().toLowerCase();
     // TUI-style commands that make sense without a PTY (OpenCode itself is not sent these).
@@ -1369,7 +1369,7 @@ export default function App() {
     setSendingDraft({ key: v2Key, text: prompt });
     try {
       // Live events stream in over SSE; don't snapshot mid-run and overwrite streamed content.
-      await window.opencode.v2SendPrompt(project.name, session.id, prompt, sandbox);
+      await window.opencode.v2SendPrompt(project.name, session.id, prompt, sandbox, delivery);
     } catch (reason) {
       setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language));
       // Keep the user's text: the optimistic row was removed, so nothing was sent.
@@ -3283,7 +3283,7 @@ export default function App() {
                 if (event.key === "Escape" && v2RunActive) void stop();
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
-                  void send();
+                  void send(v2RunActive ? "steer" : undefined);
                 }
               }}
               onPaste={(event) => {
@@ -3320,10 +3320,22 @@ export default function App() {
                 <button type="button" className="icon-button" title={t("voiceInput")} onClick={startVoiceTyping}>
                   <Mic size={15} />
                 </button>
+                {v2RunActive && (
+                  <button
+                    type="button"
+                    className="icon-button steer-button"
+                    title={t("steerPrompt")}
+                    aria-label={t("steerPrompt")}
+                    disabled={v2Busy || !draft.trim()}
+                    onClick={() => void send("steer")}
+                  >
+                    <Send size={15} />
+                  </button>
+                )}
                 <button
                   className={`send-button ${v2RunActive ? "stop" : ""}`}
-                  onClick={v2RunActive ? stop : send}
-                  disabled={v2RunActive ? false : (!draft.trim() || !state.gitBashInstalled)}
+                  onClick={v2RunActive ? stop : () => void send()}
+                  disabled={v2RunActive ? false : (v2Busy || !draft.trim() || !state.gitBashInstalled)}
                   title={v2RunActive ? t("stopEscape") : t("sendPrompt")}
                 >
                   {v2RunActive ? <Square size={15} fill="currentColor" /> : <Send size={16} />}

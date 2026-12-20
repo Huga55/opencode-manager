@@ -1306,8 +1306,8 @@ ipcMain.handle("opencode:v2:auth-info", async (_event, projectName: string, sand
 ipcMain.handle("opencode:v2:restart", async (_event, projectName: string, sandbox: boolean) =>
   getHost().restartV2Server(projectName, sandbox));
 
-ipcMain.handle("opencode:v2:prompt", async (_event, projectName: string, sessionId: string, prompt: string, sandbox: boolean) =>
-  getHost().promptV2(projectName, sessionId, prompt, sandbox));
+ipcMain.handle("opencode:v2:prompt", async (_event, projectName: string, sessionId: string, prompt: string, sandbox: boolean, delivery?: "steer" | "queue") =>
+  getHost().promptV2(projectName, sessionId, prompt, sandbox, false, delivery));
 
 ipcMain.handle("opencode:v2:interrupt", async (_event, projectName: string, sessionId: string, sandbox: boolean) =>
   getHost().interruptV2(projectName, sessionId, sandbox));

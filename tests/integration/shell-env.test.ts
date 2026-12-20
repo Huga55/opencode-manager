@@ -866,6 +866,7 @@ test("sandbox REST traffic uses persistent bridge workers instead of one sbx exe
   const state = path.join(root, "sandbox-exists");
   const imported = path.join(root, "imported.json");
   const hostCreds = path.join(root, "host-creds.json");
+  const promptLog = path.join(root, "prompt-log.jsonl");
   const serverJs = path.join(root, "fake-bridge-server.cjs");
   await mkdir(home, { recursive: true });
   await mkdir(bin, { recursive: true });
@@ -883,6 +884,7 @@ test("sandbox REST traffic uses persistent bridge workers instead of one sbx exe
   }]), "utf8");
 
   await writeFile(serverJs, `const http = require("node:http");
+const fs = require("node:fs");
 const bigText = "привет ".repeat(60000);
 const all = [
   { id: "msg_1", type: "user", time: { created: 1 }, text: bigText },
@@ -908,6 +910,19 @@ const server = http.createServer((req, res) => {
     req.resume();
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ data: { id: "ses_bridge", title: "bridge" } }));
+    return;
+  }
+  if (req.method === "POST" && url.pathname === "/api/session/ses_bridge/prompt") {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      fs.appendFileSync(${JSON.stringify(promptLog)}, body + "\\n");
+      let id = "msg_bridge";
+      let text = "steer";
+      try { const parsed = JSON.parse(body); id = parsed.id || id; text = parsed.text || text; } catch {}
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: { id, time: { created: 1 }, payload: { text } } }));
+    });
     return;
   }
   if (url.pathname === "/api/session/ses_bridge/message") {
@@ -987,6 +1002,12 @@ exit 0
       await manager.getSnapshot("p", workspace, fakeSbx, created.id);
       assert.equal(await bridgeExecs(), workersAfterFirst, "subsequent HTTP requests reuse the bridge");
 
+      const steerId = manager.beginPrompt("p", "ses_bridge", "steer now", "steer");
+      await manager.prompt("p", workspace, fakeSbx, "ses_bridge", "steer now", steerId, undefined, { delivery: "steer" });
+      const promptBodies = (await readFile(promptLog, "utf8")).trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as { delivery?: string; text?: string });
+      assert.equal(promptBodies.at(-1)?.delivery, "steer", "follow-up prompts send OpenCode's steer delivery mode");
+      assert.equal(promptBodies.at(-1)?.text, "steer now");
+
       const server = [...(manager as unknown as { servers: Map<string, { url: string; key: string; projectName: string; cwd: string; sandboxExe: string | null; sandboxName?: string; child: unknown; ready: Promise<void>; sessions: Set<string> }> }).servers.values()][0];
       assert.ok(server?.url);
       const apiFetch = (manager as unknown as {
@@ -998,7 +1019,7 @@ exit 0
       );
       // A timed-out worker is discarded; the next request transparently starts a fresh one.
       const afterTimeout = await manager.getSnapshot("p", workspace, fakeSbx, created.id);
-      assert.equal(afterTimeout.messages.length, 2);
+      assert.equal(afterTimeout.messages.length, 3, "history plus the locally pending steer row stay visible after recovery");
     });
     assert.ok(logs.some((line) => /sandbox http .* via=bridge/.test(line)), "REST calls go through the bridge");
   } finally {

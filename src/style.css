@@ -68,6 +68,8 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .icon-button:hover, .plain-button:hover { color: var(--text); background: #24272d; }
 .icon-button.active, .plain-button.active { color: var(--accent); background: #1d2617; }
 .icon-button:disabled { opacity: .55; cursor: wait; }
+.steer-button:not(:disabled) { color: var(--accent); }
+.steer-button:disabled { cursor: default; }
 .update-button { gap: 7px; font-family: var(--mono); font-size: var(--fs-sm); }
 .sync-button { gap: 6px; font-size: var(--fs-sm); }
 .sync-status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px #c7f36b88; }

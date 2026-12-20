@@ -108,6 +108,9 @@ export type ChatV2Part = {
   updatedAt?: number;
 };
 
+/** OpenCode inbox delivery mode: steer joins the running turn, queue waits for the next turn. */
+export type ChatV2Delivery = "steer" | "queue";
+
 export type ChatV2Message = {
   id: string;
   sessionId: string;
@@ -280,7 +283,7 @@ export type OpenCodeBridge = {
   v2GetSnapshot: (project: string, sessionId: string, sandbox: boolean) => Promise<ChatV2Snapshot>;
   v2LoadOlderHistory: (project: string, sessionId: string, sandbox: boolean) => Promise<ChatV2Snapshot>;
   v2ListModels: (project: string, sandbox: boolean) => Promise<string[]>;
-  v2SendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean) => Promise<{ opencodeSessionId: string; userMessageId: string }>;
+  v2SendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean, delivery?: ChatV2Delivery) => Promise<{ opencodeSessionId: string; userMessageId: string }>;
   v2Interrupt: (project: string, sessionId: string, sandbox: boolean) => Promise<void>;
   v2ReplyPermission: (project: string, sessionId: string, requestId: string, reply: "once" | "always" | "reject", sandbox: boolean) => Promise<void>;
   v2ReplyQuestion: (project: string, sessionId: string, questionId: string, answer: unknown, sandbox: boolean) => Promise<void>;

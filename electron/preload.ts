@@ -73,8 +73,8 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("opencode:v2:auth-info", project, sandbox),
   v2Restart: (project: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:restart", project, sandbox),
-  v2SendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean) =>
-    ipcRenderer.invoke("opencode:v2:prompt", project, sessionId, prompt, sandbox),
+  v2SendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean, delivery?: "steer" | "queue") =>
+    ipcRenderer.invoke("opencode:v2:prompt", project, sessionId, prompt, sandbox, delivery),
   v2Interrupt: (project: string, sessionId: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:interrupt", project, sessionId, sandbox),
   v2ReplyPermission: (project: string, sessionId: string, requestId: string, reply: "once" | "always" | "reject", sandbox: boolean) =>

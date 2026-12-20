@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { ChatV2Manager, DEFAULT_HISTORY_INITIAL_PAGE_SIZE, DEFAULT_HISTORY_OLDER_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE, MIN_HISTORY_PAGE_SIZE, isMissingSessionMessage, isV2SessionMissingError, type V2Event, type V2RuntimeStatus } from "./chatv2";
+import type { ChatV2Delivery } from "../src/types";
 import { type ChatV2SessionState, type ChatV2Snapshot } from "../src/types";
 import { DesktopSyncServer, type SyncCommand, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus } from "./sync";
 import { mapV2MessagesToSync, v2RunStatusToSync, V2PartRouter } from "./sync-v2";
@@ -1095,7 +1096,7 @@ export class OpenCodeHost extends EventEmitter {
     await this.getChatV2().restartServer(projectName, cwd, sandbox ? sandboxExecutable(state) : null);
   }
 
-  async promptV2(projectName: string, sessionId: string, prompt: string, sandbox: boolean, enforceIdle = false): Promise<{ opencodeSessionId: string; userMessageId: string }> {
+  async promptV2(projectName: string, sessionId: string, prompt: string, sandbox: boolean, enforceIdle = false, delivery?: ChatV2Delivery): Promise<{ opencodeSessionId: string; userMessageId: string }> {
     const lockKey = `${sandbox ? "sandbox" : "local"}::${projectName}::${sessionId}`;
     if (this.pendingPrompts.has(lockKey)) {
       throw new Error("The agent is still working in this session. Wait for it to finish or stop it first.");
@@ -1120,11 +1121,11 @@ export class OpenCodeHost extends EventEmitter {
       if (existingId) {
         this.rememberV2SessionId(projectName, existingId, sessionId);
         earlyOcId = existingId;
-        earlyMessageId = mgr.beginPrompt(projectName, existingId, prompt);
+        earlyMessageId = mgr.beginPrompt(projectName, existingId, prompt, delivery);
       }
       try {
         if (enforceIdle) await this.assertSessionIdle(projectName, sessionId, sandbox, true);
-        return await this.promptV2Unlocked(projectName, sessionId, prompt, sandbox, earlyOcId, earlyMessageId);
+        return await this.promptV2Unlocked(projectName, sessionId, prompt, sandbox, earlyOcId, earlyMessageId, delivery);
       } catch (error) {
         if (earlyOcId && earlyMessageId) mgr.dropPrompt(projectName, earlyOcId, earlyMessageId, true);
         throw error;
@@ -1162,6 +1163,7 @@ export class OpenCodeHost extends EventEmitter {
     sandbox: boolean,
     earlyOcId?: string,
     earlyMessageId?: string,
+    delivery?: ChatV2Delivery,
   ): Promise<{ opencodeSessionId: string; userMessageId: string }> {
     const state = await this.loadState();
     const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
@@ -1169,7 +1171,7 @@ export class OpenCodeHost extends EventEmitter {
     const sbx = sandbox ? sandboxExecutable(state) : null;
     const mode = sandbox ? "sandbox" : "local";
     let ocId = sessionV2Id(session, sandbox);
-    this.logLine(`[chatv2] prompt start project=${projectName} localSession=${sessionId} mode=${mode} cwd=${cwd} existingOcSession=${ocId ?? "(none)"} model=${project.model} promptChars=${prompt.length}`);
+    this.logLine(`[chatv2] prompt start project=${projectName} localSession=${sessionId} mode=${mode} cwd=${cwd} existingOcSession=${ocId ?? "(none)"} model=${project.model} promptChars=${prompt.length}${delivery ? ` delivery=${delivery}` : ""}`);
 
     const ensure = async (existing?: string) => {
       const ensured = await mgr.ensureSession(projectName, cwd, sbx, existing, session.title !== "New session" ? session.title : undefined, project.model);
@@ -1210,11 +1212,11 @@ export class OpenCodeHost extends EventEmitter {
         messageId = earlyMessageId;
       } else {
         if (earlyMessageId && earlyOcId) mgr.dropPrompt(projectName, earlyOcId, earlyMessageId);
-        messageId = mgr.beginPrompt(projectName, ocId!, prompt);
+        messageId = mgr.beginPrompt(projectName, ocId!, prompt, delivery);
       }
       let result;
       try {
-        result = await mgr.prompt(projectName, cwd, sbx, ocId!, prompt, messageId, project.model, withContext(this.restoredContext.get(replayKey)));
+        result = await mgr.prompt(projectName, cwd, sbx, ocId!, prompt, messageId, project.model, { ...withContext(this.restoredContext.get(replayKey)), ...(delivery ? { delivery } : {}) });
         this.restoredContext.delete(replayKey);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -1232,8 +1234,8 @@ export class OpenCodeHost extends EventEmitter {
         const replay = await this.injectRestoredContext(projectName, cwd, sessionId, sbx, lostId, ocId!);
         await mgr.migrateCache(projectName, mode, lostId, ocId!);
         this.restoredContext.delete(replayKey);
-        messageId = mgr.beginPrompt(projectName, ocId!, prompt);
-        result = await mgr.prompt(projectName, cwd, sbx, ocId!, prompt, messageId, project.model, withContext(replay));
+        messageId = mgr.beginPrompt(projectName, ocId!, prompt, delivery);
+        result = await mgr.prompt(projectName, cwd, sbx, ocId!, prompt, messageId, project.model, { ...withContext(replay), ...(delivery ? { delivery } : {}) });
       }
       return { opencodeSessionId: ocId!, userMessageId: result.userMessageId };
     } catch (error) {

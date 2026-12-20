@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import type {
+  ChatV2Delivery,
   ChatV2Event,
   ChatV2Message,
   ChatV2ModelRef,
@@ -2666,11 +2667,20 @@ export class ChatV2Manager extends EventEmitter {
    * Emit the optimistic user row + `starting` status, before any network call.
    * Returns the client-generated message ID.
    */
-  beginPrompt(projectName: string, sessionId: string, text: string): string {
+  beginPrompt(projectName: string, sessionId: string, text: string, delivery?: ChatV2Delivery): string {
     const messageId = `msg_${randomUUID().replace(/-/g, "")}`;
     const createdAt = Date.now();
-    // A new user task: the previous run's duration must not linger in the UI.
-    this.adapter.resetTurn(projectName, sessionId);
+    // A follow-up (steer/queue) joins an active run: keep its status and turn timer intact.
+    if (delivery === "steer" || delivery === "queue") {
+      const status = this.adapter.stateSnapshot(projectName, sessionId).status;
+      if (status !== "running" && status !== "starting" && status !== "waiting" && status !== "needs-input") {
+        this.adapter.setStatus(projectName, sessionId, "starting");
+      }
+    } else {
+      // A new user task: the previous run's duration must not linger in the UI.
+      this.adapter.resetTurn(projectName, sessionId);
+      this.adapter.setStatus(projectName, sessionId, "starting");
+    }
     this.adapter.addLocalUserMessage(projectName, sessionId, {
       id: messageId,
       sessionId,
@@ -2681,7 +2691,6 @@ export class ChatV2Manager extends EventEmitter {
       source: "prompt",
       parts: [{ id: `${messageId}:text:0`, messageId, sessionId, kind: "text", text, createdAt }],
     });
-    this.adapter.setStatus(projectName, sessionId, "starting");
     return messageId;
   }
 
@@ -2706,12 +2715,15 @@ export class ChatV2Manager extends EventEmitter {
     sandboxExe: string | null,
     sessionId: string,
     text: string,
-    messageId = this.beginPrompt(projectName, sessionId, text),
+    messageId?: string,
     model?: string,
-    opts?: { sendText?: string },
+    opts?: { sendText?: string; delivery?: ChatV2Delivery },
   ): Promise<{ userMessageId: string }> {
     const mode = sandboxExe ? "sandbox" : "local";
+    const delivery = opts?.delivery;
+    messageId ??= this.beginPrompt(projectName, sessionId, text, delivery);
     const createdAt = Date.now();
+    const statusBefore = this.adapter.state(projectName, sessionId).status;
     // `sendText` lets the host attach recovered context to the prompt without changing what the
     // user typed (the timeline keeps `text`).
     const requestText = opts?.sendText ?? text;
@@ -2737,12 +2749,12 @@ export class ChatV2Manager extends EventEmitter {
       // every prompt also fixes sessions that were created earlier with the implicit default.
       const appliedModel = await this.applyModel(projectName, server, sessionId, model);
       const url = `${server.url}/api/session/${encodeURIComponent(sessionId)}/prompt`;
-      this.log(`prompt start mode=${mode} pid=${server.child.pid ?? "unknown"} url=${url} sessionId=${sessionId} messageId=${messageId} chars=${requestText.length}${requestText.length !== text.length ? ` (user chars=${text.length}, restored context attached)` : ""} model=${formatModelRef(appliedModel) ?? "(server default)"}`);
+      this.log(`prompt start mode=${mode} pid=${server.child.pid ?? "unknown"} url=${url} sessionId=${sessionId} messageId=${messageId} chars=${requestText.length}${requestText.length !== text.length ? ` (user chars=${text.length}, restored context attached)` : ""} model=${formatModelRef(appliedModel) ?? "(server default)"}${delivery ? ` delivery=${delivery}` : ""}`);
       turnStarted = true;
       const { res, bodyText, json } = await this.apiFetch(server, url, {
         method: "POST",
         headers: this.authHeaders(server, { "content-type": "application/json" }),
-        body: JSON.stringify({ id: messageId, text: requestText, resume: true }),
+        body: JSON.stringify({ id: messageId, text: requestText, resume: true, ...(delivery ? { delivery } : {}) }),
       }, 30000);
       if (!res.ok) {
         // Rejected before the prompt was queued: not a failed turn.
@@ -2795,8 +2807,9 @@ export class ChatV2Manager extends EventEmitter {
       const current = this.adapter.state(projectName, sessionId).status;
       if (!turnStarted) {
         // Nothing was sent: leave the session as it was instead of storing a failed turn.
-        this.adapter.setStatus(projectName, sessionId, "idle");
-      } else if (current !== "completed" && current !== "cancelled") {
+        this.adapter.setStatus(projectName, sessionId, delivery ? statusBefore : "idle");
+      } else if (!delivery && current !== "completed" && current !== "cancelled") {
+        // A failed steer request must not kill/restart the run that was already in progress.
         this.adapter.setStatus(projectName, sessionId, "failed", wrapped.message);
       }
       this.log(`prompt failed ${wrapped.message}`);

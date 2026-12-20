@@ -179,3 +179,34 @@ test("internal restored-context synthetic messages stay out of the visible timel
   assert.equal(system?.role, "system");
   assert.equal(system?.parts[0]?.text, "normal system notification");
 });
+
+test("steer follow-up keeps the active run status and turn timer", async () => {
+  const manager = new ChatV2Manager({ gitBashPath: process.env.SHELL || "/bin/bash" });
+  const events: unknown[] = [];
+  manager.on("event", (event) => events.push(event));
+  try {
+    manager.beginPrompt("p", "ses_steer", "first prompt");
+    const internals = manager as unknown as {
+      adapter: {
+        setStatus: (project: string, session: string, status: string) => void;
+        stateSnapshot: (project: string, session: string) => { status: string; lastTurn?: unknown };
+        state: (project: string, session: string) => { lastTurn?: unknown };
+      };
+    };
+    internals.adapter.setStatus("p", "ses_steer", "running");
+    internals.adapter.state("p", "ses_steer").lastTurn = { startedAt: 1, endedAt: 2, durationMs: 1, outcome: "completed" };
+    events.length = 0;
+
+    const followUp = manager.beginPrompt("p", "ses_steer", "do this next", "steer");
+    const state = internals.adapter.stateSnapshot("p", "ses_steer");
+    assert.equal(state.status, "running", "steering must not reset the active run to starting");
+    assert.ok(state.lastTurn, "steering must not clear the current turn marker");
+    assert.ok(events.some((event) => (event as { type: string; message?: { id: string; role: string; parts: Array<{ text?: string }> } }).type === "message-upsert"
+      && (event as { message?: { id: string; role: string; parts: Array<{ text?: string }> } }).message?.id === followUp
+      && (event as { message?: { role: string; parts: Array<{ text?: string }> } }).message?.role === "user"
+      && (event as { message?: { parts: Array<{ text?: string }> } }).message?.parts[0]?.text === "do this next"));
+    assert.equal(events.some((event) => (event as { type: string }).type === "session"), false, "no status regression event is emitted for steering");
+  } finally {
+    manager.shutdown();
+  }
+});
