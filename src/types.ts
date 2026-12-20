@@ -165,6 +165,18 @@ export type ChatV2Subagent = {
   completedAt?: number;
 };
 
+export type ChatV2ContextUsage = {
+  /** Tokens currently occupying the model's context window (measured/estimated). */
+  used: number;
+  /** Model context window size in tokens. */
+  limit: number;
+  /** Auto-compaction threshold reported by OpenCode, when available. */
+  compactionTrigger?: number;
+  /** Number of compactions the session has already undergone. */
+  compactionCount?: number;
+  compacted?: boolean;
+};
+
 export type ChatV2SessionState = {
   sessionId: string;
   status: ChatV2RunStatus;
@@ -174,6 +186,8 @@ export type ChatV2SessionState = {
   activeMessageId?: string;
   /** Model the OpenCode session is actually configured with (mirrors the TUI model indicator). */
   model?: ChatV2ModelRef;
+  /** Context-window occupancy for deciding when to start a new session. */
+  contextUsage?: ChatV2ContextUsage;
   /** Duration of the last completed user task (one prompt run, not one assistant message). */
   lastTurn?: ChatV2TurnSummary;
   /** Background subagent sessions owned by this session (running or already finished). */

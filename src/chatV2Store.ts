@@ -38,6 +38,17 @@ export function emptySnapshot(projectName: string, sessionId: string): ChatV2Sna
   return { projectName, sessionId, messages: [], state: emptySessionState(sessionId) };
 }
 
+export type ContextUsageLevel = "low" | "good" | "warn" | "danger";
+
+/** 0–<30% pale green, 30–<60% bright green, 60–<80% yellow, >=80% red. */
+export function contextUsageLevel(percent: number): ContextUsageLevel {
+  if (!Number.isFinite(percent)) return "low";
+  if (percent >= 80) return "danger";
+  if (percent >= 60) return "warn";
+  if (percent >= 30) return "good";
+  return "low";
+}
+
 /** Rough serialized-history thresholds used by the toolbar badge (not exact token counts). */
 export const SESSION_WEIGHT_WARN_BYTES = 2 * 1024 * 1024;
 export const SESSION_WEIGHT_DANGER_BYTES = 8 * 1024 * 1024;
@@ -238,6 +249,7 @@ export function mergeV2Snapshot(current: ChatV2Snapshot | undefined, snapshot: C
       pendingPermissions: current.state.pendingPermissions.length ? current.state.pendingPermissions : snapshot.state.pendingPermissions,
       pendingQuestions: current.state.pendingQuestions.length ? current.state.pendingQuestions : snapshot.state.pendingQuestions,
       model: current.state.model ?? snapshot.state.model,
+      contextUsage: snapshot.state.contextUsage ?? current.state.contextUsage,
       lastTurn,
     },
     session: snapshot.session ? { ...snapshot.session, ...definedFields({ title: current.session?.title ?? snapshot.session.title, updatedAt: Math.max(current.session?.updatedAt ?? 0, snapshot.session.updatedAt ?? 0) || undefined }) } : current.session,

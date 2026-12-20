@@ -44,7 +44,7 @@ import {
 import type { AppLogLine, AppState, ChatV2Snapshot, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, OpenCodeAuthInfo, Project, Session, TerminalOutput, V2RuntimeStatus } from "./types";
 import type { SyncStatus } from "./types";
 import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
-import { applyV2Event, mergeV2Snapshot, sessionWeight, v2Key as chatV2Key } from "./chatV2Store";
+import { applyV2Event, contextUsageLevel, mergeV2Snapshot, sessionWeight, v2Key as chatV2Key } from "./chatV2Store";
 import { buildV2Sections, formatDurationMs } from "./chatV2Feed";
 import { mergeSessionUpdatedAt, sortSessionsByActivity } from "./sessionOrder";
 import { directoryCacheEntriesForProject, directoryCacheEntry, directoryCacheKey } from "./directoryCache";
@@ -333,6 +333,11 @@ export default function App() {
   const v2Sections = useMemo(() => buildV2Sections(v2Snapshot?.messages ?? [], language), [v2Snapshot?.messages, language]);
   const v2HasErrorPart = useMemo(() => (v2Snapshot?.messages ?? []).some((message) => message.parts.some((part) => part.kind === "error")), [v2Snapshot?.messages]);
   const sessionWeightInfo = useMemo(() => sessionWeight(v2Snapshot?.messages ?? []), [v2Snapshot?.messages]);
+  const contextUsage = v2SessionState?.contextUsage;
+  const contextPercent = contextUsage && contextUsage.limit > 0
+    ? Math.max(0, Math.min(100, Math.round((contextUsage.used / contextUsage.limit) * 100)))
+    : undefined;
+  const contextLevel = contextPercent === undefined ? undefined : contextUsageLevel(contextPercent);
   const sessionGroups = useMemo(() => {
     const sorted = sortSessionsByActivity(project?.sessions ?? []);
     const grouped = new Map<string, Session[]>();
@@ -385,6 +390,11 @@ export default function App() {
   // A run is "active" while the prompt request itself is in flight or OpenCode reports progress.
   const v2RunActive = v2Busy || hasRunningSubagents || v2SessionState?.status === "running" || v2SessionState?.status === "starting" || v2SessionState?.status === "waiting";
   const t = (key: TranslationKey, values?: Record<string, string | number>) => translate(language, key, values);
+  const contextTitle = contextPercent === undefined
+    ? undefined
+    : `${t("contextUsageHint", { percent: contextPercent })}${(contextUsage?.compactionCount ?? 0) > 0
+      ? ` ${t("contextCompactedHint", { count: contextUsage?.compactionCount ?? 0 })}`
+      : ""}`;
   const effectiveFilesPanelWidth = Math.min(filesPanelWidth, maxFilesPanelWidth(viewportWidth));
   const startFilesPanelResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
@@ -2783,7 +2793,7 @@ export default function App() {
           <div className="toolbar-context" title={session?.title ?? t("newSession")}>
             <span className="context-dot" />
             <span className="toolbar-title">{session?.title ?? t("newSession")}</span>
-            {sessionWeightInfo.messages > 0 && (
+            {sandbox && sessionWeightInfo.messages > 0 && (
               <span
                 className={`session-weight ${sessionWeightInfo.level}`}
                 title={t("sessionWeightHint", {
@@ -2792,6 +2802,11 @@ export default function App() {
                 })}
               >
                 {sessionWeightInfo.messages} · ~{formatSessionBytes(sessionWeightInfo.bytes, language)}
+              </span>
+            )}
+            {contextPercent !== undefined && contextLevel && (
+              <span className={`session-context ${contextLevel}`} title={contextTitle}>
+                {t("contextBadge", { percent: contextPercent })}
               </span>
             )}
           </div>

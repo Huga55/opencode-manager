@@ -200,6 +200,11 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .session-weight { flex: 0 0 auto; display: inline-flex; align-items: center; padding: 4px 7px; border: 1px solid #30353d; border-radius: 6px; color: var(--subtle); background: #15181d; font-family: var(--mono); font-size: var(--fs-micro); letter-spacing: .2px; white-space: nowrap; cursor: help; }
 .session-weight.warn { color: #ffe2a0; border-color: #7a6329; background: #3d3115; }
 .session-weight.danger { color: #ffd8d2; border-color: #9a4a43; background: #5b211d; }
+.session-context { flex: 0 0 auto; display: inline-flex; align-items: center; padding: 4px 7px; border: 1px solid #31412c; border-radius: 6px; color: #a9c996; background: #182017; font-family: var(--mono); font-size: var(--fs-micro); letter-spacing: .2px; white-space: nowrap; cursor: help; }
+.session-context.low { color: #a9c996; border-color: #31412c; background: #182017; }
+.session-context.good { color: #102008; border-color: #b6f57e; background: #7fce48; box-shadow: 0 0 9px #7ed13b55; font-weight: 600; }
+.session-context.warn { color: #ffe2a0; border-color: #7a6329; background: #3d3115; }
+.session-context.danger { color: #ffd8d2; border-color: #9a4a43; background: #5b211d; }
 .load-older-history { align-self: center; display: inline-flex; align-items: center; gap: 6px; margin: 0 0 4px; padding: 6px 10px; border: 1px solid #343a43; border-radius: 7px; color: var(--subtle); background: #14181e; font-size: var(--fs-xs); cursor: pointer; }
 .load-older-history:hover:not(:disabled) { color: var(--text-soft); border-color: #4a5563; }
 .load-older-history:disabled { opacity: .6; cursor: default; }

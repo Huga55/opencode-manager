@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyV2Event, mergeV2Snapshot, emptySessionState, emptySnapshot, sessionWeight, SESSION_WEIGHT_DANGER_BYTES, SESSION_WEIGHT_WARN_BYTES } from "../../src/chatV2Store";
+import { applyV2Event, contextUsageLevel, mergeV2Snapshot, emptySessionState, emptySnapshot, sessionWeight, SESSION_WEIGHT_DANGER_BYTES, SESSION_WEIGHT_WARN_BYTES } from "../../src/chatV2Store";
 import type { ChatV2Event, ChatV2Message, ChatV2Part, ChatV2Snapshot } from "../../src/types";
 
 const PROJECT = "demo";
@@ -436,4 +436,33 @@ test("session weight turns yellow and red when history gets large", () => {
   assert.equal(danger.level, "danger");
   assert.ok(danger.bytes >= SESSION_WEIGHT_DANGER_BYTES);
   assert.equal(danger.messages, 1);
+});
+
+test("context usage badge levels follow pale green, bright green, yellow and red bands", () => {
+  assert.equal(contextUsageLevel(0), "low");
+  assert.equal(contextUsageLevel(29), "low");
+  assert.equal(contextUsageLevel(30), "good");
+  assert.equal(contextUsageLevel(59), "good");
+  assert.equal(contextUsageLevel(60), "warn");
+  assert.equal(contextUsageLevel(79), "warn");
+  assert.equal(contextUsageLevel(80), "danger");
+  assert.equal(contextUsageLevel(100), "danger");
+});
+
+test("merging a cache snapshot keeps live context usage until the server probe answers", () => {
+  const current: ChatV2Snapshot = {
+    projectName: PROJECT,
+    sessionId: SESSION,
+    messages: [],
+    state: {
+      ...emptySessionState(SESSION),
+      contextUsage: { used: 64_000, limit: 100_000, compactionTrigger: 85_000, compactionCount: 0 },
+    },
+  };
+  const cacheSnapshot: ChatV2Snapshot = {
+    ...emptySnapshot(PROJECT, SESSION),
+    state: { ...emptySessionState(SESSION), status: "stale" },
+  };
+  const merged = applyV2Event(current, { type: "snapshot", projectName: PROJECT, sessionId: SESSION, source: "cache", snapshot: cacheSnapshot });
+  assert.deepEqual(merged.state.contextUsage, { used: 64_000, limit: 100_000, compactionTrigger: 85_000, compactionCount: 0 });
 });

@@ -746,6 +746,19 @@ const server = http.createServer((req, res) => {
     res.end(JSON.stringify({ data: page, cursor: next ? { next } : {} }));
     return;
   }
+  if (url.pathname === "/api/experimental/session/ses_lazy/context/usage") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      data: {
+        sessionID: "ses_lazy",
+        estimatedTotal: 64000,
+        compacted: false,
+        compactionCount: 0,
+        window: { measured: 63000, limit: 100000, compactionTrigger: 85000 },
+      },
+    }));
+    return;
+  }
   if (url.pathname === "/api/session/active") {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ data: {} }));
@@ -778,6 +791,12 @@ server.listen(0, "127.0.0.1", () => {
       assert.equal(initial.hasOlderHistory, true, "older pages are announced as loadable on demand");
       assert.equal(initial.messages[0]?.id, "msg_101");
       assert.equal(initial.messages.at(-1)?.id, "msg_120");
+      assert.deepEqual(initial.state.contextUsage, {
+        used: 64000,
+        limit: 100000,
+        compactionTrigger: 85000,
+        compactionCount: 0,
+      }, "snapshot carries context-window occupancy separately from message count");
 
       const beforeOlder = (await readFile(requests, "utf8")).trim().split(/\r?\n/).filter((line) => line.includes("/message?"));
       assert.equal(beforeOlder.length, 1, "initial snapshot makes one message request, not a full-history crawl");

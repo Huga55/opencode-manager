@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import type {
+  ChatV2ContextUsage,
   ChatV2Delivery,
   ChatV2Event,
   ChatV2Message,
@@ -30,7 +31,7 @@ import { ChatV2Cache, chatV2CacheKey, type ChatV2CacheEntry, type ChatV2Transcri
 import { reconcilePending } from "./chatv2-interactions";
 import { BODY_FILE_PLACEHOLDER, SANDBOX_BRIDGE_SCRIPT, SandboxBridge } from "./sandbox-bridge";
 
-export type { ChatV2Event as V2Event, ChatV2Snapshot as V2Snapshot, ChatV2SessionState as V2SessionState, ChatV2Message as V2Message, ChatV2Part as V2Part, ChatV2ModelRef as V2ModelRef } from "../src/types";
+export type { ChatV2Event as V2Event, ChatV2Snapshot as V2Snapshot, ChatV2SessionState as V2SessionState, ChatV2Message as V2Message, ChatV2Part as V2Part, ChatV2ModelRef as V2ModelRef, ChatV2ContextUsage as V2ContextUsage } from "../src/types";
 export type V2RunStatus = ChatV2RunStatus;
 export type V2Permission = ChatV2PermissionRequest;
 export type V2Question = ChatV2QuestionRequest;
@@ -207,6 +208,8 @@ type ServerHandle = {
   retrying?: boolean;
   /** Persistent in-sandbox HTTP workers for REST calls (avoids one `sbx exec` per request). */
   httpBridge?: SandboxBridge;
+  /** False after the server reports that the optional context usage endpoint is absent. */
+  contextUsageSupported?: boolean;
 };
 
 type ApiResult = { res: Response; bodyText: string; json: unknown };
@@ -309,6 +312,8 @@ export class ChatV2Manager extends EventEmitter {
   private historyLoaded = new Set<string>();
   /** Lazy pagination cursor/raw accumulator per server key and session. */
   private historyPaging = new Map<string, HistoryPagingState>();
+  /** Deduplicate background context-usage refresh probes per server/session. */
+  private contextUsageRefreshes = new Map<string, Promise<void>>();
   /** Consecutive authoritative empty lists, so one transient empty response cannot hide a card. */
   private emptyFormStreak = new Map<string, number>();
   private emptyPermissionStreak = new Map<string, number>();
@@ -1443,6 +1448,9 @@ export class ChatV2Manager extends EventEmitter {
     for (const mapKey of [...this.historyPaging.keys()]) {
       if (mapKey.startsWith(`${key}::`)) this.historyPaging.delete(mapKey);
     }
+    for (const mapKey of [...this.contextUsageRefreshes.keys()]) {
+      if (mapKey.startsWith(`${key}::`)) this.contextUsageRefreshes.delete(mapKey);
+    }
     this.emptyFormStreak.clear();
     this.emptyPermissionStreak.clear();
     for (const timer of this.interactionRechecks.values()) clearTimeout(timer);
@@ -1754,6 +1762,11 @@ export class ChatV2Manager extends EventEmitter {
     if (eventSessionId && this.adapter.isSubagentSession(projectNameHint, eventSessionId)) {
       server.sessions.add(eventSessionId);
     }
+    if (eventSessionId && (type === "session.step.ended"
+      || type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted"
+      || type === "session.compaction.ended" || type === "session.compaction.failed")) {
+      this.refreshContextUsage(server, projectNameHint, eventSessionId);
+    }
     const metadataChildId = str(asObj(payload.metadata)?.sessionID);
     if (metadataChildId && this.adapter.isSubagentSession(projectNameHint, metadataChildId)) {
       server.sessions.add(metadataChildId);
@@ -1891,8 +1904,7 @@ export class ChatV2Manager extends EventEmitter {
     }
   }
 
-  /** Session.Info-shaped metadata for a transcript whose original info is not cached. */
-  private transcriptInfo(
+  /** Session.Info-shaped metadata for a transcript whose original info is not cached. */  private transcriptInfo(
     sessionId: string,
     title: string | undefined,
     model: ChatV2ModelRef | undefined,
@@ -2098,6 +2110,67 @@ export class ChatV2Manager extends EventEmitter {
       this.log(`session list probe failed: ${this.errMsg(error)}`);
       return null;
     }
+  }
+
+  /**
+   * Read the active-epoch context occupancy (used/limit/compaction trigger) from OpenCode's
+   * optional diagnostics endpoint. This is the direct signal for "time to start a new session";
+   * it is not a token/cost ledger. Older servers without the route simply report nothing.
+   */
+  private async fetchContextUsage(server: ServerHandle, sessionId: string): Promise<ChatV2ContextUsage | undefined> {
+    if (server.contextUsageSupported === false) return undefined;
+    try {
+      const { res, json } = await this.apiFetch(
+        server,
+        `${server.url}/api/experimental/session/${encodeURIComponent(sessionId)}/context/usage`,
+        { method: "GET", headers: this.authHeaders(server) },
+        10000,
+      );
+      if (!res.ok) {
+        if (res.status === 404 || res.status === 405 || res.status === 501) server.contextUsageSupported = false;
+        else this.log(`context usage probe failed sessionId=${sessionId} status=${res.status}`);
+        return undefined;
+      }
+      server.contextUsageSupported = true;
+      const data = asObj(asObj(json)?.data);
+      if (!data) return undefined;
+      const window = asObj(data.window);
+      const limit = num(window?.limit);
+      const measured = num(window?.measured) ?? 0;
+      const estimated = num(data.estimatedTotal) ?? 0;
+      const used = Math.max(measured, estimated);
+      if (!limit || limit <= 0 || used <= 0) return undefined;
+      const compactionTrigger = num(window?.compactionTrigger);
+      const compactionCount = num(data.compactionCount);
+      return {
+        used,
+        limit,
+        ...(compactionTrigger !== undefined && compactionTrigger > 0 ? { compactionTrigger } : {}),
+        ...(compactionCount !== undefined ? { compactionCount } : {}),
+        ...(data.compacted === true ? { compacted: true } : {}),
+      };
+    } catch (error) {
+      this.log(`context usage probe failed sessionId=${sessionId}: ${this.errMsg(error)}`);
+      return undefined;
+    }
+  }
+
+  /** Refresh context occupancy after a step/execution/compaction event without blocking SSE. */
+  private refreshContextUsage(server: ServerHandle, projectName: string, sessionId: string): void {
+    const key = `${server.key}::${sessionId}`;
+    if (this.contextUsageRefreshes.has(key)) return;
+    const task = this.fetchContextUsage(server, sessionId)
+      .then((usage) => {
+        if (!usage || this.servers.get(server.key) !== server) return;
+        this.adapter.setContextUsage(projectName, sessionId, usage);
+      })
+      .catch((error) => {
+        this.log(`context usage refresh failed sessionId=${sessionId}: ${this.errMsg(error)}`);
+      })
+      .finally(() => {
+        if (this.contextUsageRefreshes.get(key) === task) this.contextUsageRefreshes.delete(key);
+      });
+    this.contextUsageRefreshes.set(key, task);
   }
 
   /** `/api/session/active` is the only authoritative in-flight signal OpenCode exposes. */
@@ -2321,11 +2394,13 @@ export class ChatV2Manager extends EventEmitter {
       };
     })();
 
-    const [sessionInfo, history, needsRecheck] = await Promise.all([
+    const [sessionInfo, history, needsRecheck, contextUsage] = await Promise.all([
       infoPromise,
       historyPromise,
       this.refreshPendingInteractions(server, projectName, sessionId),
+      this.fetchContextUsage(server, sessionId),
     ]);
+    if (contextUsage) this.adapter.setContextUsage(projectName, sessionId, contextUsage, false);
     const { messages, rawMessages, historyOk, historyComplete, hasOlder, loadedOlder, pagingRaw } = history;
     // The newest page comes back descending (`order=desc`); the timeline is chronological.
     messages.sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0) || left.id.localeCompare(right.id));

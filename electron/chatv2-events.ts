@@ -1,4 +1,5 @@
 import type {
+  ChatV2ContextUsage,
   ChatV2Event,
   ChatV2Message,
   ChatV2MessageKind,
@@ -668,6 +669,23 @@ export class V2EventAdapter {
 
   setActiveMessage(projectName: string, sessionId: string, messageId?: string) {
     this.state(projectName, sessionId).activeMessageId = messageId;
+  }
+
+  /** Mirror the context-window occupancy reported by the server's context usage probe. */
+  setContextUsage(projectName: string, sessionId: string, usage: ChatV2ContextUsage | undefined, emit = true): void {
+    const state = this.state(projectName, sessionId);
+    const previous = state.contextUsage;
+    const same = usage && previous
+      && usage.used === previous.used
+      && usage.limit === previous.limit
+      && usage.compactionTrigger === previous.compactionTrigger
+      && (usage.compactionCount ?? 0) === (previous.compactionCount ?? 0)
+      && Boolean(usage.compacted) === Boolean(previous.compacted);
+    if (!usage && !previous) return;
+    if (same) return;
+    if (usage) state.contextUsage = usage;
+    else delete state.contextUsage;
+    if (emit) this.emit({ type: "session", projectName, sessionId, state: this.stateSnapshot(projectName, sessionId) });
   }
 
   /** Mirror the model the session is actually configured with (TUI model indicator). */
