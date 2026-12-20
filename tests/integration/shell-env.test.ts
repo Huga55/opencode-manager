@@ -810,11 +810,14 @@ test("sandbox SSE abort settles immediately even when an orphan keeps stdout ope
   const root = await mkdtemp(path.join(tmpdir(), "chatv2-sse-abort-"));
   const workspace = path.join(root, "workspace");
   const pidFile = path.join(root, "orphan.pid");
+  const sbxLog = path.join(root, "sbx-log.txt");
   await mkdir(workspace, { recursive: true });
 
   const fakeSbx = path.join(root, "sbx-fake");
   await writeFile(fakeSbx, `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(sbxLog)}
 if [ "$1" = "exec" ]; then
+  if [[ "$*" == *"chatv2-sse-"* && "$*" == *"kill"* ]]; then exit 0; fi
   setsid bash -c 'echo $$ > ${JSON.stringify(pidFile)}; exec sleep 30' &
   exit 0
 fi
@@ -838,6 +841,13 @@ exit 0
     abort.abort();
     await pending;
     assert.ok(Date.now() - startedAt < 2000, "aborting the SSE stream must not wait for the lingering sbx/curl pipe");
+    let remoteKill = false;
+    for (let attempt = 0; attempt < 40 && !remoteKill; attempt += 1) {
+      const log = await readFile(sbxLog, "utf8").catch(() => "");
+      remoteKill = log.includes("chatv2-sse-") && log.includes("kill");
+      if (!remoteKill) await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(remoteKill, true, "aborting SSE also kills the remote curl inside the sandbox");
   } finally {
     const pid = Number((await readFile(pidFile, "utf8").catch(() => "")).trim());
     if (pid > 0) try { process.kill(-pid, "SIGKILL"); } catch { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }

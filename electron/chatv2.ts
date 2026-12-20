@@ -547,6 +547,22 @@ export class ChatV2Manager extends EventEmitter {
   }
 
   /**
+   * Killing the host-side `sbx exec` client does not reliably terminate the `curl` running
+   * inside the Linux VM (notably on Windows), leaking an SSE connection on every reconnect.
+   * The SSE wrapper records its PID; kill that remote PID via a short best-effort exec.
+   */
+  private cleanupRemoteSse(server: ServerHandle, tag: string): void {
+    if (!this.opts.gitBashPath || !server.sandboxExe || !server.sandboxName) return;
+    const pidFile = `/tmp/${tag}.pid`;
+    const quotedFile = this.shellQuote(pidFile);
+    const script = `if [ -f ${quotedFile} ]; then pid=$(cat ${quotedFile} 2>/dev/null); if [ -n "$pid" ]; then kill "$pid" 2>/dev/null; fi; rm -f ${quotedFile}; fi`;
+    try {
+      const command = `${this.sandboxExeCommand(server.sandboxExe)} exec ${this.shellQuote(server.sandboxName)} bash -lc ${this.shellQuote(script)}`;
+      void this.runShellCommand(command, server.cwd, 5000).catch(() => undefined);
+    } catch { /* best effort */ }
+  }
+
+  /**
    * Kill a spawned Git Bash process AND its children. On Windows `child.kill()` only kills bash:
    * the nested `sbx.exe` process stayed alive after a timeout, kept working on the same sandbox
    * name and made every later attempt hang behind the orphan.
@@ -1615,7 +1631,10 @@ export class ChatV2Manager extends EventEmitter {
     const auth = this.authHeaders(server);
     for (const [key, value] of Object.entries(auth)) curlArgs.push("-H", `${key}: ${value}`);
     curlArgs.push(url);
-    const inner = curlArgs.map((argument) => this.shellQuote(argument)).join(" ");
+    const curl = curlArgs.map((argument) => this.shellQuote(argument)).join(" ");
+    const sseTag = `chatv2-sse-${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const pidFile = `/tmp/${sseTag}.pid`;
+    const inner = `printf '%s' "$$" > ${this.shellQuote(pidFile)}; exec ${curl}`;
     const command = this.sandboxExecCommand(server, inner);
     const safeCmd = command.replace(/(Authorization:\s*Basic\s+)[A-Za-z0-9+/=]+/gi, "$1[redacted]");
     this.log(`sse sandbox connect ${url} cmd=${safeCmd}`);
@@ -1652,6 +1671,7 @@ export class ChatV2Manager extends EventEmitter {
       };
       const onAbort = () => {
         this.killChildTree(child, posix);
+        this.cleanupRemoteSse(server, sseTag);
         // Do not wait for the pipe to close: on Windows a hung `sbx exec` can keep stdout open
         // for minutes after its bash/sbx was killed, which used to block SSE reconnection for
         // the entire outage. The promise must settle immediately so the reconnect loop runs.
