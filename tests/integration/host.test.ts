@@ -216,6 +216,86 @@ test("history page size settings persist and validate", async () => {
   }
 });
 
+test("mobile sync snapshot shares session groups, context usage, subagents and SBX limits", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "opencode-host-"));
+  const host = new OpenCodeHost({ userDataPath: dir });
+  try {
+    await host.saveState({
+      workspacePath: "/tmp/workspace",
+      projects: [{
+        name: "demo",
+        model: "opencode/big-pickle",
+        activeSessionId: "s1",
+        sandboxMemory: "2g",
+        sandboxCpus: 3,
+        sessions: [
+          { id: "s1", title: "Grouped", updatedAt: 2000, group: "Task A", sandboxOpencodeV2Id: "oc1", messages: [] },
+          { id: "s2", title: "Plain", updatedAt: 1000, messages: [] },
+        ],
+      }, {
+        name: "defaults",
+        model: "opencode/big-pickle",
+        activeSessionId: "s3",
+        sessions: [{ id: "s3", title: "Defaults", updatedAt: 500, messages: [] }],
+      }],
+      workspaceProjects: {},
+      sandbox: true,
+      sandboxPath: "",
+      sandboxMemory: "800m",
+      sandboxCpus: 1,
+      syncEnabled: false,
+    });
+
+    const internals = host as unknown as {
+      getChatV2(): { adapter: {
+        addLocalUserMessage(projectName: string, sessionId: string, message: unknown): void;
+        setContextUsage(projectName: string, sessionId: string, usage: { used: number; limit: number }, emit: boolean): void;
+        registerSubagent(projectName: string, parentSessionId: string, childSessionId: string, info: Record<string, unknown>, notify: boolean): void;
+      } };
+      buildSyncSnapshot(): Promise<{ projects: Array<Record<string, any>> }>;
+    };
+    const adapter = internals.getChatV2().adapter;
+    adapter.addLocalUserMessage("demo", "oc1", {
+      id: "m1",
+      sessionId: "oc1",
+      role: "user",
+      status: "completed",
+      createdAt: 1,
+      updatedAt: 2,
+      parts: [{ id: "p1", messageId: "m1", sessionId: "oc1", kind: "text", text: "hello" }],
+    });
+    adapter.setContextUsage("demo", "oc1", { used: 42000, limit: 100000 }, false);
+    adapter.registerSubagent("demo", "oc1", "child1", {
+      agent: "explore",
+      description: "Find relevant files",
+      status: "running",
+      startedAt: 10,
+    }, false);
+
+    const snapshot = await internals.buildSyncSnapshot();
+    const project = snapshot.projects.find((item) => item.name === "demo");
+    assert.ok(project);
+    assert.equal(project.runtimeMode, "sandbox");
+    assert.equal(project.sandboxMemory, "2g", "per-project memory overrides the global default");
+    assert.equal(project.sandboxCpus, 3, "per-project CPUs override the global default");
+    const grouped = project.sessions.find((session: any) => session.id === "s1");
+    assert.equal(grouped.group, "Task A");
+    assert.deepEqual(grouped.contextUsage, { used: 42000, limit: 100000 });
+    assert.equal(grouped.subagents?.[0]?.agent, "explore");
+    assert.equal(grouped.subagents?.[0]?.description, "Find relevant files");
+    assert.equal(grouped.subagents?.[0]?.status, "running");
+    assert.equal(project.sessions.find((session: any) => session.id === "s2").group, undefined);
+
+    const defaults = snapshot.projects.find((item) => item.name === "defaults");
+    assert.ok(defaults);
+    assert.equal(defaults.sandboxMemory, "800m", "projects without overrides inherit global limits");
+    assert.equal(defaults.sandboxCpus, 1);
+  } finally {
+    await host.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("sessions can be grouped, moved out of a group and a group renamed", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "opencode-host-"));
   const host = new OpenCodeHost({ userDataPath: dir });

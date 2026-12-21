@@ -5,7 +5,7 @@ import path from "node:path";
 import { ChatV2Manager, DEFAULT_HISTORY_INITIAL_PAGE_SIZE, DEFAULT_HISTORY_OLDER_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE, MIN_HISTORY_PAGE_SIZE, isMissingSessionMessage, isV2SessionMissingError, type V2Event, type V2RuntimeStatus } from "./chatv2";
 import type { ChatV2Delivery } from "../src/types";
 import { type ChatV2SessionState, type ChatV2Snapshot } from "../src/types";
-import { DesktopSyncServer, type SyncCommand, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus } from "./sync";
+import { DesktopSyncServer, type SyncCommand, type SyncContextUsage, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus, type SyncSubagent } from "./sync";
 import { mapV2MessagesToSync, v2RunStatusToSync, V2PartRouter } from "./sync-v2";
 import { buildRestoredContextPrompt } from "./chatv2-events";
 
@@ -589,6 +589,8 @@ export class OpenCodeHost extends EventEmitter {
     status?: string;
     lastTurn?: SyncLastTurn;
     model?: { providerID: string; id: string; variant?: string };
+    contextUsage?: SyncContextUsage;
+    subagents?: SyncSubagent[];
     pendingQuestions?: SyncQuestion[];
     pendingPermissions?: SyncPermission[];
     historyReady?: boolean;
@@ -610,6 +612,8 @@ export class OpenCodeHost extends EventEmitter {
         status: effectiveV2Status(cached.state),
         ...(cached.state.lastTurn ? { lastTurn: cached.state.lastTurn } : {}),
         ...(cached.state.model ? { model: cached.state.model } : {}),
+        ...(cached.state.contextUsage ? { contextUsage: cached.state.contextUsage } : {}),
+        ...(cached.state.subagents?.length ? { subagents: cached.state.subagents } : {}),
         ...(cached.state.pendingQuestions.length ? { pendingQuestions: cached.state.pendingQuestions as SyncQuestion[] } : {}),
         ...(cached.state.pendingPermissions.length ? { pendingPermissions: cached.state.pendingPermissions as SyncPermission[] } : {}),
       };
@@ -677,10 +681,13 @@ export class OpenCodeHost extends EventEmitter {
           title: session.title,
           updatedAt: session.updatedAt,
           ...(session.createdAt ? { createdAt: session.createdAt } : {}),
+          ...(session.group ? { group: session.group } : {}),
           ...(session.seenAt ? { seenAt: session.seenAt } : {}),
           ...(sync.status ? { status: sync.status } : {}),
           ...(sync.model ? { model: sync.model } : {}),
           ...(sync.lastTurn ? { lastTurn: sync.lastTurn } : {}),
+          ...(sync.contextUsage ? { contextUsage: sync.contextUsage } : {}),
+          ...(sync.subagents?.length ? { subagents: sync.subagents } : {}),
           ...(sync.pendingQuestions?.length ? { pendingQuestions: sync.pendingQuestions } : {}),
           ...(sync.pendingPermissions?.length ? { pendingPermissions: sync.pendingPermissions } : {}),
           ...(sync.historyReady === false ? { historyReady: false } : {}),
@@ -693,11 +700,15 @@ export class OpenCodeHost extends EventEmitter {
         projectPath(state.workspacePath, project.name),
         state.sandbox ? sandboxExecutable(state) : null,
       );
+      const sandboxMemory = project.sandboxMemory ?? state.sandboxMemory;
+      const sandboxCpus = project.sandboxCpus ?? state.sandboxCpus;
       projects.push({
         name: project.name,
         ...(project.model ? { model: project.model } : {}),
         runtimeState: runtime.state,
         runtimeMode: runtime.mode,
+        ...(state.sandbox && sandboxMemory ? { sandboxMemory } : {}),
+        ...(state.sandbox && sandboxCpus && sandboxCpus > 0 ? { sandboxCpus } : {}),
         activeSessionId: project.activeSessionId,
         sessions,
       });
@@ -716,7 +727,13 @@ export class OpenCodeHost extends EventEmitter {
         return;
       case "session": {
         const status = v2RunStatusToSync(effectiveV2Status(event.state));
-        const message = { ...base, status, sessionStatus: status };
+        const message = {
+          ...base,
+          status,
+          sessionStatus: status,
+          ...(event.state.contextUsage ? { contextUsage: event.state.contextUsage } : {}),
+          ...(event.state.subagents ? { subagents: event.state.subagents } : {}),
+        };
         if (status === "running") server.publish(message);
         else server.publishNotification(message);
         if (status !== "running") void server.publishSnapshot();

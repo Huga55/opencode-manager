@@ -75,18 +75,43 @@ export type SyncPermission = {
   message?: string;
 };
 
+export type SyncContextUsage = {
+  used: number;
+  limit: number;
+  compactionTrigger?: number;
+  compactionCount?: number;
+  compacted?: boolean;
+};
+
+export type SyncSubagent = {
+  sessionId: string;
+  parentSessionId?: string;
+  agent?: string;
+  description?: string;
+  title?: string;
+  status: "running" | "waiting" | "completed" | "failed" | "cancelled";
+  startedAt?: number;
+  updatedAt?: number;
+  completedAt?: number;
+};
+
 export type SyncSnapshot = {
   projects: Array<{
     name: string;
     model?: string;
     runtimeState?: "starting" | "running" | "stopping" | "stopped";
     runtimeMode?: "local" | "sandbox";
+    /** Effective SBX limits when the desktop is in sandbox mode. */
+    sandboxMemory?: string;
+    sandboxCpus?: number;
     activeSessionId: string;
     sessions: Array<{
       id: string;
       title: string;
       updatedAt: number;
       createdAt?: number;
+      /** Desktop sidebar group for this session, shared with the phone. */
+      group?: string;
       /** Shared read marker; the phone uses it to keep unread state in sync with desktop. */
       seenAt?: number;
       /** False while remote history is still warming; the phone must keep its current messages. */
@@ -97,6 +122,10 @@ export type SyncSnapshot = {
       status?: string;
       model?: { providerID: string; id: string; variant?: string };
       lastTurn?: SyncLastTurn;
+      /** Context-window occupancy probe for the current session. */
+      contextUsage?: SyncContextUsage;
+      /** Background child sessions owned by this session, including who is working. */
+      subagents?: SyncSubagent[];
       pendingQuestions?: SyncQuestion[];
       pendingPermissions?: SyncPermission[];
       messages: Array<{
