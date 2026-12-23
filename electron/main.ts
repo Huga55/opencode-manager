@@ -7,7 +7,7 @@ import { copyFile, cp, lstat, mkdir, readFile, readdir, realpath, rename, rmdir,
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SyncStatus } from "./sync";
-import { assertInsideProject, mediaMime, safeFilePath } from "./media";
+import { assertInsideProject, resolveProjectFilePath, resolveProjectMedia, safeFilePath } from "./media";
 import { sandboxNameForCwd, type V2Event } from "./chatv2";
 import { LogStore, type AppLogLine } from "./logs";
 import { sortFileEntries } from "../src/fileSort";
@@ -288,13 +288,10 @@ app.whenReady().then(async () => {
       const state = await loadState();
       if (!state.projects.some((project) => project.name === projectName)) return new Response("Not found", { status: 404 });
       const root = projectPath(state.workspacePath, projectName);
-      const file = safeFilePath(root, relative);
-      const [rootRealPath, fileRealPath] = await Promise.all([realpath(root), realpath(file)]);
-      assertInsideProject(rootRealPath, fileRealPath);
-      const info = await stat(fileRealPath);
-      if (!info.isFile()) return new Response("Not found", { status: 404 });
-      const mime = mediaMime(fileRealPath);
-      const size = info.size;
+      const media = await resolveProjectMedia(root, relative);
+      const fileRealPath = media.filePath;
+      const mime = media.mime;
+      const size = media.size;
       const range = request.headers.get("range");
       if (range) {
         const match = /^bytes=(\d*)-(\d*)$/.exec(range);
@@ -661,15 +658,10 @@ ipcMain.handle("file:read", async (_event, projectName: string, relative: string
 
 ipcMain.handle("file:open-external", async (_event, projectName: string, relative: string) => {
   const state = await loadState();
+  if (!state.projects.some((project) => project.name === projectName)) throw new Error("Project not found.");
+  if (!state.workspacePath) throw new Error("Choose a projects folder first.");
   const root = projectPath(state.workspacePath, projectName);
-  const location = safeFilePath(root, relative);
-  const [rootRealPath, locationRealPath, info] = await Promise.all([
-    realpath(root),
-    realpath(location),
-    stat(location),
-  ]);
-  assertInsideProject(rootRealPath, locationRealPath);
-  if (!info.isFile()) throw new Error("This item is not a file.");
+  const locationRealPath = await resolveProjectFilePath(root, relative);
   const error = await shell.openPath(locationRealPath);
   if (error) throw new Error(error);
 });

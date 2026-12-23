@@ -1,3 +1,4 @@
+import type { Stats } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
 
@@ -154,12 +155,9 @@ export function mediaPathCandidates(root: string, requested: string): string[] {
   return candidates;
 }
 
-/**
- * Resolve a project-local media file without allowing traversal outside the project root.
- * The request may be project-relative or an absolute path in another path notation that points
- * inside the project.
- */
-export async function resolveProjectMedia(root: string, requested: string): Promise<ResolvedMedia> {
+type ProjectFile = { filePath: string; info: Stats };
+
+async function resolveExistingProjectFile(root: string, requested: string): Promise<ProjectFile> {
   const candidates = mediaPathCandidates(root, requested);
   if (!candidates.length) throw new Error("Invalid media path.");
   const rootResolved = path.resolve(root);
@@ -182,22 +180,37 @@ export async function resolveProjectMedia(root: string, requested: string): Prom
         lastError = new Error("Media not found.");
         continue;
       }
-      const kind = mediaKind(fileReal);
-      if (!kind) throw new Error("Unsupported media type.");
-      return {
-        filePath: fileReal,
-        mime: mediaMime(fileReal),
-        kind,
-        size: info.size,
-        mtimeMs: info.mtimeMs,
-        etag: `"${info.size.toString(16)}-${Math.trunc(info.mtimeMs).toString(16)}"`,
-      };
+      return { filePath: fileReal, info };
     } catch (error) {
       if (error instanceof Error && /outside the project/.test(error.message)) outsideError = error;
       else lastError = error instanceof Error ? error : new Error(String(error));
     }
   }
   throw outsideError ?? lastError ?? new Error("Media not found.");
+}
+
+/** Resolve any existing project file using the same sandbox/Windows path aliases as media. */
+export async function resolveProjectFilePath(root: string, requested: string): Promise<string> {
+  return (await resolveExistingProjectFile(root, requested)).filePath;
+}
+
+/**
+ * Resolve a project-local media file without allowing traversal outside the project root.
+ * The request may be project-relative or an absolute path in another path notation that points
+ * inside the project.
+ */
+export async function resolveProjectMedia(root: string, requested: string): Promise<ResolvedMedia> {
+  const { filePath, info } = await resolveExistingProjectFile(root, requested);
+  const kind = mediaKind(filePath);
+  if (!kind) throw new Error("Unsupported media type.");
+  return {
+    filePath,
+    mime: mediaMime(filePath),
+    kind,
+    size: info.size,
+    mtimeMs: info.mtimeMs,
+    etag: `"${info.size.toString(16)}-${Math.trunc(info.mtimeMs).toString(16)}"`,
+  };
 }
 
 export type ByteRange = { start: number; end: number };

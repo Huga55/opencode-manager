@@ -75,6 +75,41 @@ test("malformed markdown and error-like output stays literal text", () => {
   assert.equal(blocks[0].children.some((node) => node.kind === "link"), false, "unsafe link schemes are never parsed as links");
 });
 
+test("local media links are parsed for desktop viewing but website URLs stay ordinary links", () => {
+  const blocks = parseMarkdown([
+    "[Фото](/e/my/agent-job/all%20jobs/project/renders/model-cand-01.webp)",
+    "",
+    "![Видео](output/demo.mp4)",
+    "",
+    "ocfile://media?project=demo&path=renders%2Fshot.png",
+    "",
+    "[site](https://example.com/photo.png)",
+  ].join("\n"));
+  assert.equal(blocks[0]?.kind, "paragraph");
+  if (blocks[0]?.kind !== "paragraph") return;
+  const photo = blocks[0].children.find((node) => node.kind === "link");
+  assert.equal(photo?.kind === "link" ? photo.localMedia?.path : undefined, "/e/my/agent-job/all jobs/project/renders/model-cand-01.webp");
+  assert.equal(photo?.kind === "link" ? photo.localMedia?.kind : undefined, "image");
+
+  assert.equal(blocks[1]?.kind, "paragraph");
+  if (blocks[1]?.kind !== "paragraph") return;
+  const video = blocks[1].children.find((node) => node.kind === "link");
+  assert.equal(video?.kind === "link" ? video.localMedia?.kind : undefined, "video");
+  assert.equal(video?.kind === "link" ? video.localMedia?.path : undefined, "output/demo.mp4");
+
+  assert.equal(blocks[2]?.kind, "paragraph");
+  if (blocks[2]?.kind !== "paragraph") return;
+  const ocfile = blocks[2].children.find((node) => node.kind === "link");
+  assert.equal(ocfile?.kind === "link" ? ocfile.localMedia?.project : undefined, "demo");
+  assert.equal(ocfile?.kind === "link" ? ocfile.localMedia?.path : undefined, "renders/shot.png");
+
+  assert.equal(blocks[3]?.kind, "paragraph");
+  if (blocks[3]?.kind !== "paragraph") return;
+  const website = blocks[3].children.find((node) => node.kind === "link");
+  assert.equal(website?.kind === "link" ? website.localMedia : undefined, undefined);
+  assert.equal(website?.kind === "link" ? website.href : undefined, "https://example.com/photo.png");
+});
+
 test("copy helper returns the raw markdown text parts only", () => {
   const raw = rawMarkdownText([
     { kind: "text", text: "**answer**" },

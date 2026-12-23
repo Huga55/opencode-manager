@@ -6,14 +6,79 @@
  * or partial markup during streaming cannot throw or hide error output.
  */
 
+export type MarkdownMediaKind = "image" | "video" | "audio";
+
+export type MarkdownLocalMedia = {
+  path: string;
+  kind: MarkdownMediaKind;
+  project?: string;
+};
+
 export type MarkdownInline =
   | { kind: "text"; text: string }
   | { kind: "strong"; children: MarkdownInline[] }
   | { kind: "em"; children: MarkdownInline[] }
   | { kind: "del"; children: MarkdownInline[] }
   | { kind: "code"; text: string }
-  | { kind: "link"; href: string; children: MarkdownInline[] }
+  | { kind: "link"; href: string; localMedia?: MarkdownLocalMedia; children: MarkdownInline[] }
   | { kind: "break" };
+
+const MEDIA_EXTENSIONS: Record<string, MarkdownMediaKind> = {
+  png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", bmp: "image", svg: "image",
+  avif: "image", ico: "image", heic: "image", heif: "image",
+  mp4: "video", webm: "video", ogv: "video", mov: "video", m4v: "video", mkv: "video", "3gp": "video",
+  mp3: "audio", wav: "audio", ogg: "audio", m4a: "audio", aac: "audio", flac: "audio", opus: "audio",
+};
+
+export function localMediaKind(fileName: string): MarkdownMediaKind | undefined {
+  const clean = fileName.split(/[?#]/)[0]?.replace(/\/+$/, "") ?? "";
+  const dot = clean.lastIndexOf(".");
+  if (dot < 0) return undefined;
+  return MEDIA_EXTENSIONS[clean.slice(dot + 1).toLowerCase()];
+}
+
+/**
+ * Parse a project-local media destination from Markdown links, file:// URIs, desktop ocfile://
+ * links or sandbox/Windows absolute paths. Website links and non-media files return undefined.
+ */
+export function parseLocalMediaTarget(raw: string): MarkdownLocalMedia | undefined {
+  const destination = raw.trim();
+  if (!destination) return undefined;
+  let project: string | undefined;
+  let path = destination;
+  if (/^ocfile:\/\//i.test(destination)) {
+    try {
+      const url = new URL(destination);
+      project = url.searchParams.get("project") ?? undefined;
+      path = url.searchParams.get("path") ?? "";
+    } catch {
+      return undefined;
+    }
+  } else if (/^file:\/\//i.test(destination)) {
+    try {
+      const url = new URL(destination);
+      path = decodeURIComponent(url.pathname);
+      if (/^\/[A-Za-z]:\//.test(path)) path = path.slice(1);
+    } catch {
+      return undefined;
+    }
+  } else {
+    if (destination.includes("://")) return undefined;
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(destination) && !/^[A-Za-z]:[\\/]/.test(destination)) return undefined;
+    try {
+      path = decodeURIComponent(destination);
+    } catch {
+      /* keep the raw path if it contains a literal percent sign */
+    }
+    path = path.split("#")[0]!.split("?")[0]!;
+  }
+  path = path.replace(/\\/g, "/").trim();
+  while (path.startsWith("./")) path = path.slice(2);
+  if (!path || path.includes("\0")) return undefined;
+  const kind = localMediaKind(path);
+  if (!kind) return undefined;
+  return { path, kind, ...(project ? { project } : {}) };
+}
 
 export type MarkdownAlign = "left" | "center" | "right" | undefined;
 
@@ -93,6 +158,15 @@ function tryEmphasis(text: string, start: number, marker: string, depth: number)
   return undefined;
 }
 
+function parseDestination(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("<")) {
+    const end = trimmed.indexOf(">");
+    if (end > 1) return trimmed.slice(1, end).trim();
+  }
+  return /^(.+?)\s+["'][^"']*["']$/.exec(trimmed)?.[1]?.trim() ?? trimmed;
+}
+
 function parseLink(text: string, start: number, depth: number): { node: MarkdownInline; end: number } | undefined {
   // `start` points at `[`.
   const close = findUnescaped(text, "]", start + 1);
@@ -109,13 +183,15 @@ function parseLink(text: string, start: number, depth: number): { node: Markdown
     index += 1;
   }
   if (depthParen !== 0) return undefined;
-  const destination = text.slice(close + 2, index - 1).trim();
-  const withoutTitle = /^(\S+)(?:\s+["'][^"']*["'])?$/.exec(destination)?.[1] ?? destination;
-  const href = safeHref(withoutTitle);
-  if (!href) return undefined;
+  const destination = parseDestination(text.slice(close + 2, index - 1));
+  const localMedia = parseLocalMediaTarget(destination);
+  const href = localMedia ? undefined : safeHref(destination);
+  if (!href && !localMedia) return undefined;
   const label = text.slice(start + 1, close);
   return {
-    node: { kind: "link", href, children: parseInline(label, depth + 1) },
+    node: localMedia
+      ? { kind: "link", href: localMedia.path, localMedia, children: parseInline(label, depth + 1) }
+      : { kind: "link", href: href!, children: parseInline(label, depth + 1) },
     end: index,
   };
 }
@@ -210,6 +286,26 @@ function parseInline(text: string, depth = 0): MarkdownInline[] {
       break;
     }
     if (handled) continue;
+
+    if (
+      (index === 0 || /[\s([{"'«„>]/.test(text[index - 1]!)) &&
+      !/[\s([{"'«„>]/.test(char)
+    ) {
+      let end = index;
+      while (end < text.length && !/\s/.test(text[end]!) && !/[<>"']/.test(text[end]!)) end += 1;
+      const token = text.slice(index, end);
+      const trimmed = token.replace(/[.,;:!?)\]}]+$/, "");
+      if (trimmed.length >= 3) {
+        const localMedia = parseLocalMediaTarget(trimmed);
+        if (localMedia) {
+          flush();
+          out.push({ kind: "link", href: localMedia.path, localMedia, children: [{ kind: "text", text: trimmed }] });
+          if (trimmed.length < token.length) buffer += token.slice(trimmed.length);
+          index = end;
+          continue;
+        }
+      }
+    }
 
     buffer += char;
     index += 1;

@@ -619,7 +619,9 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .v2-markdown li > p { margin:.25em 0; }
 .v2-markdown blockquote { margin:.7em 0; padding:.1em 0 .1em 12px; border-left:2px solid #4b5b33; color:var(--muted); }
 .v2-markdown hr { margin:1em 0; border:0; border-top:1px solid var(--line); }
-.v2-markdown a { color:var(--accent); text-decoration:underline; text-underline-offset:2px; }
+.v2-markdown a, .v2-markdown .md-media-link { color:var(--accent); text-decoration:underline; text-underline-offset:2px; }
+.v2-markdown button.md-media-link { display:inline; padding:0; border:0; background:none; font:inherit; cursor:pointer; }
+.v2-markdown button.md-media-link:hover { color:#dcff8f; }
 .v2-markdown strong { color:#f2f4f7; font-weight:650; }
 .v2-markdown em { font-style:italic; }
 .v2-markdown del { color:var(--meta); }

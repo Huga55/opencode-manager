@@ -51,6 +51,7 @@ import { directoryCacheEntriesForProject, directoryCacheEntry, directoryCacheKey
 import { findFileSearchMatches, stepFileSearchMatch } from "./fileSearch";
 import { sortFileEntries } from "./fileSort";
 import { V2ActivityBlock, V2FeedMessage, V2SubagentCard } from "./chatV2View";
+import type { MarkdownLocalMedia } from "./markdownParser";
 import { ModelPicker } from "./modelPicker";
 import {
   buildFormAnswer,
@@ -1613,6 +1614,20 @@ export default function App() {
     else await createFileWithName(name);
   };
 
+  const openLocalMediaLink = useCallback((media: MarkdownLocalMedia) => {
+    if (!project) return;
+    if (openFile?.dirty) {
+      setError(t("saveFileBeforePreview"));
+      return;
+    }
+    setOpenFile(null);
+    setOpenMedia({
+      path: media.path,
+      kind: media.kind,
+      url: `ocfile://media?project=${encodeURIComponent(project.name)}&path=${encodeURIComponent(media.path)}`,
+    });
+  }, [project, openFile?.dirty, t]);
+
   const openEntry = async (entry: FileEntry) => {
     if (!project || entry.directory) return;
     const kind = mediaKind(entry.name);
@@ -2945,6 +2960,7 @@ export default function App() {
                           item={item}
                           language={language}
                           renderMarkdown={renderMarkdown}
+                          onOpenMedia={openLocalMediaLink}
                           sending={v2SessionState?.status === "starting" && item.message.role === "user" && item.message.status === "pending"}
                         />
                       )
@@ -2960,6 +2976,7 @@ export default function App() {
                         snapshot={project ? v2Snapshots[`${project.name}::${subagent.sessionId}`] : undefined}
                         language={language}
                         renderMarkdown={renderMarkdown}
+                        onOpenMedia={openLocalMediaLink}
                       />
                     ))}
                   </div>

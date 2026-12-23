@@ -12,14 +12,18 @@ import {
 import { translate, type Language } from "./i18n";
 import type { ChatV2Part, ChatV2Snapshot, ChatV2Subagent } from "./types";
 import { ChatMarkdown } from "./chatMarkdown";
-import { rawMarkdownText } from "./markdownParser";
+import { rawMarkdownText, type MarkdownLocalMedia } from "./markdownParser";
 
 /** One normalized OpenCode part. Shared by normal messages, activity groups and actions. */
-export function V2PartContent({ part, markdown = false }: { part: ChatV2Part; markdown?: boolean }) {
+export function V2PartContent({ part, markdown = false, onOpenMedia }: {
+  part: ChatV2Part;
+  markdown?: boolean;
+  onOpenMedia?: (media: MarkdownLocalMedia) => void;
+}) {
   return (
     <div className={`v2-part v2-part-${part.kind} ${part.toolState ?? part.status ?? ""}`}>
       {part.kind === "text" && (markdown
-        ? <ChatMarkdown text={part.text ?? ""} />
+        ? <ChatMarkdown text={part.text ?? ""} onOpenMedia={onOpenMedia} />
         : <pre className="v2-text">{part.text}</pre>)}
       {part.kind === "reasoning" && <details className="v2-reasoning"><summary>Reasoning</summary><pre>{part.text}</pre></details>}
       {part.kind === "tool" && (
@@ -126,11 +130,12 @@ function subagentStatusLabel(language: Language, status: ChatV2Subagent["status"
  * in the background; the parent turn ends immediately, so without this card the chat looks idle
  * while the child keeps working (and spending tokens).
  */
-export function V2SubagentCard({ subagent, snapshot, language, renderMarkdown = true }: {
+export function V2SubagentCard({ subagent, snapshot, language, renderMarkdown = true, onOpenMedia }: {
   subagent: ChatV2Subagent;
   snapshot?: ChatV2Snapshot;
   language: Language;
   renderMarkdown?: boolean;
+  onOpenMedia?: (media: MarkdownLocalMedia) => void;
 }) {
   const running = subagent.status === "running" || subagent.status === "waiting";
   const [expanded, setExpanded] = useState(running);
@@ -178,7 +183,7 @@ export function V2SubagentCard({ subagent, snapshot, language, renderMarkdown = 
               language={language}
             />
           ) : (
-            <V2FeedMessage key={item.key} item={item} language={language} renderMarkdown={renderMarkdown} />
+            <V2FeedMessage key={item.key} item={item} language={language} renderMarkdown={renderMarkdown} onOpenMedia={onOpenMedia} />
           )
         ))}
       </div>
@@ -186,13 +191,14 @@ export function V2SubagentCard({ subagent, snapshot, language, renderMarkdown = 
   );
 }
 
-export function V2FeedMessage({ item, language, sending, renderMarkdown = true }: {
+export function V2FeedMessage({ item, language, sending, renderMarkdown = true, onOpenMedia }: {
   item: ChatV2FeedMessage;
   language: Language;
   /** The optimistic user row is still being delivered to OpenCode. */
   sending?: boolean;
   /** Render assistant text as Markdown; false shows raw Markdown source for exact copying. */
   renderMarkdown?: boolean;
+  onOpenMedia?: (media: MarkdownLocalMedia) => void;
 }) {
   const { message } = item;
   const label = message.role === "user" ? translate(language, "you") : message.role === "assistant" ? translate(language, "openCode") : message.role;
@@ -241,7 +247,7 @@ export function V2FeedMessage({ item, language, sending, renderMarkdown = true }
         </div>
         <div className="v2-parts">
           {item.parts.map((part) => (
-            <V2PartContent key={part.id} part={part} markdown={renderMarkdown} />
+            <V2PartContent key={part.id} part={part} markdown={renderMarkdown} onOpenMedia={onOpenMedia} />
           ))}
         </div>
       </div>
