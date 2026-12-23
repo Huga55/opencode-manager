@@ -1,12 +1,13 @@
 import { createHash, randomBytes, randomUUID, X509Certificate } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer, type Server as HttpsServer } from "node:https";
-import { constants } from "node:fs";
+import { constants, createReadStream } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import { generate } from "selfsigned";
+import { parseByteRange, resolveProjectMedia } from "./media";
 
 const PORT = 47621;
 const PAIRING_TTL_MS = 60_000;
@@ -256,6 +257,7 @@ export class DesktopSyncServer {
   private readonly getSnapshot: () => Promise<SyncSnapshot>;
   private readonly onStatus: (status: SyncStatus) => void;
   private readonly onCommand: (deviceId: string, command: SyncCommand) => Promise<unknown>;
+  private readonly resolveProjectRoot: (projectName: string) => Promise<string>;
   private readonly devices = new Map<string, StoredDevice>();
   private readonly connected = new Map<string, WebSocket>();
   private readonly permissionUpdates = new Set<string>();
@@ -275,12 +277,14 @@ export class DesktopSyncServer {
     getSnapshot: () => Promise<SyncSnapshot>,
     onStatus: (status: SyncStatus) => void,
     onCommand: (deviceId: string, command: SyncCommand) => Promise<unknown>,
+    resolveProjectRoot: (projectName: string) => Promise<string>,
   ) {
     this.devicesPath = path.join(userDataPath, "sync-devices.json");
     this.certificatePath = path.join(userDataPath, "sync-tls.json");
     this.getSnapshot = getSnapshot;
     this.onStatus = onStatus;
     this.onCommand = onCommand;
+    this.resolveProjectRoot = resolveProjectRoot;
   }
 
   async load(): Promise<void> {
@@ -573,6 +577,14 @@ export class DesktopSyncServer {
 
   private async handleHttpRequest(request: IncomingMessage, res: ServerResponse): Promise<void> {
     const requestUrl = new URL(request.url ?? "/", "https://localhost");
+    if (requestUrl.pathname === "/media") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        response(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      await this.handleMediaRequest(request, requestUrl, res);
+      return;
+    }
     if (request.method !== "POST" || requestUrl.pathname !== "/pair") {
       response(res, 404, { error: "Not found." });
       return;
@@ -629,6 +641,79 @@ export class DesktopSyncServer {
     }
     response(res, 200, { deviceId: device.id, token: device.token } satisfies PairResponse);
     this.publishStatus();
+  }
+
+  /**
+   * Authenticated local media fetch for the paired phone's in-app viewer. Only images and videos
+   * inside a known project folder are served; paths are confined to that project root.
+   */
+  private async handleMediaRequest(request: IncomingMessage, requestUrl: URL, res: ServerResponse): Promise<void> {
+    const authorization = request.headers.authorization;
+    const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : "";
+    const device = [...this.devices.values()].find((item) => item.token === token);
+    if (!device) {
+      response(res, 401, { error: "Unauthorized." });
+      return;
+    }
+    device.lastSeenAt = Date.now();
+    const projectName = requestUrl.searchParams.get("project")?.trim() ?? "";
+    const requestedPath = requestUrl.searchParams.get("path") ?? "";
+    if (!projectName || projectName.length > 200 || !requestedPath || requestedPath.length > 4096) {
+      response(res, 400, { error: "Invalid media request." });
+      return;
+    }
+    let media;
+    try {
+      const root = await this.resolveProjectRoot(projectName);
+      media = await resolveProjectMedia(root, requestedPath);
+    } catch {
+      response(res, 404, { error: "Media not found." });
+      return;
+    }
+    if (media.kind !== "image" && media.kind !== "video") {
+      response(res, 415, { error: "Unsupported media type." });
+      return;
+    }
+    const headers: Record<string, string> = {
+      "content-type": media.mime,
+      "accept-ranges": "bytes",
+      "cache-control": "private, no-cache",
+      etag: media.etag,
+      "last-modified": new Date(media.mtimeMs).toUTCString(),
+    };
+    const ifNoneMatch = request.headers["if-none-match"];
+    if (ifNoneMatch && ifNoneMatch.split(",").some((value) => value.trim() === media.etag || value.trim() === "*")) {
+      res.writeHead(304, headers);
+      res.end();
+      return;
+    }
+    const rangeHeader = typeof request.headers.range === "string" ? request.headers.range : undefined;
+    const range = parseByteRange(rangeHeader, media.size);
+    if (range === "invalid") {
+      res.writeHead(416, { ...headers, "content-range": `bytes */${media.size}` });
+      res.end();
+      return;
+    }
+    const start = range?.start ?? 0;
+    const end = range?.end ?? media.size - 1;
+    const responseHeaders = {
+      ...headers,
+      "content-length": String(end - start + 1),
+      ...(range ? { "content-range": `bytes ${start}-${end}/${media.size}` } : {}),
+    };
+    if (request.method === "HEAD" || media.size === 0) {
+      res.writeHead(range ? 206 : 200, responseHeaders);
+      res.end();
+      return;
+    }
+    const stream = createReadStream(media.filePath, { start, end });
+    res.writeHead(range ? 206 : 200, responseHeaders);
+    stream.on("error", () => {
+      if (!res.headersSent) response(res, 500, { error: "Could not read media." });
+      else res.destroy();
+    });
+    res.on("close", () => stream.destroy());
+    stream.pipe(res);
   }
 
   private async sendSnapshot(socket: WebSocket, device?: StoredDevice): Promise<void> {

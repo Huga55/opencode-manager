@@ -27,6 +27,7 @@
     "../electron/chatv2-cache.ts",
     "../electron/chatv2-interactions.ts",
     "../electron/sync-v2.ts",
+    "../electron/media.ts",
     "../electron/host.ts",
     "./**/*.test.ts"
   ]

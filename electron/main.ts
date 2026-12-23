@@ -7,6 +7,7 @@ import { copyFile, cp, lstat, mkdir, readFile, readdir, realpath, rename, rmdir,
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SyncStatus } from "./sync";
+import { assertInsideProject, mediaMime, safeFilePath } from "./media";
 import { sandboxNameForCwd, type V2Event } from "./chatv2";
 import { LogStore, type AppLogLine } from "./logs";
 import { sortFileEntries } from "../src/fileSort";
@@ -57,34 +58,6 @@ protocol.registerSchemesAsPrivileged([{
   scheme: "ocfile",
   privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
 }]);
-
-const MEDIA_MIME: Record<string, string> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
-  ".bmp": "image/bmp",
-  ".svg": "image/svg+xml",
-  ".avif": "image/avif",
-  ".ico": "image/x-icon",
-  ".mp4": "video/mp4",
-  ".webm": "video/webm",
-  ".ogv": "video/ogg",
-  ".mov": "video/quicktime",
-  ".m4v": "video/mp4",
-  ".mp3": "audio/mpeg",
-  ".wav": "audio/wav",
-  ".ogg": "audio/ogg",
-  ".m4a": "audio/mp4",
-  ".aac": "audio/aac",
-  ".flac": "audio/flac",
-  ".opus": "audio/ogg",
-};
-
-function mediaMime(filePath: string): string {
-  return MEDIA_MIME[path.extname(filePath).toLowerCase()] ?? "application/octet-stream";
-}
 
 const gitBashCandidates = [
   process.env.PROGRAMFILES && path.join(process.env.PROGRAMFILES, "Git", "bin", "bash.exe"),
@@ -193,21 +166,6 @@ function diagnosticText(error: unknown): string {
   return text.length > 1200 ? `${text.slice(0, 1197)}…` : text;
 }
 
-
-function safeFilePath(root: string, relativePath: string): string {
-  const target = path.resolve(root, relativePath);
-  if (target !== root && !target.startsWith(`${root}${path.sep}`)) {
-    throw new Error("File path is outside the project.");
-  }
-  return target;
-}
-
-function assertInsideProject(root: string, target: string): void {
-  const relative = path.relative(root, target);
-  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-    throw new Error("File path is outside the project.");
-  }
-}
 
 async function getEntries(directory: string, relative = ""): Promise<FileEntry[]> {
   const entries = await readdir(directory, { withFileTypes: true });

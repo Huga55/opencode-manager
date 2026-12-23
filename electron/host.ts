@@ -822,6 +822,12 @@ export class OpenCodeHost extends EventEmitter {
       () => this.buildSyncSnapshot(),
       (status: SyncStatus) => this.emit("sync-status", status),
       (deviceId, command) => this.handleSyncCommand(deviceId, command),
+      async (projectName) => {
+        const state = await this.loadState();
+        if (!state.projects.some((project) => project.name === projectName)) throw new Error("Project not found.");
+        if (!state.workspacePath) throw new Error("Choose a projects folder first.");
+        return projectPath(state.workspacePath, projectName);
+      },
     );
     await this.syncServer.load();
     const state = await this.loadState();
