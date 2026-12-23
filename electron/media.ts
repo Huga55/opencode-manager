@@ -77,48 +77,127 @@ export type ResolvedMedia = {
   etag: string;
 };
 
+/** Convert Windows drive, WSL (/mnt/e) and Git-Bash/MSYS (/e, /cygdrive/e) paths to one form. */
+function toPosixAlias(value: string): string {
+  let normalized = value.replace(/\\/g, "/");
+  normalized = normalized.replace(/^\/mnt\/([A-Za-z])(?=\/|$)/, (_, drive: string) => `/${drive.toLowerCase()}`);
+  normalized = normalized.replace(/^\/cygdrive\/([A-Za-z])(?=\/|$)/, (_, drive: string) => `/${drive.toLowerCase()}`);
+  const drive = /^([A-Za-z]):(\/.*|$)/.exec(normalized);
+  if (drive) {
+    const rest = drive[2] || "/";
+    normalized = `/${drive[1].toLowerCase()}${rest.startsWith("/") ? rest : `/${rest}`}`;
+  }
+  const absolute = normalized.startsWith("/");
+  const collapsed = path.posix.normalize(normalized);
+  return absolute && !collapsed.startsWith("/") ? `/${collapsed}` : collapsed;
+}
+
+function rootPathForAlias(root: string): string {
+  if (/^[A-Za-z]:[\\/]/.test(root)) return root.replace(/\\/g, "/");
+  return path.resolve(root).replace(/\\/g, "/");
+}
+
+/**
+ * Candidate project-relative paths for a media request. Agents often emit absolute paths in
+ * sandbox/WSL notation (/e/my/project/... or /mnt/e/...), while the desktop project folder uses
+ * a Windows drive path (E:\my\project\...), or a path relative to the workspace root.
+ */
+export function mediaPathCandidates(root: string, requested: string): string[] {
+  let cleaned = requested.trim();
+  if (!cleaned || cleaned.includes("\0")) return [];
+  if (/^file:\/\//i.test(cleaned)) {
+    try {
+      const url = new URL(cleaned);
+      let pathname = decodeURIComponent(url.pathname);
+      if (/^\/[A-Za-z]:\//.test(pathname)) pathname = pathname.slice(1);
+      cleaned = pathname;
+    } catch {
+      return [];
+    }
+  }
+  if (!cleaned) return [];
+  cleaned = cleaned.replace(/\\/g, "/");
+  const rootNormalized = rootPathForAlias(root).replace(/\/+$/, "");
+  const rootBase = rootNormalized.split("/").filter(Boolean).pop() ?? "";
+  const candidates: string[] = [];
+  const add = (value: string) => {
+    const relative = value.replace(/^\/+/, "").trim();
+    if (relative && !candidates.includes(relative)) candidates.push(relative);
+  };
+  const looksAbsolute = cleaned.startsWith("/") || /^[A-Za-z]:\//.test(cleaned) || /^\/\/[^/]/.test(cleaned);
+  const addWorkspaceRelative = (segments: string[], caseInsensitive: boolean) => {
+    if (!rootBase) return;
+    const wanted = caseInsensitive ? rootBase.toLowerCase() : rootBase;
+    const index = segments
+      .map((segment) => caseInsensitive ? segment.toLowerCase() : segment)
+      .lastIndexOf(wanted);
+    if (index >= 0 && index < segments.length - 1) add(segments.slice(index + 1).join("/"));
+  };
+  if (!looksAbsolute) {
+    add(cleaned);
+    addWorkspaceRelative(cleaned.split("/").filter(Boolean), false);
+    return candidates;
+  }
+  const compareInsensitive = /^[A-Za-z]:[\\/]/.test(root) || process.platform === "win32";
+  const rootAlias = toPosixAlias(rootNormalized);
+  const requestedAlias = toPosixAlias(cleaned);
+  const rootCompare = compareInsensitive ? rootAlias.toLowerCase() : rootAlias;
+  const requestedCompare = compareInsensitive ? requestedAlias.toLowerCase() : requestedAlias;
+  const rootPrefix = rootCompare.endsWith("/") ? rootCompare : `${rootCompare}/`;
+  if (requestedCompare.startsWith(rootPrefix)) {
+    add(requestedAlias.slice(rootAlias.endsWith("/") ? rootAlias.length : rootAlias.length + 1));
+  }
+  addWorkspaceRelative(requestedAlias.split("/").filter(Boolean), compareInsensitive);
+  const driveAlias = /^[A-Za-z]:\//.test(cleaned) || /^\/[A-Za-z](?:\/|$)/.test(requestedAlias) ||
+    requestedAlias.startsWith("/mnt/") || requestedAlias.startsWith("/cygdrive/");
+  if (!driveAlias) add(requestedAlias.replace(/^\/+/, ""));
+  return candidates;
+}
+
 /**
  * Resolve a project-local media file without allowing traversal outside the project root.
- * The request may be project-relative or an absolute path that points inside the project.
+ * The request may be project-relative or an absolute path in another path notation that points
+ * inside the project.
  */
 export async function resolveProjectMedia(root: string, requested: string): Promise<ResolvedMedia> {
-  let cleaned = requested.trim();
-  if (!cleaned || cleaned.includes("\0")) throw new Error("Invalid media path.");
-  if (/^file:\/\//i.test(cleaned)) {
-    const url = new URL(cleaned);
-    let pathname = decodeURIComponent(url.pathname);
-    if (/^\/[A-Za-z]:\//.test(pathname)) pathname = pathname.slice(1);
-    cleaned = pathname;
-  }
-  if (!cleaned) throw new Error("Invalid media path.");
-  cleaned = cleaned.replace(/\\/g, path.sep);
+  const candidates = mediaPathCandidates(root, requested);
+  if (!candidates.length) throw new Error("Invalid media path.");
   const rootResolved = path.resolve(root);
-  const absoluteRequest = path.isAbsolute(cleaned) || path.win32.isAbsolute(cleaned);
-  let target: string;
-  if (absoluteRequest) {
-    const absolute = path.resolve(cleaned);
-    // A leading slash is commonly used for root-relative Markdown links (`/preview.png`).
-    target = isInside(rootResolved, absolute)
-      ? absolute
-      : path.resolve(rootResolved, cleaned.replace(/^[\\/]+/, ""));
-  } else {
-    target = path.resolve(rootResolved, cleaned);
+  let outsideError: Error | undefined;
+  let lastError: Error | undefined;
+  for (const candidate of candidates) {
+    let target: string;
+    try {
+      target = path.resolve(rootResolved, candidate);
+      assertInsideProject(rootResolved, target);
+    } catch (error) {
+      outsideError = error instanceof Error ? error : new Error(String(error));
+      continue;
+    }
+    try {
+      const [rootReal, fileReal] = await Promise.all([realpath(rootResolved), realpath(target)]);
+      assertInsideProject(rootReal, fileReal);
+      const info = await stat(fileReal);
+      if (!info.isFile()) {
+        lastError = new Error("Media not found.");
+        continue;
+      }
+      const kind = mediaKind(fileReal);
+      if (!kind) throw new Error("Unsupported media type.");
+      return {
+        filePath: fileReal,
+        mime: mediaMime(fileReal),
+        kind,
+        size: info.size,
+        mtimeMs: info.mtimeMs,
+        etag: `"${info.size.toString(16)}-${Math.trunc(info.mtimeMs).toString(16)}"`,
+      };
+    } catch (error) {
+      if (error instanceof Error && /outside the project/.test(error.message)) outsideError = error;
+      else lastError = error instanceof Error ? error : new Error(String(error));
+    }
   }
-  assertInsideProject(rootResolved, target);
-  const [rootReal, fileReal] = await Promise.all([realpath(rootResolved), realpath(target)]);
-  assertInsideProject(rootReal, fileReal);
-  const info = await stat(fileReal);
-  if (!info.isFile()) throw new Error("Media not found.");
-  const kind = mediaKind(fileReal);
-  if (!kind) throw new Error("Unsupported media type.");
-  return {
-    filePath: fileReal,
-    mime: mediaMime(fileReal),
-    kind,
-    size: info.size,
-    mtimeMs: info.mtimeMs,
-    etag: `"${info.size.toString(16)}-${Math.trunc(info.mtimeMs).toString(16)}"`,
-  };
+  throw outsideError ?? lastError ?? new Error("Media not found.");
 }
 
 export type ByteRange = { start: number; end: number };

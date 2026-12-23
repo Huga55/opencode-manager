@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { mediaKind, mediaMime, parseByteRange, resolveProjectMedia } from "../../electron/media";
+import { mediaKind, mediaMime, mediaPathCandidates, parseByteRange, resolveProjectMedia } from "../../electron/media";
 
 test("media kinds and MIME types cover common photos and videos", () => {
   assert.equal(mediaKind("photo.PNG"), "image");
@@ -24,6 +24,19 @@ test("parseByteRange handles open, closed, suffix and invalid ranges", () => {
   assert.equal(parseByteRange("bytes=10-5", 100), "invalid");
   assert.equal(parseByteRange("items=0-1", 100), "invalid");
   assert.equal(parseByteRange("bytes=0-", 0), "invalid");
+});
+
+test("media path candidates map Windows drives, WSL/msys paths and workspace-relative links", () => {
+  const root = "E:\\my\\agent-job\\all jobs\\brand-based-photo-reator";
+  const relative = "lichi_2026-12-22_15-31/04_model/approved_photo/model-cand-01.webp";
+  const msys = "/e/my/agent-job/all jobs/brand-based-photo-reator/lichi_2026-12-22_15-31/04_model/approved_photo/model-cand-01.webp";
+  assert.deepEqual(mediaPathCandidates(root, msys), [relative]);
+  assert.deepEqual(mediaPathCandidates(root, `E:\\my\\agent-job\\all jobs\\brand-based-photo-reator\\${relative.replace(/\//g, "\\")}`), [relative]);
+  assert.deepEqual(mediaPathCandidates(root, `/mnt/e/my/agent-job/all jobs/brand-based-photo-reator/${relative}`), [relative]);
+  assert.deepEqual(mediaPathCandidates(root, `/cygdrive/e/my/agent-job/all jobs/brand-based-photo-reator/${relative}`), [relative]);
+  assert.deepEqual(mediaPathCandidates(root, `all jobs/brand-based-photo-reator/${relative}`), [`all jobs/brand-based-photo-reator/${relative}`, relative]);
+  assert.deepEqual(mediaPathCandidates("/tmp/demo", "/renders/preview.png"), ["renders/preview.png"]);
+  assert.deepEqual(mediaPathCandidates("/tmp/demo", "../secret.png"), ["../secret.png"]);
 });
 
 test("resolveProjectMedia resolves project files and rejects traversal", async () => {
