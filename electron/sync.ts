@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import { generate } from "selfsigned";
-import { parseByteRange, resolveProjectMedia } from "./media";
+import { parseByteRange, resolveProjectMedia, type MediaPreviewFactory } from "./media";
 
 const PORT = 47621;
 const PAIRING_TTL_MS = 60_000;
@@ -258,6 +258,7 @@ export class DesktopSyncServer {
   private readonly onStatus: (status: SyncStatus) => void;
   private readonly onCommand: (deviceId: string, command: SyncCommand) => Promise<unknown>;
   private readonly resolveProjectRoot: (projectName: string) => Promise<string>;
+  private readonly createMediaPreview?: MediaPreviewFactory;
   private readonly devices = new Map<string, StoredDevice>();
   private readonly connected = new Map<string, WebSocket>();
   private readonly permissionUpdates = new Set<string>();
@@ -278,6 +279,7 @@ export class DesktopSyncServer {
     onStatus: (status: SyncStatus) => void,
     onCommand: (deviceId: string, command: SyncCommand) => Promise<unknown>,
     resolveProjectRoot: (projectName: string) => Promise<string>,
+    createMediaPreview?: MediaPreviewFactory,
   ) {
     this.devicesPath = path.join(userDataPath, "sync-devices.json");
     this.certificatePath = path.join(userDataPath, "sync-tls.json");
@@ -285,6 +287,7 @@ export class DesktopSyncServer {
     this.onStatus = onStatus;
     this.onCommand = onCommand;
     this.resolveProjectRoot = resolveProjectRoot;
+    this.createMediaPreview = createMediaPreview;
   }
 
   async load(): Promise<void> {
@@ -672,6 +675,38 @@ export class DesktopSyncServer {
     }
     if (media.kind !== "image" && media.kind !== "video") {
       response(res, 415, { error: "Unsupported media type." });
+      return;
+    }
+    if (requestUrl.searchParams.get("preview") === "1") {
+      if (media.kind !== "image" || !this.createMediaPreview) {
+        response(res, 404, { error: "Preview unavailable." });
+        return;
+      }
+      const rawMaxEdge = Number(requestUrl.searchParams.get("maxEdge"));
+      const maxEdge = Number.isFinite(rawMaxEdge)
+        ? Math.min(2560, Math.max(320, Math.round(rawMaxEdge)))
+        : 1280;
+      try {
+        const preview = await this.createMediaPreview({
+          filePath: media.filePath,
+          projectName,
+          path: requestedPath,
+          maxEdge,
+        });
+        if (!preview || !preview.data.length) {
+          response(res, 404, { error: "Preview unavailable." });
+          return;
+        }
+        res.writeHead(200, {
+          "content-type": preview.mime,
+          "content-length": String(preview.data.length),
+          "cache-control": "private, no-cache",
+          "last-modified": new Date(media.mtimeMs).toUTCString(),
+        });
+        res.end(preview.data);
+      } catch {
+        response(res, 404, { error: "Preview unavailable." });
+      }
       return;
     }
     const headers: Record<string, string> = {

@@ -56,7 +56,7 @@ function appLog(message: string) {
 
 protocol.registerSchemesAsPrivileged([{
   scheme: "ocfile",
-  privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
+  privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
 }]);
 
 const gitBashCandidates = [
@@ -230,6 +230,72 @@ function showMainWindow(): void {
   mainWindow.focus();
 }
 
+async function createMediaPreview(request: {
+  filePath: string;
+  projectName: string;
+  path: string;
+  maxEdge: number;
+}): Promise<{ data: Buffer; mime: string } | undefined> {
+  const { filePath, projectName, path: requestedPath, maxEdge } = request;
+  try {
+    const image = nativeImage.createFromPath(filePath);
+    if (!image.isEmpty()) {
+      const { width, height } = image.getSize();
+      const scale = Math.min(1, maxEdge / Math.max(width, height));
+      if (scale >= 1) return undefined;
+      const resized = image.resize({
+        width: Math.max(1, Math.round(width * scale)),
+        height: Math.max(1, Math.round(height * scale)),
+        quality: "good",
+      });
+      const data = resized.toJPEG(72);
+      if (data.length) return { data, mime: "image/jpeg" };
+    }
+  } catch {
+    /* fall back to the Chromium decoder for formats nativeImage does not support */
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) return undefined;
+  try {
+    const url = `ocfile://media?project=${encodeURIComponent(projectName)}&path=${encodeURIComponent(requestedPath)}`;
+    const script = `(async () => {
+      try {
+        const response = await fetch(${JSON.stringify(url)}, { mode: "cors" });
+        if (!response.ok) return "";
+        const blob = await response.blob();
+        const bitmap = await createImageBitmap(blob);
+        const scale = Math.min(1, ${maxEdge} / Math.max(bitmap.width, bitmap.height));
+        if (!Number.isFinite(scale) || scale >= 1) return "";
+        const width = Math.max(1, Math.round(bitmap.width * scale));
+        const height = Math.max(1, Math.round(bitmap.height * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext("2d");
+        if (!context) return "";
+        context.drawImage(bitmap, 0, 0, width, height);
+        bitmap.close?.();
+        return canvas.toDataURL("image/jpeg", 0.72);
+      } catch {
+        return "";
+      }
+    })()`;
+    const dataUrl = await Promise.race([
+      mainWindow.webContents.executeJavaScript(script, true),
+      new Promise<string>((resolve) => {
+        const timer = setTimeout(() => resolve(""), 8_000);
+        timer.unref?.();
+      }),
+    ]);
+    const match = typeof dataUrl === "string"
+      ? /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i.exec(dataUrl)
+      : null;
+    if (!match) return undefined;
+    return { data: Buffer.from(match[2]!, "base64"), mime: match[1]! };
+  } catch {
+    return undefined;
+  }
+}
+
 function createTray(): void {
   if (tray) return;
   try {
@@ -279,6 +345,7 @@ app.whenReady().then(async () => {
     userDataPath: app.getPath("userData"),
     gitBashPath,
     log: (message) => appLog(message),
+    createMediaPreview,
   });
   protocol.handle("ocfile", async (request) => {
     try {
@@ -309,12 +376,18 @@ app.whenReady().then(async () => {
             "content-length": String(end - start + 1),
             "content-range": `bytes ${start}-${end}/${size}`,
             "accept-ranges": "bytes",
+            "access-control-allow-origin": "*",
           },
         });
       }
       const stream = Readable.toWeb(createReadStream(fileRealPath)) as unknown as ReadableStream;
       return new Response(stream, {
-        headers: { "content-type": mime, "content-length": String(size), "accept-ranges": "bytes" },
+        headers: {
+          "content-type": mime,
+          "content-length": String(size),
+          "accept-ranges": "bytes",
+          "access-control-allow-origin": "*",
+        },
       });
     } catch {
       return new Response("Not found", { status: 404 });

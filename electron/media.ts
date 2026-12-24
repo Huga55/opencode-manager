@@ -4,6 +4,17 @@ import path from "node:path";
 
 export type MediaKind = "image" | "video" | "audio";
 
+export type MediaPreviewRequest = {
+  filePath: string;
+  projectName: string;
+  path: string;
+  maxEdge: number;
+};
+
+export type MediaPreviewResult = { data: Buffer; mime: string };
+
+export type MediaPreviewFactory = (request: MediaPreviewRequest) => Promise<MediaPreviewResult | undefined>;
+
 /**
  * Media formats the desktop can preview locally and that a paired phone may fetch for its
  * in-app viewer. Keep the list aligned with both renderers (HTML media / Android MediaPlayer).

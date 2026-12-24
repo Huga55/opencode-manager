@@ -6,6 +6,7 @@ import { ChatV2Manager, DEFAULT_HISTORY_INITIAL_PAGE_SIZE, DEFAULT_HISTORY_OLDER
 import type { ChatV2Delivery } from "../src/types";
 import { type ChatV2SessionState, type ChatV2Snapshot } from "../src/types";
 import { DesktopSyncServer, type SyncCommand, type SyncContextUsage, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus, type SyncSubagent } from "./sync";
+import type { MediaPreviewFactory } from "./media";
 import { mapV2MessagesToSync, v2RunStatusToSync, V2PartRouter } from "./sync-v2";
 import { buildRestoredContextPrompt } from "./chatv2-events";
 
@@ -140,6 +141,7 @@ export type OpenCodeHostOptions = {
   userDataPath: string;
   gitBashPath?: string;
   log?: (message: string) => void;
+  createMediaPreview?: MediaPreviewFactory;
 };
 
 export class OpenCodeHost extends EventEmitter {
@@ -148,6 +150,7 @@ export class OpenCodeHost extends EventEmitter {
   private readonly cacheDir: string;
   private readonly gitBashPath?: string;
   private readonly log?: (message: string) => void;
+  private readonly createMediaPreview?: MediaPreviewFactory;
 
   private chatV2?: ChatV2Manager;
   private syncServer?: DesktopSyncServer;
@@ -179,6 +182,7 @@ export class OpenCodeHost extends EventEmitter {
     this.cacheDir = path.join(opts.userDataPath, "chatv2-cache");
     this.gitBashPath = opts.gitBashPath;
     this.log = opts.log;
+    this.createMediaPreview = opts.createMediaPreview;
   }
 
   private logLine(message: string) {
@@ -828,6 +832,7 @@ export class OpenCodeHost extends EventEmitter {
         if (!state.workspacePath) throw new Error("Choose a projects folder first.");
         return projectPath(state.workspacePath, projectName);
       },
+      this.createMediaPreview,
     );
     await this.syncServer.load();
     const state = await this.loadState();
