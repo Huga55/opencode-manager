@@ -660,8 +660,8 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .v2-markdown .md-code-block pre { margin:0; padding:10px 12px; overflow-x:auto; background:transparent; border:0; border-radius:0; color:#d6dce5; font-family:var(--mono); font-size:13px; line-height:1.55; white-space:pre; }
 .v2-markdown .md-code-block code { font-family:inherit; font-size:inherit; }
 .v2-markdown .md-table-wrap { margin:.7em 0; max-width:100%; overflow-x:auto; overflow-y:hidden; }
-.v2-markdown table { width:max-content; min-width:100%; border-collapse:collapse; font-size:.92em; }
-.v2-markdown th, .v2-markdown td { white-space:nowrap; overflow-wrap:normal; word-break:normal; padding:6px 10px; border:1px solid #282d35; vertical-align:top; }
+.v2-markdown table { width:100%; border-collapse:collapse; font-size:.92em; }
+.v2-markdown th, .v2-markdown td { min-width:128px; white-space:normal; overflow-wrap:break-word; word-break:normal; padding:6px 10px; border:1px solid #282d35; vertical-align:top; }
 .v2-markdown th { background:#14181d; color:var(--text-soft); font-weight:600; }
 .v2-reasoning { border:1px solid #2a2f36; border-radius:8px; background:#121519; padding:6px 8px; }
 .v2-reasoning summary { cursor:pointer; color:var(--subtle); font-size:12px; }
