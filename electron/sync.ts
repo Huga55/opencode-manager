@@ -687,7 +687,11 @@ export class DesktopSyncServer {
       res.end();
       return;
     }
-    const rangeHeader = typeof request.headers.range === "string" ? request.headers.range : undefined;
+    let rangeHeader = typeof request.headers.range === "string" ? request.headers.range : undefined;
+    const ifRange = request.headers["if-range"];
+    if (rangeHeader && typeof ifRange === "string" && ifRange.trim() !== media.etag) {
+      rangeHeader = undefined;
+    }
     const range = parseByteRange(rangeHeader, media.size);
     if (range === "invalid") {
       res.writeHead(416, { ...headers, "content-range": `bytes */${media.size}` });

@@ -194,6 +194,35 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .project-row .project-keepalive-pin { flex: 0 0 auto; margin-left: auto; color: var(--accent); }
 .project-row .project-keepalive-pin ~ .row-chevron { margin-left: 0; }
 .work-area { grid-column: 3; grid-row: 2; display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
+.app-shell.chat-fullscreen { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.app-shell.chat-fullscreen > .topbar, .app-shell.chat-fullscreen > .project-sidebar, .app-shell.chat-fullscreen > .files-panel { display: none; }
+.app-shell.chat-fullscreen > .work-area { grid-column: 1; grid-row: 1; }
+.app-shell.chat-fullscreen .session-tab-bar { display: none; }
+.app-shell.chat-fullscreen .messages { max-width: min(1500px, calc(100vw - 72px)); }
+.app-shell.chat-fullscreen .composer { max-width: min(1480px, calc(100vw - 72px)); }
+.app-shell.chat-fullscreen .inline-error { max-width: min(1500px, calc(100vw - 72px)); }
+.session-tab-bar { display: flex; align-items: stretch; gap: 4px; min-height: 38px; padding: 5px 10px 0; border-bottom: 1px solid var(--line); background: #101216; overflow: visible; }
+.session-tabs-scroll { display: flex; align-items: stretch; gap: 4px; min-width: 0; flex: 1; overflow: hidden; }
+.session-tab, .session-tab-menu-item { display: flex; align-items: center; min-width: 0; border: 1px solid transparent; border-bottom: 0; border-radius: 7px 7px 0 0; background: #15181d; }
+.session-tab { max-width: 205px; flex: 0 1 205px; }
+.session-tab:hover { background: #1a1f25; }
+.session-tab.active, .session-tab-menu-item.active { background: #1d2418; border-color: #3b482c; }
+.session-tab-main, .session-tab-menu-main { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 5px 4px 5px 10px; border: 0; color: var(--subtle); background: transparent; text-align: left; cursor: pointer; }
+.session-tab-menu-main { padding: 7px 8px 7px 10px; }
+.session-tab-project { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--meta); font-family: var(--mono); font-size: 9px; letter-spacing: .3px; }
+.session-tab-title { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: inherit; font-size: var(--fs-sm); line-height: 1.25; }
+.session-tab.active .session-tab-title, .session-tab-menu-item.active .session-tab-title { color: #e7ebdd; }
+.session-tab-close { flex: 0 0 auto; display: grid; place-items: center; align-self: stretch; width: 25px; padding: 0; border: 0; color: var(--meta); background: transparent; cursor: pointer; }
+.session-tab-close:hover { color: #f0a29b; background: #2b1e1d; }
+.session-tab-more { position: relative; flex: 0 0 auto; display: flex; align-items: center; }
+.session-tab-more-button { display: inline-flex; align-items: center; gap: 3px; height: 29px; padding: 0 7px; border: 1px solid #30353c; border-radius: 6px; color: var(--subtle); background: #15181d; font-family: var(--mono); font-size: 10px; cursor: pointer; }
+.session-tab-more-button:hover, .session-tab-more-button.active { color: var(--accent); border-color: #4a5a33; background: #1a2015; }
+.session-tab-menu { position: absolute; z-index: 45; top: calc(100% + 6px); right: 0; width: min(330px, 78vw); max-height: 360px; overflow-y: auto; padding: 5px; border: 1px solid #34383f; border-radius: 9px; background: #15181d; box-shadow: 0 18px 42px #000b; }
+.session-tab-menu .session-tab-menu-item { width: 100%; margin: 2px 0; border: 0; border-radius: 6px; background: transparent; }
+.session-tab-menu .session-tab-menu-item:hover { background: #1c2127; }
+.session-tab-menu .session-tab-menu-item.active { background: #1d2617; }
+.session-tab-menu .session-tab-menu-main { flex: 1; min-width: 0; }
+.session-tab-menu .session-tab-close { width: 28px; border-radius: 0 6px 6px 0; }
 .work-toolbar { min-height: 48px; display: flex; align-items: center; justify-content: space-between; padding: 0 18px; border-bottom: 1px solid var(--line); }
 .toolbar-context { min-width: 0; display: flex; align-items: center; gap: 8px; overflow: hidden; color: var(--muted); font-size: var(--fs-sm); white-space: nowrap; }
 .toolbar-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

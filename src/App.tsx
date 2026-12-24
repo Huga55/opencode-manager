@@ -21,9 +21,11 @@ import {
   Info,
   KeyRound,
   LoaderCircle,
+  Maximize2,
   MessageSquarePlus,
   MessageSquareText,
   Mic,
+  Minimize2,
   MoreHorizontal,
   Paperclip,
   Pencil,
@@ -67,6 +69,7 @@ import QRCode from "qrcode";
 type OpenFile = { path: string; content: string; editable: boolean; dirty: boolean };
 type MediaKind = "image" | "video" | "audio";
 type OpenMedia = { path: string; url: string; kind: MediaKind };
+type SessionTab = { projectName: string; sessionId: string };
 const MEDIA_EXTENSIONS: Record<string, MediaKind> = {
   png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", bmp: "image", svg: "image", avif: "image", ico: "image",
   mp4: "video", webm: "video", ogv: "video", mov: "video", m4v: "video",
@@ -88,8 +91,24 @@ type DeleteDialog =
 const UNREAD_SESSIONS_STORAGE_KEY = "opencode-manager-unread-sessions";
 const COLLAPSED_SESSION_GROUPS_STORAGE_KEY = "opencode-manager-collapsed-session-groups";
 const FILES_PANEL_WIDTH_STORAGE_KEY = "opencode-manager-files-panel-width";
+const SESSION_TABS_STORAGE_KEY = "opencode-manager-session-tabs";
+const CHAT_FULLSCREEN_STORAGE_KEY = "opencode-manager-chat-fullscreen";
+const MAX_VISIBLE_SESSION_TABS = 5;
 const FILES_PANEL_MIN_WIDTH = 240;
 const FILES_PANEL_MIN_WORK_WIDTH = 360;
+
+function loadSessionTabs(): SessionTab[] {
+  try {
+    const parsed: unknown = JSON.parse(window.localStorage.getItem(SESSION_TABS_STORAGE_KEY) ?? "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is SessionTab =>
+      Boolean(item && typeof item === "object"
+        && typeof (item as SessionTab).projectName === "string"
+        && typeof (item as SessionTab).sessionId === "string")).slice(0, 50);
+  } catch {
+    return [];
+  }
+}
 
 function loadCollapsedSessionGroups(): Set<string> {
   try {
@@ -300,6 +319,16 @@ export default function App() {
   const [historyOlderDraft, setHistoryOlderDraft] = useState("100");
   const [toolbarMenuOpen, setToolbarMenuOpen] = useState(false);
   const toolbarMenuRef = useRef<HTMLDivElement>(null);
+  const [tabMenuOpen, setTabMenuOpen] = useState(false);
+  const tabMenuRef = useRef<HTMLDivElement>(null);
+  const [sessionTabs, setSessionTabs] = useState<SessionTab[]>(loadSessionTabs);
+  const [chatFullscreen, setChatFullscreen] = useState(() => {
+    try {
+      return window.localStorage.getItem(CHAT_FULLSCREEN_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
   const [recreateSbxOpen, setRecreateSbxOpen] = useState(false);
   const [recreateMemoryDraft, setRecreateMemoryDraft] = useState("");
   const [recreateCpusDraft, setRecreateCpusDraft] = useState("0");
@@ -325,6 +354,34 @@ export default function App() {
   const project = state?.projects.find((item) => item.name === selectedProject) ?? null;
   const session = activeSession(project);
   const v2Key = project && session ? `${project.name}::${session.id}` : "";
+  const validSessionTabs = useMemo(() => {
+    if (!state) return [];
+    return sessionTabs.filter((tab) =>
+      state.projects.some((item) =>
+        item.name === tab.projectName && item.sessions.some((entry) => entry.id === tab.sessionId)));
+  }, [sessionTabs, state]);
+  const visibleSessionTabs = useMemo(() => {
+    if (validSessionTabs.length <= MAX_VISIBLE_SESSION_TABS) return validSessionTabs;
+    const activeIndex = validSessionTabs.findIndex((tab) => tab.projectName === project?.name && tab.sessionId === session?.id);
+    if (activeIndex < 0 || activeIndex < MAX_VISIBLE_SESSION_TABS) {
+      return validSessionTabs.slice(0, MAX_VISIBLE_SESSION_TABS);
+    }
+    return [...validSessionTabs.slice(0, MAX_VISIBLE_SESSION_TABS - 1), validSessionTabs[activeIndex]!];
+  }, [validSessionTabs, project?.name, session?.id]);
+  const hiddenSessionTabs = useMemo(
+    () => validSessionTabs.filter((tab) => !visibleSessionTabs.some((visible) =>
+      visible.projectName === tab.projectName && visible.sessionId === tab.sessionId)),
+    [validSessionTabs, visibleSessionTabs],
+  );
+  const addSessionTab = useCallback((projectName: string, sessionId: string) => {
+    if (!projectName || !sessionId) return;
+    setSessionTabs((current) => current.some((tab) => tab.projectName === projectName && tab.sessionId === sessionId)
+      ? current
+      : [...current, { projectName, sessionId }]);
+  }, []);
+  const closeSessionTab = useCallback((projectName: string, sessionId: string) => {
+    setSessionTabs((current) => current.filter((tab) => !(tab.projectName === projectName && tab.sessionId === sessionId)));
+  }, []);
   const v2Snapshot = v2Key ? v2Snapshots[v2Key] : undefined;
   const v2SessionState = v2Snapshot?.state;
   const sendingBubble = sendingDraft && sendingDraft.key === v2Key
@@ -737,6 +794,31 @@ export default function App() {
   }, [filesPanelWidth]);
 
   useEffect(() => {
+    try {
+      window.localStorage.setItem(SESSION_TABS_STORAGE_KEY, JSON.stringify(sessionTabs));
+    } catch { /* storage unavailable */ }
+  }, [sessionTabs]);
+
+  useEffect(() => {
+    if (!state) return;
+    setSessionTabs((current) => {
+      const next = current.filter((tab) => state.projects.some((item) =>
+        item.name === tab.projectName && item.sessions.some((entry) => entry.id === tab.sessionId)));
+      return next.length === current.length ? current : next;
+    });
+  }, [state]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(CHAT_FULLSCREEN_STORAGE_KEY, chatFullscreen ? "1" : "0");
+    } catch { /* storage unavailable */ }
+  }, [chatFullscreen]);
+
+  useEffect(() => {
+    if (view !== "chat" && chatFullscreen) setChatFullscreen(false);
+  }, [view, chatFullscreen]);
+
+  useEffect(() => {
     const handleResize = () => setViewportWidth(window.innerWidth);
     window.addEventListener("resize", handleResize);
     return () => window.removeEventListener("resize", handleResize);
@@ -786,6 +868,26 @@ export default function App() {
     window.addEventListener("mousedown", close);
     return () => window.removeEventListener("mousedown", close);
   }, [fileContext]);
+
+  useEffect(() => {
+    if (!tabMenuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (!tabMenuRef.current?.contains(event.target as Node)) setTabMenuOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setTabMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [tabMenuOpen]);
+
+  useEffect(() => {
+    if (hiddenSessionTabs.length === 0) setTabMenuOpen(false);
+  }, [hiddenSessionTabs.length]);
 
   useEffect(() => {
     if (!toolbarMenuOpen) return;
@@ -1192,6 +1294,7 @@ export default function App() {
       setSelectedProject(created.name);
       await refresh();
       await window.opencode.selectSession(created.name, firstSession.id);
+      addSessionTab(created.name, firstSession.id);
     });
   };
 
@@ -1206,7 +1309,10 @@ export default function App() {
         opened.activeSessionId = newSession.id;
       }
       await refresh();
-      if (opened.activeSessionId) markSessionRead(name, opened.activeSessionId);
+      if (opened.activeSessionId) {
+        markSessionRead(name, opened.activeSessionId);
+        addSessionTab(name, opened.activeSessionId);
+      }
     });
   };
 
@@ -1220,6 +1326,7 @@ export default function App() {
         projects: current.projects.map((item) =>
           item.name === project.name ? { ...item, activeSessionId: created.id } : item),
       } : current);
+      addSessionTab(project.name, created.id);
     });
   };
 
@@ -1232,6 +1339,33 @@ export default function App() {
         ...current,
         projects: current.projects.map((item) =>
           item.name === project.name ? { ...item, activeSessionId: id } : item),
+      } : current);
+      addSessionTab(project.name, id);
+    });
+  };
+
+  const openSessionTab = async (tab: SessionTab) => {
+    setTabMenuOpen(false);
+    const targetProject = state?.projects.find((item) => item.name === tab.projectName);
+    const targetSession = targetProject?.sessions.find((item) => item.id === tab.sessionId);
+    if (!targetProject || !targetSession) {
+      closeSessionTab(tab.projectName, tab.sessionId);
+      return;
+    }
+    await runAction(async () => {
+      if (project?.name !== tab.projectName) {
+        await window.opencode.openProject(tab.projectName);
+        setSelectedProject(tab.projectName);
+        setOpenFile(null);
+      }
+      await window.opencode.selectSession(tab.projectName, tab.sessionId);
+      markSessionRead(tab.projectName, tab.sessionId);
+      setView("chat");
+      await refresh();
+      setState((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) =>
+          item.name === tab.projectName ? { ...item, activeSessionId: tab.sessionId } : item),
       } : current);
     });
   };
@@ -1333,6 +1467,7 @@ export default function App() {
     try {
       await runAction(async () => {
         await window.opencode.deleteSession(project.name, sessionId);
+        closeSessionTab(project.name, sessionId);
         markSessionRead(project.name, sessionId);
         await refresh();
       });
@@ -2643,9 +2778,52 @@ export default function App() {
     );
   };
 
+  const renderSessionTab = (tab: SessionTab, inMenu = false) => {
+    const active = project?.name === tab.projectName && session?.id === tab.sessionId;
+    const tabProject = state?.projects.find((item) => item.name === tab.projectName);
+    const title = tabProject?.sessions.find((entry) => entry.id === tab.sessionId)?.title ?? t("sessionNotFound");
+    const key = `${tab.projectName}::${tab.sessionId}`;
+    const close = () => closeSessionTab(tab.projectName, tab.sessionId);
+    if (inMenu) {
+      return (
+        <div key={key} className={`session-tab-menu-item ${active ? "active" : ""}`}>
+          <button type="button" role="menuitem" className="session-tab-menu-main" title={`${tab.projectName} · ${title}`} onClick={() => void openSessionTab(tab)}>
+            <span className="session-tab-project">{tab.projectName}</span>
+            <span className="session-tab-title">{title}</span>
+          </button>
+          <button type="button" className="session-tab-close" title={t("closeSessionTab")} aria-label={`${t("closeSessionTab")}: ${title}`} onClick={(event) => { event.stopPropagation(); close(); }}>
+            <X size={12} />
+          </button>
+        </div>
+      );
+    }
+    return (
+      <div
+        key={key}
+        className={`session-tab ${active ? "active" : ""}`}
+        onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
+        onAuxClick={(event) => {
+          if (event.button === 1) {
+            event.preventDefault();
+            event.stopPropagation();
+            close();
+          }
+        }}
+      >
+        <button type="button" role="tab" aria-selected={active} className="session-tab-main" title={`${tab.projectName} · ${title}`} onClick={() => void openSessionTab(tab)}>
+          <span className="session-tab-project">{tab.projectName}</span>
+          <span className="session-tab-title">{title}</span>
+        </button>
+        <button type="button" className="session-tab-close" title={t("closeSessionTab")} aria-label={`${t("closeSessionTab")}: ${title}`} onClick={(event) => { event.stopPropagation(); close(); }}>
+          <X size={12} />
+        </button>
+      </div>
+    );
+  };
+
   return (
     <div
-      className={`app-shell project-mode ${dropActive ? "drop-active" : ""}${filesPanelResizing ? " files-resizing" : ""}`}
+      className={`app-shell project-mode ${chatFullscreen ? "chat-fullscreen" : ""} ${dropActive ? "drop-active" : ""}${filesPanelResizing ? " files-resizing" : ""}`}
       style={{ "--files-panel-width": `${effectiveFilesPanelWidth}px` } as CSSProperties}
       onDragOver={(event) => { event.preventDefault(); setDropActive(true); }}
       onDragLeave={(event) => {
@@ -2804,6 +2982,34 @@ export default function App() {
         />
       </section>
       <main className="work-area">
+        {validSessionTabs.length > 0 && (
+          <div className="session-tab-bar" role="tablist" aria-label={t("sessionTabs")}>
+            <div className="session-tabs-scroll">
+              {visibleSessionTabs.map((tab) => renderSessionTab(tab))}
+            </div>
+            {hiddenSessionTabs.length > 0 && (
+              <div className="session-tab-more" ref={tabMenuRef}>
+                <button
+                  type="button"
+                  className={`session-tab-more-button ${tabMenuOpen ? "active" : ""}`}
+                  title={t("moreSessionTabs")}
+                  aria-label={t("moreSessionTabs")}
+                  aria-haspopup="menu"
+                  aria-expanded={tabMenuOpen}
+                  onClick={() => setTabMenuOpen((open) => !open)}
+                >
+                  <MoreHorizontal size={16} />
+                  <span>{hiddenSessionTabs.length}</span>
+                </button>
+                {tabMenuOpen && (
+                  <div className="session-tab-menu" role="menu">
+                    {hiddenSessionTabs.map((tab) => renderSessionTab(tab, true))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         <div className="work-toolbar">
           <div className="toolbar-context" title={session?.title ?? t("newSession")}>
             <span className="context-dot" />
@@ -2863,6 +3069,16 @@ export default function App() {
                 onChange={(next) => void setModel(next)}
               />
               <button className="icon-button" title={t("newSession")} onClick={newSession}><MessageSquarePlus size={16} /></button>
+              <button
+                type="button"
+                className={`icon-button ${chatFullscreen ? "active" : ""}`}
+                title={t(chatFullscreen ? "exitChatFullscreen" : "enterChatFullscreen")}
+                aria-label={t(chatFullscreen ? "exitChatFullscreen" : "enterChatFullscreen")}
+                aria-pressed={chatFullscreen}
+                onClick={() => setChatFullscreen((value) => !value)}
+              >
+                {chatFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+              </button>
             </>}
             <div className="toolbar-more" ref={toolbarMenuRef}>
               <button
