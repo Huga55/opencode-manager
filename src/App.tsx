@@ -373,6 +373,8 @@ export default function App() {
       visible.projectName === tab.projectName && visible.sessionId === tab.sessionId)),
     [validSessionTabs, visibleSessionTabs],
   );
+  const activeSessionInTabs = Boolean(project && session &&
+    validSessionTabs.some((tab) => tab.projectName === project.name && tab.sessionId === session.id));
   const addSessionTab = useCallback((projectName: string, sessionId: string) => {
     if (!projectName || !sessionId) return;
     setSessionTabs((current) => current.some((tab) => tab.projectName === projectName && tab.sessionId === sessionId)
@@ -1294,7 +1296,6 @@ export default function App() {
       setSelectedProject(created.name);
       await refresh();
       await window.opencode.selectSession(created.name, firstSession.id);
-      addSessionTab(created.name, firstSession.id);
     });
   };
 
@@ -1309,10 +1310,7 @@ export default function App() {
         opened.activeSessionId = newSession.id;
       }
       await refresh();
-      if (opened.activeSessionId) {
-        markSessionRead(name, opened.activeSessionId);
-        addSessionTab(name, opened.activeSessionId);
-      }
+      if (opened.activeSessionId) markSessionRead(name, opened.activeSessionId);
     });
   };
 
@@ -1326,7 +1324,6 @@ export default function App() {
         projects: current.projects.map((item) =>
           item.name === project.name ? { ...item, activeSessionId: created.id } : item),
       } : current);
-      addSessionTab(project.name, created.id);
     });
   };
 
@@ -1340,7 +1337,6 @@ export default function App() {
         projects: current.projects.map((item) =>
           item.name === project.name ? { ...item, activeSessionId: id } : item),
       } : current);
-      addSessionTab(project.name, id);
     });
   };
 
@@ -3092,6 +3088,17 @@ export default function App() {
               ><MoreHorizontal size={17} /></button>
               {toolbarMenuOpen && (
                 <div className="toolbar-more-menu" role="menu">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!project || !session}
+                    onClick={() => {
+                      if (!project || !session) return;
+                      setToolbarMenuOpen(false);
+                      if (activeSessionInTabs) closeSessionTab(project.name, session.id);
+                      else addSessionTab(project.name, session.id);
+                    }}
+                  >{activeSessionInTabs ? <X size={15} /> : <Plus size={15} />}<span>{t(activeSessionInTabs ? "removeCurrentSessionFromTabs" : "addCurrentSessionToTabs")}</span></button>
                   <button
                     type="button"
                     role="menuitem"

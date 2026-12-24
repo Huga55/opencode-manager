@@ -201,21 +201,21 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .app-shell.chat-fullscreen .messages { max-width: min(1500px, calc(100vw - 72px)); }
 .app-shell.chat-fullscreen .composer { max-width: min(1480px, calc(100vw - 72px)); }
 .app-shell.chat-fullscreen .inline-error { max-width: min(1500px, calc(100vw - 72px)); }
-.session-tab-bar { display: flex; align-items: stretch; gap: 4px; min-height: 38px; padding: 5px 10px 0; border-bottom: 1px solid var(--line); background: #101216; overflow: visible; }
-.session-tabs-scroll { display: flex; align-items: stretch; gap: 4px; min-width: 0; flex: 1; overflow: hidden; }
-.session-tab, .session-tab-menu-item { display: flex; align-items: center; min-width: 0; border: 1px solid transparent; border-bottom: 0; border-radius: 7px 7px 0 0; background: #15181d; }
-.session-tab { max-width: 205px; flex: 0 1 205px; }
+.session-tab-bar { display: flex; align-items: stretch; gap: 3px; min-height: 27px; padding: 3px 10px 0; border-bottom: 1px solid var(--line); background: #101216; overflow: visible; }
+.session-tabs-scroll { display: flex; align-items: stretch; gap: 3px; min-width: 0; flex: 1; overflow: hidden; }
+.session-tab, .session-tab-menu-item { display: flex; align-items: center; min-width: 0; border: 1px solid transparent; border-bottom: 0; border-radius: 5px 5px 0 0; background: #15181d; }
+.session-tab { max-width: 170px; flex: 0 1 170px; }
 .session-tab:hover { background: #1a1f25; }
 .session-tab.active, .session-tab-menu-item.active { background: #1d2418; border-color: #3b482c; }
-.session-tab-main, .session-tab-menu-main { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 5px 4px 5px 10px; border: 0; color: var(--subtle); background: transparent; text-align: left; cursor: pointer; }
-.session-tab-menu-main { padding: 7px 8px 7px 10px; }
-.session-tab-project { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--meta); font-family: var(--mono); font-size: 9px; letter-spacing: .3px; }
-.session-tab-title { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: inherit; font-size: var(--fs-sm); line-height: 1.25; }
+.session-tab-main, .session-tab-menu-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px; padding: 2px 3px 2px 8px; border: 0; color: var(--subtle); background: transparent; text-align: left; cursor: pointer; }
+.session-tab-menu-main { padding: 7px 8px 7px 10px; flex-direction: column; align-items: flex-start; gap: 1px; }
+.session-tab-project { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--meta); font-family: var(--mono); font-size: 8px; letter-spacing: .2px; flex: 0 1 auto; }
+.session-tab-title { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: inherit; font-size: 11px; line-height: 1.2; }
 .session-tab.active .session-tab-title, .session-tab-menu-item.active .session-tab-title { color: #e7ebdd; }
-.session-tab-close { flex: 0 0 auto; display: grid; place-items: center; align-self: stretch; width: 25px; padding: 0; border: 0; color: var(--meta); background: transparent; cursor: pointer; }
+.session-tab-close { flex: 0 0 auto; display: grid; place-items: center; align-self: stretch; width: 20px; padding: 0; border: 0; color: var(--meta); background: transparent; cursor: pointer; }
 .session-tab-close:hover { color: #f0a29b; background: #2b1e1d; }
 .session-tab-more { position: relative; flex: 0 0 auto; display: flex; align-items: center; }
-.session-tab-more-button { display: inline-flex; align-items: center; gap: 3px; height: 29px; padding: 0 7px; border: 1px solid #30353c; border-radius: 6px; color: var(--subtle); background: #15181d; font-family: var(--mono); font-size: 10px; cursor: pointer; }
+.session-tab-more-button { display: inline-flex; align-items: center; gap: 3px; height: 22px; padding: 0 6px; border: 1px solid #30353c; border-radius: 5px; color: var(--subtle); background: #15181d; font-family: var(--mono); font-size: 9px; cursor: pointer; }
 .session-tab-more-button:hover, .session-tab-more-button.active { color: var(--accent); border-color: #4a5a33; background: #1a2015; }
 .session-tab-menu { position: absolute; z-index: 45; top: calc(100% + 6px); right: 0; width: min(330px, 78vw); max-height: 360px; overflow-y: auto; padding: 5px; border: 1px solid #34383f; border-radius: 9px; background: #15181d; box-shadow: 0 18px 42px #000b; }
 .session-tab-menu .session-tab-menu-item { width: 100%; margin: 2px 0; border: 0; border-radius: 6px; background: transparent; }
@@ -659,9 +659,9 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .v2-markdown .md-code-head { padding:5px 10px; border-bottom:1px solid #232831; color:var(--meta); background:#11151a; font-family:var(--mono); font-size:var(--fs-micro); text-transform:uppercase; letter-spacing:.6px; }
 .v2-markdown .md-code-block pre { margin:0; padding:10px 12px; overflow-x:auto; background:transparent; border:0; border-radius:0; color:#d6dce5; font-family:var(--mono); font-size:13px; line-height:1.55; white-space:pre; }
 .v2-markdown .md-code-block code { font-family:inherit; font-size:inherit; }
-.v2-markdown .md-table-wrap { margin:.7em 0; overflow-x:auto; }
-.v2-markdown table { width:100%; border-collapse:collapse; font-size:.92em; }
-.v2-markdown th, .v2-markdown td { padding:6px 9px; border:1px solid #282d35; vertical-align:top; }
+.v2-markdown .md-table-wrap { margin:.7em 0; max-width:100%; overflow-x:auto; overflow-y:hidden; }
+.v2-markdown table { width:max-content; min-width:100%; border-collapse:collapse; font-size:.92em; }
+.v2-markdown th, .v2-markdown td { white-space:nowrap; overflow-wrap:normal; word-break:normal; padding:6px 10px; border:1px solid #282d35; vertical-align:top; }
 .v2-markdown th { background:#14181d; color:var(--text-soft); font-weight:600; }
 .v2-reasoning { border:1px solid #2a2f36; border-radius:8px; background:#121519; padding:6px 8px; }
 .v2-reasoning summary { cursor:pointer; color:var(--subtle); font-size:12px; }
