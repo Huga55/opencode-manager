@@ -3124,6 +3124,21 @@ export class ChatV2Manager extends EventEmitter {
     }
   }
 
+  /** Queue OpenCode's `/compact` summary for a session (`POST /api/session/{id}/compact`). */
+  async compact(projectName: string, cwd: string, sandboxExe: string | null, sessionId: string): Promise<void> {
+    const mode = sandboxExe ? "sandbox" : "local";
+    const server = await this.ensureServer(projectName, cwd, sandboxExe);
+    await server.ready;
+    const url = `${server.url}/api/session/${encodeURIComponent(sessionId)}/compact`;
+    const { res, bodyText } = await this.apiFetch(server, url, {
+      method: "POST",
+      headers: this.authHeaders(server, { "content-type": "application/json" }),
+      body: JSON.stringify({ delivery: "steer" }),
+    }, 15000);
+    if (!res.ok) throw new Error(`OpenCode rejected compaction (${mode}, status=${res.status})${bodyText ? `: ${bodyText.slice(0, 300)}` : ""}`);
+    this.log(`compact requested mode=${mode} sessionId=${sessionId}`);
+  }
+
   async interrupt(projectName: string, cwd: string, sandboxExe: string | null, sessionId: string): Promise<void> {
     const mode = sandboxExe ? "sandbox" : "local";
     const server = await this.ensureServer(projectName, cwd, sandboxExe);

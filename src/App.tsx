@@ -21,13 +21,13 @@ import {
   Info,
   KeyRound,
   LoaderCircle,
+  Lock,
   Maximize2,
   MessageSquarePlus,
   MessageSquareText,
   Mic,
   Minimize2,
   MoreHorizontal,
-  Paperclip,
   Pencil,
   Pin,
   Plus,
@@ -43,8 +43,9 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AgentBackend, AppLogLine, AppState, ChatV2Snapshot, ChatV2TaskUsage, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, OpenCodeAuthInfo, Project, Session, TerminalOutput, V2RuntimeStatus } from "./types";
-import { hasUsage } from "./usage";
+import type { AgentBackend, AppLogLine, AppState, ChatV2Snapshot, ChatV2TaskUsage, ChatV2Usage, EnvironmentCheck, FileEntry, OpenCodeAuthInfo, Project, Session, TerminalOutput, V2RuntimeStatus } from "./types";
+import { formatTokenCount, formatUsageBreakdown, formatUsageCost, formatUsageSummary, hasUsage, usageTotalTokens } from "./usage";
+import { CHAT_COMMANDS, commandDescription, commandTitle, parseSlashCommand, resolveSlashCommand, slashCommandSuggestions, type ChatCommandDef } from "./chatCommands";
 import type { SyncStatus } from "./types";
 import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
 import { applyV2Event, contextUsageLevel, mergeV2Snapshot, sessionWeight, v2Key as chatV2Key } from "./chatV2Store";
@@ -182,44 +183,6 @@ function formatProjectCount(count: number, language: Language) {
   return `${count} ${word}`;
 }
 
-async function collectDroppedFiles(dataTransfer: DataTransfer): Promise<DroppedFile[]> {
-  const fallbackFiles = Array.from(dataTransfer.files);
-  const items = Array.from(dataTransfer.items).map((item) => ({
-    entry: item.webkitGetAsEntry(),
-    file: item.getAsFile(),
-  }));
-  const readFileEntry = (entry: FileSystemFileEntry): Promise<File> =>
-    new Promise((resolve, reject) => entry.file(resolve, reject));
-  const readDirectoryEntries = async (entry: FileSystemDirectoryEntry): Promise<FileSystemEntry[]> => {
-    const reader = entry.createReader();
-    const entries: FileSystemEntry[] = [];
-    while (true) {
-      const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject));
-      if (!batch.length) return entries;
-      entries.push(...batch);
-    }
-  };
-  const visit = async (entry: FileSystemEntry, relativePath: string): Promise<DroppedFile[]> => {
-    if (entry.name === ".git") return [];
-    if (entry.isFile) {
-      const file = await readFileEntry(entry as FileSystemFileEntry);
-      return [{ file, relativePath }];
-    }
-    if (!entry.isDirectory) return [];
-    const children = await readDirectoryEntries(entry as FileSystemDirectoryEntry);
-    const descendants = await Promise.all(children
-      .filter((child) => child.name !== ".git")
-      .map((child) => visit(child, `${relativePath}/${child.name}`)));
-    return descendants.flat();
-  };
-
-  const collected = await Promise.all(items.map((item) => item.entry
-    ? visit(item.entry, item.entry.name)
-    : item.file ? Promise.resolve([{ file: item.file, relativePath: item.file.name }]) : Promise.resolve([])));
-  if (collected.some((files) => files.length)) return collected.flat();
-  return fallbackFiles.map((file) => ({ file, relativePath: file.name }));
-}
-
 export default function App() {
   const [state, setState] = useState<AppState | null>(null);
   const [language, setLanguage] = useState<Language>(() => {
@@ -281,8 +244,6 @@ export default function App() {
   const [fileClipboard, setFileClipboard] = useState<{ mode: "copy" | "cut"; project: string; path: string } | null>(null);
   const [fileRename, setFileRename] = useState<{ path: string; name: string; directory: boolean } | null>(null);
   const [fileRenameDraft, setFileRenameDraft] = useState("");
-  const [dropActive, setDropActive] = useState(false);
-  const [dropTargetDirectory, setDropTargetDirectory] = useState<string | null>(null);
   const [pendingPromptPermission, setPendingPromptPermission] = useState<SyncStatus["devices"][number] | null>(null);
   const [unreadSessions, setUnreadSessions] = useState<Set<string>>(loadUnreadSessions);
   const [collapsedSessionGroups, setCollapsedSessionGroups] = useState<Set<string>>(loadCollapsedSessionGroups);
@@ -307,6 +268,9 @@ export default function App() {
   const [keepAliveDialog, setKeepAliveDialog] = useState(false);
   const [deletingSessions, setDeletingSessions] = useState<Set<string>>(new Set());
   const [sendingDraft, setSendingDraft] = useState<{ key: string; text: string } | null>(null);
+  const [commandOutputs, setCommandOutputs] = useState<Record<string, Array<{ id: string; title: string; text: string; createdAt: number }>>>({});
+  const [slashMenuIndex, setSlashMenuIndex] = useState(0);
+  const [slashMenuDismissed, setSlashMenuDismissed] = useState(false);
   const [logLines, setLogLines] = useState<AppLogLine[]>([]);
   const [logFilter, setLogFilter] = useState("");
   const [logFollow, setLogFollow] = useState(true);
@@ -345,7 +309,6 @@ export default function App() {
   const composerResize = useRef<{ startY: number; startHeight: number } | null>(null);
   const terminalInput = useRef<HTMLInputElement>(null);
   const terminalScroll = useRef<HTMLDivElement>(null);
-  const fileInput = useRef<HTMLInputElement>(null);
   const fileEditor = useRef<HTMLTextAreaElement>(null);
   const fileEditorMirror = useRef<HTMLDivElement>(null);
   const fileEditorMirrorContent = useRef<HTMLPreElement>(null);
@@ -416,6 +379,13 @@ export default function App() {
     if (pendingTask && lastItemKey) footers.set(lastItemKey, pendingTask);
     return footers;
   }, [v2Sections, v2SessionState?.tasks]);
+  const slashMatches = useMemo(
+    () => (project && session && !slashMenuDismissed ? slashCommandSuggestions(draft) : []),
+    [draft, project, session, slashMenuDismissed],
+  );
+  useEffect(() => {
+    setSlashMenuIndex(0);
+  }, [draft]);
   const v2HasErrorPart = useMemo(() => (v2Snapshot?.messages ?? []).some((message) => message.parts.some((part) => part.kind === "error")), [v2Snapshot?.messages]);
   const sessionWeightInfo = useMemo(() => sessionWeight(v2Snapshot?.messages ?? []), [v2Snapshot?.messages]);
   const contextUsage = v2SessionState?.contextUsage;
@@ -476,6 +446,7 @@ export default function App() {
   const hasRunningSubagents = Boolean(v2SessionState?.subagents?.some((subagent) => subagent.status === "running" || subagent.status === "waiting"));
   // A run is "active" while the prompt request itself is in flight or OpenCode reports progress.
   const v2RunActive = v2Busy || hasRunningSubagents || hasRunningBackgroundJobs || v2SessionState?.status === "running" || v2SessionState?.status === "starting" || v2SessionState?.status === "waiting";
+  const backendLocked = !session || v2Loading || !v2Snapshot || (v2Snapshot.messages?.length ?? 0) > 0 || v2RunActive;
   const t = (key: TranslationKey, values?: Record<string, string | number>) => translate(language, key, values);
   const contextTitle = contextPercent === undefined
     ? undefined
@@ -631,7 +602,7 @@ export default function App() {
         }
       });
     return () => { cancelled = true; window.clearTimeout(slowTimer); };
-  }, [project?.name, session?.id, sandbox, language]);
+  }, [project?.name, session?.id, sandbox, language, activeBackend]);
 
   // Returning to the window re-reads the visible session's snapshot (throttled): a desktop that
   // missed live events while hidden/offline then catches up instead of staying frozen at the
@@ -1508,20 +1479,15 @@ export default function App() {
     }
   };
 
-  const send = async (delivery?: "steer" | "queue") => {
-    const prompt = draft;
-    const command = prompt.trim().toLowerCase();
-    // TUI-style commands that make sense without a PTY (OpenCode itself is not sent these).
-    if (project && command === "/models") {
-      setDraft("");
-      setModelPickerOpen((value) => value + 1);
-      return;
-    }
-    if (project && command === "/connect") {
-      setDraft("");
-      openAuthDialog();
-      return;
-    }
+  const appendCommandOutput = (key: string, title: string, text: string) => {
+    setCommandOutputs((current) => ({
+      ...current,
+      [key]: [...(current[key] ?? []), { id: crypto.randomUUID(), title, text, createdAt: Date.now() }],
+    }));
+  };
+
+  const sendPromptText = async (rawPrompt: string, delivery?: "steer" | "queue") => {
+    const prompt = rawPrompt;
     if (!project || !session || !prompt.trim() || v2Busy) return;
     if (activeBackend === "opencode") {
       if (!environment?.opencode) {
@@ -1534,6 +1500,7 @@ export default function App() {
       }
     }
     setDraft("");
+    setSlashMenuDismissed(false);
     setError("");
     setV2Error("");
     jumpChatToBottom();
@@ -1554,6 +1521,273 @@ export default function App() {
       setV2Busy(false);
       textarea.current?.focus();
     }
+  };
+
+  const executeSlashCommand = async (command: ChatCommandDef, args: string) => {
+    if (!project || !session) return;
+    const key = chatV2Key(project.name, session.id);
+    const L = (en: string, ru: string) => language === "ru" ? ru : en;
+    const output = (title: string, text: string) => appendCommandOutput(key, title, text);
+    const argRequired = command.argumentMode === "required" && !args;
+    const usageNote = command.argumentHint ? `/${command.name} ${command.argumentHint}` : `/${command.name}`;
+
+    switch (command.name) {
+      case "help": {
+        const text = CHAT_COMMANDS
+          .map((item) => `/${item.name}${item.argumentHint ? ` ${item.argumentHint}` : ""} — ${commandDescription(item, language)}`)
+          .join("\n");
+        output(L("Slash commands", "Слеш-команды"), text);
+        return;
+      }
+      case "new": {
+        await runAction(async () => {
+          const created = await window.opencode.createSession(project.name, activeBackend);
+          if (args) await window.opencode.renameSession(project.name, created.id, args);
+          markSessionRead(project.name, created.id);
+          await refresh();
+          setState((current) => current ? {
+            ...current,
+            projects: current.projects.map((item) => item.name === project.name
+              ? { ...item, activeSessionId: created.id, sessions: [{ ...created, ...(args ? { title: args } : {}) }, ...item.sessions.filter((entry) => entry.id !== created.id)] }
+              : item),
+          } : current);
+          setModelsRefresh((value) => value + 1);
+        });
+        return;
+      }
+      case "model": {
+        setModelPickerOpen((value) => value + 1);
+        return;
+      }
+      case "connect": {
+        openAuthDialog();
+        return;
+      }
+      case "status": {
+        const stateValue = v2SessionState;
+        const model = stateValue?.model
+          ? `${stateValue.model.providerID}/${stateValue.model.id}${stateValue.model.variant && stateValue.model.variant !== "default" ? ` · ${stateValue.model.variant}` : ""}`
+          : activeBackend === "codex"
+            ? (project.codexModel || L("Codex default", "Codex по умолчанию"))
+            : project.model;
+        const ctx = stateValue?.contextUsage && stateValue.contextUsage.limit > 0
+          ? `${Math.round((stateValue.contextUsage.used / stateValue.contextUsage.limit) * 100)}% (${formatTokenCount(stateValue.contextUsage.used)} / ${formatTokenCount(stateValue.contextUsage.limit)})`
+          : L("n/a", "н/д");
+        const totalUsage = stateValue?.usage?.total;
+        const usageText = totalUsage && hasUsage(totalUsage)
+          ? `${formatTokenCount(usageTotalTokens(totalUsage))} ${L("tokens", "токенов")}${formatUsageCost(totalUsage.cost) ? ` · ${formatUsageCost(totalUsage.cost)}` : ""}`
+          : L("no usage yet", "расхода пока нет");
+        const lastTurn = stateValue?.lastTurn ? formatDurationMs(stateValue.lastTurn.durationMs) : "—";
+        const pending = (stateValue?.pendingPermissions.length ?? 0) + (stateValue?.pendingQuestions.length ?? 0);
+        const lines = [
+          `${L("Agent", "Агент")}: ${activeBackend === "codex" ? "Codex" : "OpenCode"}`,
+          `${L("Session", "Сессия")}: ${session.title}`,
+          `${L("Model", "Модель")}: ${model}`,
+          `${L("Status", "Статус")}: ${stateValue?.status ?? "idle"}`,
+          `${L("Context", "Контекст")}: ${ctx}`,
+          `${L("Usage", "Расход")}: ${usageText}`,
+          `${L("Last turn", "Последний ход")}: ${lastTurn}`,
+          `${L("Subagents", "Субагенты")}: ${stateValue?.subagents?.length ?? 0}`,
+          `${L("Pending prompts", "Ожидают ответа")}: ${pending}`,
+        ];
+        if (stateValue?.error) lines.push(`${L("Error", "Ошибка")}: ${stateValue.error}`);
+        output(L("Session status", "Статус сессии"), lines.join("\n"));
+        return;
+      }
+      case "usage": {
+        const sessionUsage = v2SessionState?.usage;
+        if (!sessionUsage || !hasUsage(sessionUsage.total)) {
+          output(L("Usage", "Расход"), L("No token usage recorded for this session yet.", "Для этой сессии ещё нет данных о расходе."));
+          return;
+        }
+        const summaryLabel = (value: ChatV2Usage | undefined) => formatUsageSummary(value, (tokens) => L(`${tokens} tokens`, `${tokens} токенов`)) ?? "0";
+        const line = (label: string, value: ChatV2Usage | undefined) => {
+          const breakdown = formatUsageBreakdown(value, {
+            input: L("input", "вход"), output: L("output", "выход"),
+            reasoning: L("reasoning", "рассуждения"), cache: L("cache", "кэш"),
+          });
+          return `${label}: ${summaryLabel(value)}${breakdown ? ` (${breakdown})` : ""}`;
+        };
+        const lines = [
+          line(L("Total", "Итого"), sessionUsage.total),
+          line(`  ${L("Orchestrator", "Оркестратор")}`, sessionUsage.orchestrator),
+          line(`  ${L("Subagents", "Субагенты")}`, sessionUsage.subagents),
+        ];
+        const tasks = (v2SessionState?.tasks ?? []).filter((task) => hasUsage(task.total));
+        if (tasks.length) {
+          lines.push("", L("Tasks:", "Задачи:"));
+          tasks.forEach((task, index) => {
+            lines.push(`${index + 1}. ${task.prompt ? task.prompt.slice(0, 80) : task.id} — ${summaryLabel(task.total)}`);
+            task.subagents.forEach((subagent) => {
+              const label = subagent.agent || subagent.title || subagent.description || subagent.sessionId;
+              lines.push(`   • ${label} — ${summaryLabel(subagent.usage)}`);
+            });
+          });
+        }
+        output(L("Session usage", "Расход сессии"), lines.join("\n"));
+        return;
+      }
+      case "compact": {
+        try {
+          await window.opencode.compactSession(project.name, session.id, activeBackend === "opencode" && sandbox);
+          output(L("Compact", "Сжатие"), L("Compaction requested. The summary will appear in the chat when ready.", "Сжатие запущено. Summary появится в чате по готовности."));
+        } catch (reason) {
+          setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+        }
+        return;
+      }
+      case "diff": {
+        try {
+          const diff = await window.opencode.getProjectDiff(project.name);
+          output(L("Working tree diff", "Diff рабочей папки"), diff);
+        } catch (reason) {
+          setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+        }
+        return;
+      }
+      case "rename": {
+        if (argRequired) {
+          output(L("Rename", "Переименовать"), `${L("Usage", "Использование")}: /rename <${L("title", "название")}>`);
+          return;
+        }
+        try {
+          await window.opencode.renameSession(project.name, session.id, args);
+          setState((current) => current ? {
+            ...current,
+            projects: current.projects.map((item) => item.name === project.name
+              ? { ...item, sessions: item.sessions.map((entry) => entry.id === session.id ? { ...entry, title: args } : entry) }
+              : item),
+          } : current);
+          output(L("Rename", "Переименовать"), `${L("Session renamed to", "Сессия переименована в")} «${args}».`);
+        } catch (reason) {
+          setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+        }
+        return;
+      }
+      case "pwd": {
+        const root = (state?.workspacePath ?? "").replace(/[\\/]+$/, "");
+        const separator = root.includes("\\") ? "\\" : "/";
+        output(L("Working directory", "Рабочая папка"), `${root}${separator}${project.name}`);
+        return;
+      }
+      case "subagents": {
+        const subagents = v2SessionState?.subagents ?? [];
+        if (!subagents.length) {
+          output(L("Subagents", "Субагенты"), L("No subagents in this session.", "В этой сессии нет субагентов."));
+          return;
+        }
+        const lines = subagents.map((subagent) => {
+          const label = subagent.agent || subagent.title || subagent.description || subagent.sessionId;
+          const usage = formatUsageSummary(subagent.usage);
+          return `• ${label} — ${subagent.status}${usage ? ` · ${usage}` : ""}`;
+        });
+        output(L("Subagents", "Субагенты"), lines.join("\n"));
+        return;
+      }
+      case "copy": {
+        const answer = [...(v2Snapshot?.messages ?? [])].reverse()
+          .find((message) => message.role === "assistant" && message.parts.some((part) => part.kind === "text" && part.text?.trim()));
+        const text = answer?.parts.filter((part) => part.kind === "text").map((part) => part.text ?? "").join("\n").trim();
+        if (!text) {
+          output(L("Copy", "Копировать"), L("No assistant answer to copy yet.", "Пока нет ответа агента для копирования."));
+          return;
+        }
+        await window.opencode.copyText(text).catch(() => undefined);
+        output(L("Copy", "Копировать"), L("Copied the last assistant answer to the clipboard.", "Последний ответ агента скопирован в буфер обмена."));
+        return;
+      }
+      case "permissions": {
+        const text = activeBackend === "codex"
+          ? L(
+            "Codex approvals appear as inline cards (Allow once / Always allow / Reject).\nApproval policy and sandbox mode are configured in ~/.codex/config.toml (approval_policy, sandbox_mode).",
+            "Подтверждения Codex появляются карточками в чате (Разрешить / Разрешить всегда / Отклонить).\nПолитика подтверждений и песочница задаются в ~/.codex/config.toml (approval_policy, sandbox_mode).",
+          )
+          : L(
+            "OpenCode permission requests appear as inline cards.\nPermission rules are configured in opencode.json / agent permissions.",
+            "Запросы разрешений OpenCode появляются карточками в чате.\nПравила разрешений задаются в opencode.json / permissions агента.",
+          );
+        output(L("Permissions", "Разрешения"), text);
+        return;
+      }
+      case "mcp": {
+        const text = activeBackend === "codex"
+          ? L(
+            "Codex MCP servers are configured in ~/.codex/config.toml under [mcp_servers]; use `codex mcp list` in a terminal to inspect them.",
+            "MCP-серверы Codex настраиваются в ~/.codex/config.toml в [mcp_servers]; список можно посмотреть командой `codex mcp list` в терминале.",
+          )
+          : L(
+            "OpenCode MCP servers are configured in opencode.json (mcp) or via the OpenCode CLI; active tools appear in tool cards while the agent works.",
+            "MCP-серверы OpenCode настраиваются в opencode.json (mcp) или через CLI OpenCode; активные инструменты видны в карточках во время работы агента.",
+          );
+        output(L("MCP", "MCP"), text);
+        return;
+      }
+      case "resume": {
+        output(L("Sessions", "Сессии"), L(
+          "Use the session list on the left to switch between chats. Each session keeps its own agent backend.",
+          "Переключайтесь между чатами через список сессий слева. Каждая сессия сохраняет свой backend агента.",
+        ));
+        return;
+      }
+      case "review": {
+        const prompt = `Review the current working tree changes for bugs, regressions, risks and missing tests. Report concrete findings with file paths and line references.${args ? ` Additional instructions: ${args}` : ""} Do not modify files unless the review instructions explicitly ask for fixes.`;
+        setDraft("");
+        await sendPromptText(prompt);
+        return;
+      }
+      case "init": {
+        const prompt = "Analyze this repository and create or update AGENTS.md with concise, actionable project instructions for coding agents (build/test commands, architecture, conventions). Do not make unrelated changes.";
+        setDraft("");
+        await sendPromptText(prompt);
+        return;
+      }
+      case "plan": {
+        if (argRequired) {
+          output(L("Plan", "План"), `${L("Usage", "Использование")}: ${usageNote}`);
+          return;
+        }
+        const prompt = `Create a concrete step-by-step implementation plan before making changes. Do not edit files yet. Task: ${args}`;
+        setDraft("");
+        await sendPromptText(prompt);
+        return;
+      }
+      case "side": {
+        if (argRequired) {
+          output(L("Side question", "Побочный вопрос"), `${L("Usage", "Использование")}: ${usageNote}`);
+          return;
+        }
+        const prompt = `Answer this quick side question without modifying files or running destructive commands: ${args}`;
+        setDraft("");
+        await sendPromptText(prompt);
+        return;
+      }
+      default:
+        output(L("Command", "Команда"), L(`Unknown command: /${command.name}`, `Неизвестная команда: /${command.name}`));
+    }
+  };
+
+  const applySlashSuggestion = (command: ChatCommandDef, mode: "execute" | "complete") => {
+    setSlashMenuDismissed(true);
+    setSlashMenuIndex(0);
+    if (mode === "complete" || command.argumentMode === "required") {
+      setDraft(`/${command.name}${command.argumentMode ? " " : ""}`);
+      window.requestAnimationFrame(() => textarea.current?.focus());
+      return;
+    }
+    setDraft("");
+    void executeSlashCommand(command, "");
+  };
+
+  const send = async (delivery?: "steer" | "queue") => {
+    const prompt = draft;
+    const parsed = parseSlashCommand(prompt);
+    if (parsed && project && session) {
+      setDraft("");
+      setSlashMenuDismissed(false);
+      await executeSlashCommand(parsed.command, parsed.args);
+      return;
+    }
+    await sendPromptText(prompt, delivery);
   };
 
   const startVoiceTyping = () => {
@@ -1915,46 +2149,6 @@ export default function App() {
     });
   };
 
-  const importFiles = async (files: File[], directory = "", relativePaths?: string[]) => {
-    if (!project || !files.length) return;
-    await runAction(async () => {
-      const paths = window.opencode.droppedFilePaths(files);
-      if (paths.length !== files.length || paths.some((sourcePath) => !sourcePath)) {
-        throw new Error(t("cannotAccessDroppedPath"));
-      }
-      const imports: ImportedFile[] = paths.map((sourcePath, index) => ({
-        sourcePath,
-        relativePath: relativePaths?.[index] ?? (files[index].webkitRelativePath || files[index].name),
-      }));
-      const added = await window.opencode.addDroppedFiles(project.name, imports, directory);
-      if (directory) {
-        const key = directoryCacheKey(project.name, directory);
-        setDirectoryEntries((current) => {
-          const entries = current[key];
-          if (!entries) return current;
-          return {
-            ...current,
-            [key]: sortFileEntries([...entries, ...added]),
-          };
-        });
-      } else {
-        await refresh();
-      }
-      setStatus(t("filesAdded", { count: paths.length }));
-    });
-  };
-
-  const importDrop = async (dataTransfer: DataTransfer, directory = "") => {
-    setDropActive(false);
-    setDropTargetDirectory(null);
-    try {
-      const dropped = await collectDroppedFiles(dataTransfer);
-      await importFiles(dropped.map((item) => item.file), directory, dropped.map((item) => item.relativePath));
-    } catch (reason) {
-      setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
-    }
-  };
-
   const toggleSandbox = async () => {
     const next = !sandbox;
     await runAction(async () => {
@@ -2001,28 +2195,29 @@ export default function App() {
     });
   };
 
-  const setProjectBackend = async (backend: AgentBackend) => {
-    if (!project) return;
+  const switchBackend = async (backend: AgentBackend) => {
+    if (!project || !session || backend === activeBackend || backendLocked) return;
     const projectName = project.name;
-    const activeSession = session;
+    const sessionId = session.id;
+    const key = chatV2Key(projectName, sessionId);
     await runAction(async () => {
-      await window.opencode.setProjectBackend(projectName, backend);
+      const updated = await window.opencode.setSessionBackend(projectName, sessionId, backend);
       setState((current) => current ? {
         ...current,
-        projects: current.projects.map((item) => item.name === projectName ? { ...item, backend } : item),
+        projects: current.projects.map((item) => item.name === projectName ? {
+          ...item,
+          backend,
+          sessions: item.sessions.map((entry) => entry.id === sessionId ? { ...entry, backend: updated.backend } : entry),
+        } : item),
       } : current);
-      const currentBackend: AgentBackend = activeSession?.backend === "codex" ? "codex" : "opencode";
-      if (activeSession && currentBackend !== backend) {
-        const created = await window.opencode.createSession(projectName, backend);
-        markSessionRead(projectName, created.id);
-        await refresh();
-        setState((current) => current ? {
-          ...current,
-          projects: current.projects.map((item) => item.name === projectName
-            ? { ...item, backend, activeSessionId: created.id, sessions: [created, ...item.sessions.filter((entry) => entry.id !== created.id)] }
-            : item),
-        } : current);
-      }
+      delete v2SnapshotsRef.current[key];
+      delete v2SnapshotModes.current[key];
+      setV2Snapshots((current) => {
+        if (!(key in current)) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
       setModelsRefresh((value) => value + 1);
     });
   };
@@ -2673,6 +2868,14 @@ export default function App() {
             <span className={`environment-pill ${state.gitBashInstalled && environment?.opencode ? "good" : "bad"}`}>
                 <span className="status-dot" /> {!state.gitBashInstalled ? t("gitBashMissing") : !environment?.opencode ? t("openCodeNotFound") : t("openCodeReady")}
             </span>
+            {state.workspacePath && (
+              <span
+                className={`environment-pill codex ${environment === null ? "checking" : environment.codex ? "good" : "bad"}`}
+                title={environment?.codexDiagnostic}
+              >
+                <span className="status-dot" /> {environment === null ? t("codexChecking") : environment.codex ? t("codexReady") : t("codexNotFound")}
+              </span>
+            )}
             <button className="icon-button update-button" title={t("checkForUpdates")} onClick={checkUpdates} disabled={updateBusy}>
               {updateBusy ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}
               <span>v{state.version}</span>
@@ -2789,21 +2992,6 @@ export default function App() {
           type="button"
           title={entry.path}
           aria-expanded={entry.directory ? isExpanded : undefined}
-          onDragOver={entry.directory ? (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            event.dataTransfer.dropEffect = "copy";
-            setDropTargetDirectory(entry.path);
-          } : undefined}
-          onDragLeave={entry.directory ? (event) => {
-            event.stopPropagation();
-            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropTargetDirectory(null);
-          } : undefined}
-          onDrop={entry.directory ? (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            void importDrop(event.dataTransfer, entry.path);
-          } : undefined}
           onClick={() => entry.directory ? void toggleDirectory(entry) : void openEntry(entry)}
           onContextMenu={(event) => {
             event.preventDefault();
@@ -2815,7 +3003,7 @@ export default function App() {
               directory: entry.directory ? entry.path : entry.path.split("/").slice(0, -1).join("/"),
             });
           }}
-          className={`file-row ${entry.directory ? "file-directory" : ""} ${openFile?.path === entry.path || openMedia?.path === entry.path ? "selected" : ""} ${dropTargetDirectory === entry.path ? "drop-target" : ""} ${fileClipboard?.mode === "cut" && fileClipboard.project === project.name && fileClipboard.path === entry.path ? "file-cut" : ""}`}
+          className={`file-row ${entry.directory ? "file-directory" : ""} ${openFile?.path === entry.path || openMedia?.path === entry.path ? "selected" : ""} ${fileClipboard?.mode === "cut" && fileClipboard.project === project.name && fileClipboard.path === entry.path ? "file-cut" : ""}`}
         >
           {entry.directory
             ? isLoading
@@ -2911,16 +3099,9 @@ export default function App() {
 
   return (
     <div
-      className={`app-shell project-mode ${chatFullscreen ? "chat-fullscreen" : ""} ${dropActive ? "drop-active" : ""}${filesPanelResizing ? " files-resizing" : ""}`}
+      className={`app-shell project-mode ${chatFullscreen ? "chat-fullscreen" : ""}${filesPanelResizing ? " files-resizing" : ""}`}
       style={{ "--files-panel-width": `${effectiveFilesPanelWidth}px` } as CSSProperties}
-      onDragOver={(event) => { event.preventDefault(); setDropActive(true); }}
-      onDragLeave={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropActive(false);
-      }}
-      onDrop={(event) => {
-        event.preventDefault();
-        void importDrop(event.dataTransfer);
-      }}>
+    >
       <header className="topbar">
         <div className="brand"><div className="brand-mark small"><Terminal size={17} /></div><span>opencode<span className="brand-light"> manager</span></span></div>
         <div className="breadcrumb"><button onClick={() => { setSelectedProject(null); setOpenFile(null); }}><ArrowLeft size={15} /> {t("projects")}</button><ChevronRight size={14} /><strong>{project.name}</strong></div>
@@ -2928,6 +3109,12 @@ export default function App() {
           {languageControl}
           {syncButton}
           <span className={`environment-pill ${state.gitBashInstalled && environment?.opencode ? "good" : "bad"}`}><span className="status-dot" /> {!state.gitBashInstalled ? t("gitBashMissing") : !environment?.opencode ? t("openCodeNotFound") : t("openCodeReady")}</span>
+          <span
+            className={`environment-pill codex ${environment === null ? "checking" : environment.codex ? "good" : "bad"}`}
+            title={environment?.codexDiagnostic}
+          >
+            <span className="status-dot" /> {environment === null ? t("codexChecking") : environment.codex ? t("codexReady") : t("codexNotFound")}
+          </span>
           <button className="icon-button update-button" title={t("checkForUpdates")} onClick={checkUpdates} disabled={updateBusy}>
             {updateBusy ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}<span>v{state.version}</span>
           </button>
@@ -3143,15 +3330,6 @@ export default function App() {
                 aria-pressed={renderMarkdown}
                 onClick={() => setRenderMarkdown((value) => !value)}
               ><FileText size={13} /> MD</button>
-              <select
-                className="backend-select"
-                value={activeBackend}
-                title={t("backendHint")}
-                onChange={(event) => void setProjectBackend(event.target.value === "codex" ? "codex" : "opencode")}
-              >
-                <option value="opencode">{t("backendOpenCode")}</option>
-                <option value="codex">{t("backendCodex")}</option>
-              </select>
               <ModelPicker
                 value={activeBackend === "codex" ? (project.codexModel ?? "") : project.model}
                 models={models}
@@ -3247,7 +3425,7 @@ export default function App() {
                 <div className="chat-empty-icon"><Terminal size={23} /></div>
                 <span className="eyebrow">{t("readyWhenYouAre")}</span>
                 <h2>{t("startWithPrompt")}</h2>
-                <p>{t("runningInProject")} <strong>{project.name}</strong>.<br />{t("addContextByDrop")}</p>
+                <p>{t("runningInProject")} <strong>{project.name}</strong>.</p>
                 <div className="prompt-suggestion" onClick={() => setDraft(t("promptSuggestion"))}>
                   <span>↳</span> {t("promptSuggestion")}
                 </div>
@@ -3316,6 +3494,16 @@ export default function App() {
                     onOpenMedia={openLocalMediaLink}
                   />
                 ) : null}
+                {(commandOutputs[v2Key] ?? []).map((entry) => (
+                  <div key={entry.id} className="v2-command-output">
+                    <div className="v2-command-output-head">
+                      <Terminal size={12} />
+                      <span>{entry.title}</span>
+                      <time>{new Date(entry.createdAt).toLocaleTimeString(language === "ru" ? "ru-RU" : "en-US", { hour: "2-digit", minute: "2-digit" })}</time>
+                    </div>
+                    <pre>{entry.text}</pre>
+                  </div>
+                ))}
                 {sendingBubble && (
                   <article className="message user v2-message pending">
                     <div className="message-avatar">Y</div>
@@ -3642,27 +3830,101 @@ export default function App() {
             aria-label={t("scrollToBottom")}
             onClick={scrollChatToBottom}
           ><ArrowDown size={14} />{t("scrollToBottom")}</button>}
-          {dropActive && <div className="drop-overlay"><Paperclip size={19} /> {t("dropFiles")} {project.name}</div>}
-          <div className="composer">
+          <div className={`composer ${activeBackend === "codex" ? "backend-codex" : "backend-opencode"}`}>
+            {slashMatches.length > 0 && (
+              <div className="slash-menu" role="listbox" aria-label={t("slashCommands")}>
+                {slashMatches.map((command, index) => (
+                  <button
+                    key={command.name}
+                    type="button"
+                    role="option"
+                    aria-selected={index === slashMenuIndex}
+                    className={`slash-menu-row ${index === slashMenuIndex ? "active" : ""}`}
+                    onMouseEnter={() => setSlashMenuIndex(index)}
+                    onMouseDown={(event) => {
+                      event.preventDefault();
+                      applySlashSuggestion(command, "execute");
+                    }}
+                  >
+                    <span className="slash-menu-name">/{command.name}{command.argumentHint ? <em> {command.argumentHint}</em> : null}</span>
+                    <span className="slash-menu-title">{commandTitle(command, language)}</span>
+                    <span className="slash-menu-desc">{commandDescription(command, language)}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="composer-backend-bar">
+              {backendLocked ? (
+                <span className={`composer-backend-locked ${activeBackend}`} title={t("backendLockedHint")}>
+                  <Lock size={11} />
+                  <span>{activeBackend === "codex" ? "Codex" : "OpenCode"}</span>
+                  <em>{t("backendLocked")}</em>
+                </span>
+              ) : (
+                <div className="composer-backend-switch" role="group" aria-label={t("agentBackend")}>
+                  <span className="composer-backend-label">{t("agentBackend")}</span>
+                  <button
+                    type="button"
+                    className={activeBackend === "opencode" ? "selected" : ""}
+                    onClick={() => void switchBackend("opencode")}
+                  >OpenCode</button>
+                  <button
+                    type="button"
+                    className={activeBackend === "codex" ? "selected" : ""}
+                    onClick={() => void switchBackend("codex")}
+                  >Codex</button>
+                  <span className="composer-backend-new">{t("backendChooseForNew")}</span>
+                </div>
+              )}
+            </div>
             <textarea
               ref={textarea}
               value={draft}
-              onChange={(event) => setDraft(event.target.value)}
+              onChange={(event) => {
+                setDraft(event.target.value);
+                setSlashMenuDismissed(false);
+              }}
               onKeyDown={(event) => {
+                if (slashMatches.length > 0) {
+                  if (event.key === "ArrowDown") {
+                    event.preventDefault();
+                    setSlashMenuIndex((index) => Math.min(slashMatches.length - 1, index + 1));
+                    return;
+                  }
+                  if (event.key === "ArrowUp") {
+                    event.preventDefault();
+                    setSlashMenuIndex((index) => Math.max(0, index - 1));
+                    return;
+                  }
+                  if (event.key === "Tab") {
+                    event.preventDefault();
+                    applySlashSuggestion(slashMatches[slashMenuIndex] ?? slashMatches[0]!, "complete");
+                    return;
+                  }
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    setSlashMenuDismissed(true);
+                    return;
+                  }
+                  if (event.key === "Enter" && !event.shiftKey) {
+                    event.preventDefault();
+                    const typed = draft.trim();
+                    const exact = typed.startsWith("/") && !/\s/.test(typed) ? resolveSlashCommand(typed.slice(1)) : undefined;
+                    const chosen = exact ?? slashMatches[slashMenuIndex] ?? slashMatches[0]!;
+                    applySlashSuggestion(chosen, "execute");
+                    return;
+                  }
+                }
                 if (event.key === "Escape" && v2RunActive) void stop();
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
                   void send(v2RunActive ? "steer" : undefined);
                 }
               }}
-              onPaste={(event) => {
-                const files = Array.from(event.clipboardData.files);
-                if (files.length) void importFiles(files);
-              }}
-              placeholder={t("messageOpenCode")}
+              placeholder={t("messageBackend", { agent: activeBackend === "codex" ? "Codex" : "OpenCode" })}
               rows={3}
               style={{ height: composerHeight }}
-              disabled={!state.gitBashInstalled || !environment?.opencode || (sandbox && !environment.sandbox)}
+              disabled={activeBackend === "opencode" && (!state.gitBashInstalled || !environment?.opencode || (sandbox && !environment.sandbox))}
             />
             <div
               className="composer-resize"
@@ -3676,11 +3938,6 @@ export default function App() {
             />
             <div className="composer-footer">
               <div className="composer-hints">
-                  <button className="attach-button" onClick={() => fileInput.current?.click()} title={t("addFiles")}><Paperclip size={15} /></button>
-                <input ref={fileInput} type="file" multiple hidden onChange={(event) => {
-                  void importFiles(Array.from(event.target.files ?? []));
-                  event.target.value = "";
-                }} />
                 <span>Shift</span><span>+</span><kbd>Enter</kbd><span>{t("forNewLine")}</span><kbd>Enter</kbd><span>{t("toSend")}</span>
                 <span className="composer-command-hint">{t("chatCommandsHint")}</span>
               </div>
@@ -4045,7 +4302,6 @@ export default function App() {
           </section>
         </div>
       )}
-      {dropActive && <div className="drop-catcher"><ArrowDown size={20} /> {t("dropFilesProject")}</div>}
       {nameDialogContent}
       {renameDialogContent}
       {sessionGroupDialogContent}

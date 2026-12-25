@@ -1267,6 +1267,12 @@ export class CodexManager extends EventEmitter {
   }
 
 
+  async compact(projectName: string, threadId: string): Promise<void> {
+    const server = this.servers.get(projectName);
+    if (!server) throw new Error("Codex app-server is not running.");
+    await this.request(server, "thread/compact/start", { threadId }, 15_000);
+  }
+
   async interrupt(projectName: string, _cwd: string, threadId: string): Promise<void> {
     const server = this.servers.get(projectName);
     if (!server) return;

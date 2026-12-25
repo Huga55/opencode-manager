@@ -16,6 +16,11 @@ contextBridge.exposeInMainWorld("opencode", {
   openProject: (name: string) => ipcRenderer.invoke("project:open", name),
   setProjectBackend: (project: string, backend: "opencode" | "codex") =>
     ipcRenderer.invoke("project:set-backend", project, backend),
+  setSessionBackend: (project: string, sessionId: string, backend: "opencode" | "codex") =>
+    ipcRenderer.invoke("session:set-backend", project, sessionId, backend),
+  compactSession: (project: string, sessionId: string, sandbox: boolean) =>
+    ipcRenderer.invoke("session:compact", project, sessionId, sandbox),
+  getProjectDiff: (project: string) => ipcRenderer.invoke("project:git-diff", project),
   createSession: (project: string, backend?: "opencode" | "codex") => ipcRenderer.invoke("session:create", project, backend),
   selectSession: (project: string, sessionId: string) =>
     ipcRenderer.invoke("session:select", project, sessionId),

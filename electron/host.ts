@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { spawn } from "node:child_process";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -500,6 +501,93 @@ export class OpenCodeHost extends EventEmitter {
     project.backend = backend;
     await this.saveState(state);
     void this.publishSyncSnapshot();
+  }
+
+  /** Change the backend of an unused (empty) session; used by the composer switch before the first prompt. */
+  async setSessionBackend(projectName: string, sessionId: string, backend: AgentBackend): Promise<StoredSession> {
+    const state = await this.loadState();
+    const { project, session } = requireProjectSession(state, projectName, sessionId);
+    if (backend !== "opencode" && backend !== "codex") throw new Error("Unknown agent backend.");
+    const current = sessionBackend(session);
+    if (current === backend) return session;
+    let hasMessages = Array.isArray(session.messages) && session.messages.length > 0;
+    if (current === "opencode") {
+      const id = sessionV2Id(session, state.sandbox);
+      if (id) {
+        const cached = this.getChatV2().cachedSession(projectName, id);
+        if (cached?.messages.length) hasMessages = true;
+      }
+    } else if (session.codexThreadId) {
+      const cached = this.getCodex().cachedSession(projectName, session.codexThreadId);
+      if (cached?.messages.length) hasMessages = true;
+    }
+    if (hasMessages) throw new Error("This session already has messages. Choose the agent in a new session.");
+    if (current === "opencode") {
+      if (session.opencodeV2Id) this.v2LocalIds.delete(session.opencodeV2Id);
+      if (session.sandboxOpencodeV2Id) this.v2LocalIds.delete(session.sandboxOpencodeV2Id);
+      delete session.opencodeV2Id;
+      delete session.sandboxOpencodeV2Id;
+    } else if (session.codexThreadId) {
+      this.codexLocalIds.delete(session.codexThreadId);
+      delete session.codexThreadId;
+    }
+    if (backend === "codex") session.backend = "codex";
+    else delete session.backend;
+    project.backend = backend;
+    await this.saveState(state);
+    void this.publishSyncSnapshot();
+    return session;
+  }
+
+  /** Queue compaction for the current backend session. */
+  async compactSession(projectName: string, sessionId: string, sandbox: boolean): Promise<void> {
+    const state = await this.loadState();
+    const { session, cwd } = requireProjectSession(state, projectName, sessionId);
+    if (sessionBackend(session) === "codex") {
+      const threadId = session.codexThreadId;
+      if (!threadId) throw new Error("Send a message first before compacting this Codex session.");
+      await this.getCodex().compact(projectName, threadId);
+      return;
+    }
+    const ocId = sessionV2Id(session, sandbox);
+    if (!ocId) throw new Error("Send a message first before compacting this session.");
+    await this.getChatV2().compact(projectName, cwd, sandbox ? sandboxExecutable(state) : null, ocId);
+  }
+
+  /** `git status` + diff (staged and unstaged) + untracked list for the `/diff` command. */
+  async getProjectDiff(projectName: string): Promise<string> {
+    const state = await this.loadState();
+    if (!state.projects.some((project) => project.name === projectName)) throw new Error("Project not found.");
+    if (!state.workspacePath) throw new Error("Choose a projects folder first.");
+    const cwd = projectPath(state.workspacePath, projectName);
+    const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+    const runGit = (args: string[]): Promise<{ output: string; error?: string }> => new Promise((resolve) => {
+      const command = ["git", ...args.map(quote)].join(" ");
+      const child = this.gitBashPath
+        ? spawn(this.gitBashPath, ["-lc", command], { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
+        : spawn("git", args, { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      let output = "";
+      let stderr = "";
+      child.stdout?.on("data", (chunk: Buffer) => { output += chunk.toString(); });
+      child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+      child.on("error", (error) => resolve({ output: "", error: error.message }));
+      child.on("close", (code) => resolve({ output, ...(code === 0 ? {} : { error: stderr.trim() || `git exited with code ${code ?? "unknown"}` }) }));
+    });
+    const [status, diff, untracked] = await Promise.all([
+      runGit(["status", "--short"]),
+      runGit(["diff", "--no-color", "HEAD"]),
+      runGit(["ls-files", "--others", "--exclude-standard"]),
+    ]);
+    if (status.error && !status.output) {
+      throw new Error(`Could not read git diff: ${status.error}`);
+    }
+    const sections: string[] = [];
+    if (status.output.trim()) sections.push(`Status:\n${status.output.trim()}`);
+    if (diff.output.trim()) sections.push(diff.output.trim());
+    const untrackedFiles = untracked.output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    if (untrackedFiles.length) sections.push(`Untracked:\n${untrackedFiles.join("\n")}`);
+    const text = sections.join("\n\n") || "Working tree is clean.";
+    return text.length > 120_000 ? `${text.slice(0, 120_000)}\n…(truncated)` : text;
   }
 
   async setProjectModel(projectName: string, model: string, waitForSync = false, backend?: AgentBackend): Promise<void> {

@@ -40,8 +40,10 @@ export type ChatMessage = {
 export type EnvironmentCheck = {
   opencode: boolean;
   sandbox: boolean;
+  codex?: boolean;
   opencodeDiagnostic?: string;
   sandboxDiagnostic?: string;
+  codexDiagnostic?: string;
 };
 export type TerminalOutput = {
   projectName: string;
@@ -343,6 +345,9 @@ export type OpenCodeBridge = {
   createProject: (name: string) => Promise<Project>;
   openProject: (name: string) => Promise<Project>;
   setProjectBackend: (project: string, backend: "opencode" | "codex") => Promise<void>;
+  setSessionBackend: (project: string, sessionId: string, backend: "opencode" | "codex") => Promise<Session>;
+  compactSession: (project: string, sessionId: string, sandbox: boolean) => Promise<void>;
+  getProjectDiff: (project: string) => Promise<string>;
   createSession: (project: string, backend?: "opencode" | "codex") => Promise<Session>;
   selectSession: (project: string, sessionId: string) => Promise<void>;
   deleteSession: (project: string, sessionId: string) => Promise<void>;

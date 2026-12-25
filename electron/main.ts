@@ -1203,6 +1203,12 @@ ipcMain.handle("project:set-model", async (_event, projectName: string, model: s
   getHost().setProjectModel(projectName, model, false, backend));
 ipcMain.handle("project:set-backend", async (_event, projectName: string, backend: "opencode" | "codex") =>
   getHost().setProjectBackend(projectName, backend));
+ipcMain.handle("session:set-backend", async (_event, projectName: string, sessionId: string, backend: "opencode" | "codex") =>
+  getHost().setSessionBackend(projectName, sessionId, backend));
+ipcMain.handle("session:compact", async (_event, projectName: string, sessionId: string, sandbox: boolean) =>
+  getHost().compactSession(projectName, sessionId, sandbox));
+ipcMain.handle("project:git-diff", async (_event, projectName: string) =>
+  getHost().getProjectDiff(projectName));
 
 ipcMain.handle("sbx:info", async (_event, projectName: string) => {
   const state = await loadState();
@@ -1240,19 +1246,24 @@ ipcMain.handle("opencode:models", async (_event, projectName: string) => {
 ipcMain.handle("opencode:check", async () => {
   const state = await loadState();
   if (!state.workspacePath) throw new Error("Choose a projects folder first.");
-  if (!gitBashPath) return { opencode: false, sandbox: false };
+  if (!gitBashPath) return { opencode: false, sandbox: false, codex: false, codexDiagnostic: "Git Bash is not installed." };
   const root = state.workspacePath;
-  const [opencodeResult, sandboxResult] = await Promise.all([
+  const codexExecutable = process.env.CODEX_PATH?.trim() || "codex";
+  const [opencodeResult, sandboxResult, codexResult] = await Promise.all([
     runBash("command -v opencode && opencode --version", root, undefined, 15_000)
       .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) })),
     runBash(`${sandboxCommand(state)} --help`, root, undefined, 15_000, true)
+      .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) })),
+    runBash(`${quoteShell(codexExecutable)} --version`, root, undefined, 15_000)
       .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) })),
   ]);
   return {
     opencode: opencodeResult.ok,
     sandbox: sandboxResult.ok,
+    codex: codexResult.ok,
     opencodeDiagnostic: opencodeResult.diagnostic,
     sandboxDiagnostic: sandboxResult.diagnostic,
+    codexDiagnostic: codexResult.diagnostic,
   };
 });
 
