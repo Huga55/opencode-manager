@@ -1162,6 +1162,7 @@ export default function App() {
     }
     let active = true;
     setError("");
+    setModels([]);
     const loadModels = async (): Promise<string[]> => {
       try {
         // Prefer the ACTIVE server: its auth/config decides which models actually exist.
@@ -2002,12 +2003,26 @@ export default function App() {
 
   const setProjectBackend = async (backend: AgentBackend) => {
     if (!project) return;
+    const projectName = project.name;
+    const activeSession = session;
     await runAction(async () => {
-      await window.opencode.setProjectBackend(project.name, backend);
+      await window.opencode.setProjectBackend(projectName, backend);
       setState((current) => current ? {
         ...current,
-        projects: current.projects.map((item) => item.name === project.name ? { ...item, backend } : item),
+        projects: current.projects.map((item) => item.name === projectName ? { ...item, backend } : item),
       } : current);
+      const currentBackend: AgentBackend = activeSession?.backend === "codex" ? "codex" : "opencode";
+      if (activeSession && currentBackend !== backend) {
+        const created = await window.opencode.createSession(projectName, backend);
+        markSessionRead(projectName, created.id);
+        await refresh();
+        setState((current) => current ? {
+          ...current,
+          projects: current.projects.map((item) => item.name === projectName
+            ? { ...item, backend, activeSessionId: created.id, sessions: [created, ...item.sessions.filter((entry) => entry.id !== created.id)] }
+            : item),
+        } : current);
+      }
       setModelsRefresh((value) => value + 1);
     });
   };
