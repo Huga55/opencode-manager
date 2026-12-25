@@ -1307,7 +1307,7 @@ export default function App() {
       setSelectedProject(name);
       setOpenFile(null);
       if (opened.sessions.length === 0) {
-        const newSession = await window.opencode.createSession(name);
+        const newSession = await window.opencode.createSession(name, "opencode");
         opened.sessions = [newSession];
         opened.activeSessionId = newSession.id;
       }
@@ -1319,7 +1319,7 @@ export default function App() {
   const newSession = async () => {
     if (!project) return;
     await runAction(async () => {
-      const created = await window.opencode.createSession(project.name, activeBackend);
+      const created = await window.opencode.createSession(project.name, "opencode");
       await refresh();
       setState((current) => current ? {
         ...current,
@@ -1541,7 +1541,7 @@ export default function App() {
       }
       case "new": {
         await runAction(async () => {
-          const created = await window.opencode.createSession(project.name, activeBackend);
+          const created = await window.opencode.createSession(project.name, "opencode");
           if (args) await window.opencode.renameSession(project.name, created.id, args);
           markSessionRead(project.name, created.id);
           await refresh();
@@ -2197,6 +2197,7 @@ export default function App() {
 
   const switchBackend = async (backend: AgentBackend) => {
     if (!project || !session || backend === activeBackend || backendLocked) return;
+    if (backend === "codex" && !environment?.codex) return;
     if (typeof window.opencode.setSessionBackend !== "function") {
       throw new Error("The app is still running an old preload script. Fully quit and restart the app to apply the update.");
     }
@@ -3333,6 +3334,18 @@ export default function App() {
                 aria-pressed={renderMarkdown}
                 onClick={() => setRenderMarkdown((value) => !value)}
               ><FileText size={13} /> MD</button>
+              {!backendLocked && environment?.codex && (
+                <select
+                  className="backend-select"
+                  value={activeBackend}
+                  title={t("backendChooseForNew")}
+                  aria-label={t("agentBackend")}
+                  onChange={(event) => void switchBackend(event.target.value === "codex" ? "codex" : "opencode")}
+                >
+                  <option value="opencode">{t("backendOpenCode")}</option>
+                  <option value="codex">{t("backendCodex")}</option>
+                </select>
+              )}
               <ModelPicker
                 value={activeBackend === "codex" ? (project.codexModel ?? "") : project.model}
                 models={models}
@@ -3856,22 +3869,6 @@ export default function App() {
                 ))}
               </div>
             )}
-            {!backendLocked && (
-              <div className="composer-backend-bar">
-                <div className="composer-backend-switch" role="group" aria-label={t("agentBackend")} title={t("backendChooseForNew")}>
-                  <button
-                    type="button"
-                    className={activeBackend === "opencode" ? "selected" : ""}
-                    onClick={() => void switchBackend("opencode")}
-                  >OpenCode</button>
-                  <button
-                    type="button"
-                    className={activeBackend === "codex" ? "selected" : ""}
-                    onClick={() => void switchBackend("codex")}
-                  >Codex</button>
-                </div>
-              </div>
-            )}
             <textarea
               ref={textarea}
               value={draft}
@@ -3933,13 +3930,14 @@ export default function App() {
             />
             <div className="composer-footer">
               <div className="composer-hints">
-                {backendLocked && (
-                  <span className={`composer-backend-locked in-footer ${activeBackend}`} title={t("backendLockedHint")}>
-                    <Lock size={11} />
-                    <span>{activeBackend === "codex" ? "Codex" : "OpenCode"}</span>
-                    <em>{t("backendLocked")}</em>
-                  </span>
-                )}
+                <span
+                  className={`composer-backend-locked in-footer ${activeBackend}`}
+                  title={backendLocked ? t("backendLockedHint") : t("backendChooseForNew")}
+                >
+                  {backendLocked && <Lock size={11} />}
+                  <span>{activeBackend === "codex" ? "Codex" : "OpenCode"}</span>
+                  {backendLocked && <em>{t("backendLocked")}</em>}
+                </span>
                 <span>Shift</span><span>+</span><kbd>Enter</kbd><span>{t("forNewLine")}</span><kbd>Enter</kbd><span>{t("toSend")}</span>
                 <span className="composer-command-hint">{t("chatCommandsHint")}</span>
               </div>

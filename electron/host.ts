@@ -172,7 +172,7 @@ export class OpenCodeHost extends EventEmitter {
   private readonly gitBashPath?: string;
   private readonly log?: (message: string) => void;
   private readonly createMediaPreview?: MediaPreviewFactory;
-  private readonly codexPath?: string;
+  private codexPath?: string;
 
   private chatV2?: ChatV2Manager;
   private codex?: CodexManager;
@@ -711,6 +711,11 @@ export class OpenCodeHost extends EventEmitter {
     if (!lock) return;
     lock.sessions.delete(sessionId);
     if (!lock.sessions.size) this.projectRunLocks.delete(projectName);
+  }
+
+  setCodexPath(path?: string): void {
+    this.codexPath = path?.trim() || undefined;
+    this.codex?.setExecutable(this.codexPath);
   }
 
   private getCodex(): CodexManager {

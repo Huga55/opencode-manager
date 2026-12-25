@@ -1,6 +1,6 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, protocol, shell, Tray } from "electron";
 import { autoUpdater } from "electron-updater";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { constants, createReadStream, existsSync } from "node:fs";
 import { Readable } from "node:stream";
 import { copyFile, cp, lstat, mkdir, readFile, readdir, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
@@ -71,6 +71,82 @@ const gitBashPath = gitBashCandidates.find(existsSync);
 // The user's interactive Git Bash environment (proxies, PATH, provider vars), captured once and
 // reused for every spawned command so the app routes exactly like their terminal does.
 const shellEnv = new ShellEnvResolver({ bashPath: gitBashPath, log: (message) => console.log(`[shell] ${message}`) });
+
+/** Locate Codex on Windows even when its npm/install PATH is missing from the Git Bash profile. */
+function findCodexExecutable(): string | undefined {
+  const explicit = process.env.CODEX_PATH?.trim();
+  if (explicit) return explicit;
+  if (process.platform !== "win32") return undefined;
+  const candidates: string[] = [];
+  for (const name of ["codex", "codex.cmd", "codex.exe"]) {
+    try {
+      const result = spawnSync("where.exe", [name], { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+      if (result.status === 0) {
+        for (const line of (result.stdout ?? "").split(/\r?\n/)) {
+          const value = line.trim();
+          if (value) candidates.push(value);
+        }
+      }
+    } catch { /* where.exe unavailable */ }
+  }
+  const env = process.env;
+  if (env.APPDATA) {
+    candidates.push(path.join(env.APPDATA, "npm", "codex.cmd"), path.join(env.APPDATA, "npm", "codex.exe"), path.join(env.APPDATA, "npm", "codex"));
+  }
+  if (env.LOCALAPPDATA) {
+    candidates.push(
+      path.join(env.LOCALAPPDATA, "Programs", "Codex", "codex.exe"),
+      path.join(env.LOCALAPPDATA, "Programs", "codex", "codex.exe"),
+      path.join(env.LOCALAPPDATA, "Microsoft", "WinGet", "Links", "codex.exe"),
+      path.join(env.LOCALAPPDATA, "Microsoft", "WindowsApps", "codex.exe"),
+    );
+  }
+  if (env.USERPROFILE) {
+    candidates.push(
+      path.join(env.USERPROFILE, ".local", "bin", "codex.exe"),
+      path.join(env.USERPROFILE, ".cargo", "bin", "codex.exe"),
+    );
+  }
+  const existing = [...new Set(candidates)].filter((candidate) => existsSync(candidate));
+  return existing.find((candidate) => /\.(?:exe|cmd|bat)$/i.test(candidate)) ?? existing[0];
+}
+
+function checkCodexExecutable(executable: string, timeoutMs = 15_000): Promise<{ ok: boolean; diagnostic: string }> {
+  return new Promise((resolve) => {
+    let child: ChildProcess;
+    try {
+      child = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(executable)
+        ? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `""${executable}" --version"`], {
+          windowsHide: true, windowsVerbatimArguments: true, stdio: ["ignore", "pipe", "pipe"],
+        })
+        : spawn(executable, ["--version"], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (error) {
+      resolve({ ok: false, diagnostic: `${executable}: ${diagnosticText(error)}` });
+      return;
+    }
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (result: { ok: boolean; diagnostic: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* already gone */ }
+      finish({ ok: false, diagnostic: `${executable}: version check timed out` });
+    }, timeoutMs);
+    child.stdout?.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
+    child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+    child.once("error", (error) => finish({ ok: false, diagnostic: `${executable}: ${diagnosticText(error)}` }));
+    child.once("close", (code) => {
+      const text = (stdout.trim() || stderr.trim()).slice(0, 1000);
+      if (code === 0) finish({ ok: true, diagnostic: text || `${executable} --version` });
+      else finish({ ok: false, diagnostic: `${executable}: ${text || `exit ${code ?? "unknown"}`}` });
+    });
+  });
+}
 const children = new Map<string, ChildProcess>();
 let mainWindow: BrowserWindow | undefined;
 let tray: Tray | undefined;
@@ -346,7 +422,7 @@ app.whenReady().then(async () => {
     gitBashPath,
     log: (message) => appLog(message),
     createMediaPreview,
-    codexPath: process.env.CODEX_PATH,
+    codexPath: findCodexExecutable() ?? process.env.CODEX_PATH,
   });
   protocol.handle("ocfile", async (request) => {
     try {
@@ -1248,15 +1324,29 @@ ipcMain.handle("opencode:check", async () => {
   if (!state.workspacePath) throw new Error("Choose a projects folder first.");
   if (!gitBashPath) return { opencode: false, sandbox: false, codex: false, codexDiagnostic: "Git Bash is not installed." };
   const root = state.workspacePath;
-  const codexExecutable = process.env.CODEX_PATH?.trim() || "codex";
+  const discoveredCodex = findCodexExecutable();
+  const checkCodex = async (): Promise<{ ok: boolean; diagnostic: string; executable?: string }> => {
+    if (discoveredCodex && (path.isAbsolute(discoveredCodex) || /[\\/]/.test(discoveredCodex))) {
+      const direct = await checkCodexExecutable(discoveredCodex);
+      if (direct.ok) return { ...direct, executable: discoveredCodex };
+      // An absolute path found via `where.exe` may be a shim that needs the interactive Git Bash
+      // environment (or may simply fail); fall back to the user's shell so working terminals match.
+      const viaBash = await runBash("codex --version || codex.exe --version || codex.cmd --version", root, undefined, 15_000)
+        .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) }));
+      if (viaBash.ok) return viaBash;
+      return { ok: false, diagnostic: `${direct.diagnostic} | ${viaBash.diagnostic}` };
+    }
+    return runBash("codex --version || codex.exe --version || codex.cmd --version", root, undefined, 15_000)
+      .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) }));
+  };
   const [opencodeResult, sandboxResult, codexResult] = await Promise.all([
     runBash("command -v opencode && opencode --version", root, undefined, 15_000)
       .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) })),
     runBash(`${sandboxCommand(state)} --help`, root, undefined, 15_000, true)
       .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) })),
-    runBash(`${quoteShell(codexExecutable)} --version`, root, undefined, 15_000)
-      .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) })),
+    checkCodex(),
   ]);
+  if (codexResult.ok) host?.setCodexPath(codexResult.executable);
   return {
     opencode: opencodeResult.ok,
     sandbox: sandboxResult.ok,

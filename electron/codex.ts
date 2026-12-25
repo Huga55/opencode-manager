@@ -308,7 +308,25 @@ export class CodexManager extends EventEmitter {
   }
 
   private async spawnCodex(cwd: string): Promise<ChildProcessWithoutNullStreams> {
-    const command = `${codexQuote(this.executable)} app-server`;
+    const executable = this.executable;
+    const absolute = executable.includes("/") || executable.includes("\\") || /^[A-Za-z]:/.test(executable);
+    if (process.platform === "win32" && absolute) {
+      const cached = this.shellEnv.cached();
+      const env = {
+        ...process.env,
+        ...(cached ?? {}),
+        PATH: cached?.PATH ?? process.env.PATH,
+      };
+      if (/\.(?:cmd|bat)$/i.test(executable)) {
+        return spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `""${executable}" app-server"`], {
+          cwd, env, windowsHide: true, windowsVerbatimArguments: true, stdio: ["pipe", "pipe", "pipe"],
+        });
+      }
+      return spawn(executable, ["app-server"], {
+        cwd, env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+      });
+    }
+    const command = `${codexQuote(executable)} app-server`;
     if (this.opts.gitBashPath) {
       const launch = await this.shellEnv.launch(command, true);
       return spawn(this.opts.gitBashPath, launch.args, {
@@ -318,12 +336,16 @@ export class CodexManager extends EventEmitter {
         stdio: ["pipe", "pipe", "pipe"],
       });
     }
-    return spawn(this.executable, ["app-server"], {
+    return spawn(executable, ["app-server"], {
       cwd,
       env: process.env,
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
+  }
+
+  setExecutable(executable?: string): void {
+    this.executable = executable?.trim() || process.env.CODEX_PATH || "codex";
   }
 
   private async startServer(projectName: string, cwd: string): Promise<CodexServer> {
