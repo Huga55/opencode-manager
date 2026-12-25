@@ -850,3 +850,8 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .composer-resize { position: absolute; top: -5px; right: 12px; z-index: 6; width: 24px; height: 9px; margin: 0; }
 .composer-backend-locked.in-footer { margin-right: 6px; padding: 1px 6px; text-transform: none; letter-spacing: .2px; }
 .composer-hints { min-width: 0; }
+
+/* Compact pre-send agent picker (two small pills). */
+.composer-backend-bar { margin: 0 0 4px 2px; min-height: 18px; }
+.composer-backend-switch { border-radius: 5px; }
+.composer-backend-switch button { padding: 1px 7px; font-size: 10px; line-height: 1.45; }

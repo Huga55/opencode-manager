@@ -2197,6 +2197,9 @@ export default function App() {
 
   const switchBackend = async (backend: AgentBackend) => {
     if (!project || !session || backend === activeBackend || backendLocked) return;
+    if (typeof window.opencode.setSessionBackend !== "function") {
+      throw new Error("The app is still running an old preload script. Fully quit and restart the app to apply the update.");
+    }
     const projectName = project.name;
     const sessionId = session.id;
     const key = chatV2Key(projectName, sessionId);
@@ -3855,8 +3858,7 @@ export default function App() {
             )}
             {!backendLocked && (
               <div className="composer-backend-bar">
-                <div className="composer-backend-switch" role="group" aria-label={t("agentBackend")}>
-                  <span className="composer-backend-label">{t("agentBackend")}</span>
+                <div className="composer-backend-switch" role="group" aria-label={t("agentBackend")} title={t("backendChooseForNew")}>
                   <button
                     type="button"
                     className={activeBackend === "opencode" ? "selected" : ""}
@@ -3867,7 +3869,6 @@ export default function App() {
                     className={activeBackend === "codex" ? "selected" : ""}
                     onClick={() => void switchBackend("codex")}
                   >Codex</button>
-                  <span className="composer-backend-new">{t("backendChooseForNew")}</span>
                 </div>
               </div>
             )}
