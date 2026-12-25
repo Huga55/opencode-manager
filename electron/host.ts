@@ -3,7 +3,8 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { ChatV2Manager, DEFAULT_HISTORY_INITIAL_PAGE_SIZE, DEFAULT_HISTORY_OLDER_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE, MIN_HISTORY_PAGE_SIZE, isMissingSessionMessage, isV2SessionMissingError, type V2Event, type V2RuntimeStatus } from "./chatv2";
-import type { ChatV2Delivery, ChatV2SessionUsage, ChatV2TaskUsage } from "../src/types";
+import { CodexManager } from "./codex";
+import type { AgentBackend, ChatV2Delivery, ChatV2SessionUsage, ChatV2TaskUsage } from "../src/types";
 import { type ChatV2SessionState, type ChatV2Snapshot } from "../src/types";
 import { DesktopSyncServer, type SyncBackgroundJob, type SyncCommand, type SyncContextUsage, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus, type SyncSubagent } from "./sync";
 import type { MediaPreviewFactory } from "./media";
@@ -33,8 +34,11 @@ export type StoredMessage = {
 
 export type StoredSession = {
   id: string;
+  /** Backend that owns this chat; legacy sessions are OpenCode. */
+  backend?: AgentBackend;
   opencodeV2Id?: string;
   sandboxOpencodeV2Id?: string;
+  codexThreadId?: string;
   title: string;
   /** Set when the user renamed the session, so OpenCode auto-titles can never overwrite it. */
   titleLocked?: boolean;
@@ -50,6 +54,10 @@ export type StoredSession = {
 export type StoredProject = {
   name: string;
   model: string;
+  /** Backend used when creating new sessions in this project. */
+  backend?: AgentBackend;
+  /** Model selected for Codex sessions. */
+  codexModel?: string;
   sessions: StoredSession[];
   activeSessionId: string;
   /** Keep this project's SBX sandbox running instead of stopping it after the idle timeout. */
@@ -114,6 +122,14 @@ export function requireProjectSession(state: AppState, projectName: string, sess
   return { project, session, cwd };
 }
 
+export function sessionBackend(session: StoredSession): AgentBackend {
+  return session.backend === "codex" ? "codex" : "opencode";
+}
+
+export function projectBackend(project: StoredProject): AgentBackend {
+  return project.backend === "codex" ? "codex" : "opencode";
+}
+
 export function sessionV2Id(session: StoredSession, sandbox: boolean): string | undefined {
   return sandbox ? session.sandboxOpencodeV2Id : session.opencodeV2Id;
 }
@@ -144,6 +160,8 @@ export type OpenCodeHostOptions = {
   gitBashPath?: string;
   log?: (message: string) => void;
   createMediaPreview?: MediaPreviewFactory;
+  /** Codex executable for host-only MVP (default: CODEX_PATH or "codex" via Git Bash). */
+  codexPath?: string;
 };
 
 export class OpenCodeHost extends EventEmitter {
@@ -153,8 +171,10 @@ export class OpenCodeHost extends EventEmitter {
   private readonly gitBashPath?: string;
   private readonly log?: (message: string) => void;
   private readonly createMediaPreview?: MediaPreviewFactory;
+  private readonly codexPath?: string;
 
   private chatV2?: ChatV2Manager;
+  private codex?: CodexManager;
   private syncServer?: DesktopSyncServer;
   private sandboxMemory = "";
   private sandboxCpus = 0;
@@ -171,8 +191,13 @@ export class OpenCodeHost extends EventEmitter {
   private shuttingDown = false;
   private initialized = false;
   private v2LocalIds = new Map<string, V2Target>();
+  private codexLocalIds = new Map<string, V2Target>();
   private v2ForwardQueue: Promise<void> = Promise.resolve();
+  private codexForwardQueue: Promise<void> = Promise.resolve();
+  /** One writing agent per project+backend; prevents Codex and OpenCode editing simultaneously. */
+  private projectRunLocks = new Map<string, { backend: AgentBackend; sessions: Set<string> }>();
   private v2PartRouter = new V2PartRouter();
+  private codexPartRouter = new V2PartRouter();
   private v2SyncAnnounced = new Set<string>();
   /** App-owned session titles. OpenCode titles are never mirrored into the UI. */
   private sessionTitles = new Map<string, string>();
@@ -185,6 +210,7 @@ export class OpenCodeHost extends EventEmitter {
     this.gitBashPath = opts.gitBashPath;
     this.log = opts.log;
     this.createMediaPreview = opts.createMediaPreview;
+    this.codexPath = opts.codexPath;
   }
 
   private logLine(message: string) {
@@ -284,13 +310,15 @@ export class OpenCodeHost extends EventEmitter {
   // Sessions and project settings (shared by IPC and mobile sync)
   // ---------------------------------------------------------------------------------------
 
-  async createSession(projectName: string, title = "New session", waitForSync = false): Promise<StoredSession> {
+  async createSession(projectName: string, title = "New session", waitForSync = false, backend?: AgentBackend): Promise<StoredSession> {
     const state = await this.loadState();
     const project = state.projects.find((item) => item.name === projectName);
     if (!project) throw new Error("Project not found.");
     const now = Date.now();
+    const resolvedBackend: AgentBackend = backend === "codex" || backend === "opencode" ? backend : projectBackend(project);
     const session: StoredSession = {
       id: `local_${randomUUID()}`,
+      ...(resolvedBackend === "codex" ? { backend: "codex" as const } : {}),
       title,
       createdAt: now,
       updatedAt: now,
@@ -326,13 +354,21 @@ export class OpenCodeHost extends EventEmitter {
     const project = state.projects.find((item) => item.name === projectName);
     const sessionIndex = project?.sessions.findIndex((session) => session.id === sessionId) ?? -1;
     if (!project || sessionIndex < 0) throw new Error("Session not found.");
-    await this.deleteV2Session(projectName, sessionId, state.sandbox);
+    const session = project.sessions[sessionIndex];
+    if (sessionBackend(session) === "codex") {
+      if (session.codexThreadId) await this.getCodex().deleteSession(projectName, session.codexThreadId).catch((error) => this.logLine(`[codex] delete failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`));
+      this.codexLocalIds.delete(session.codexThreadId ?? "");
+      this.releaseProjectRunLock(projectName, sessionId);
+    } else {
+      await this.deleteV2Session(projectName, sessionId, state.sandbox);
+    }
     project.sessions.splice(sessionIndex, 1);
     this.sessionTitles.delete(`${projectName}::${sessionId}`);
     this.restoredContext.delete(this.restoredContextKey(projectName, sessionId, false));
     this.restoredContext.delete(this.restoredContextKey(projectName, sessionId, true));
     this.syncHistoryErrors.delete(this.syncHistoryKey(projectName, sessionId, false));
     this.syncHistoryErrors.delete(this.syncHistoryKey(projectName, sessionId, true));
+    this.syncHistoryErrors.delete(`codex::${projectName}::${sessionId}`);
     if (project.activeSessionId === sessionId) {
       project.activeSessionId = project.sessions[0]?.id ?? "";
     }
@@ -456,13 +492,25 @@ export class OpenCodeHost extends EventEmitter {
     this.publishSyncSnapshot();
   }
 
-  async setProjectModel(projectName: string, model: string, waitForSync = false): Promise<void> {
+  async setProjectBackend(projectName: string, backend: AgentBackend): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project) throw new Error("Project not found.");
+    if (backend !== "opencode" && backend !== "codex") throw new Error("Unknown agent backend.");
+    project.backend = backend;
+    await this.saveState(state);
+    void this.publishSyncSnapshot();
+  }
+
+  async setProjectModel(projectName: string, model: string, waitForSync = false, backend?: AgentBackend): Promise<void> {
     const state = await this.loadState();
     const project = state.projects.find((item) => item.name === projectName);
     if (!project) throw new Error("Project not found.");
     const normalized = model.trim();
     if (!normalized) throw new Error("Choose a model.");
-    project.model = normalized;
+    const target = backend === "codex" || backend === "opencode" ? backend : projectBackend(project);
+    if (target === "codex") project.codexModel = normalized;
+    else project.model = normalized;
     await this.saveState(state);
     if (waitForSync) await this.publishSyncSnapshot();
     else void this.publishSyncSnapshot();
@@ -537,6 +585,92 @@ export class OpenCodeHost extends EventEmitter {
     return event;
   }
 
+  private rememberCodexThreadId(projectName: string, threadId: string, localSessionId: string) {
+    this.codexLocalIds.set(threadId, { projectName, sessionId: localSessionId });
+  }
+
+  private async resolveLocalCodexSession(projectName: string, threadId: string): Promise<V2Target | null> {
+    const cached = this.codexLocalIds.get(threadId);
+    if (cached) return cached;
+    const state = await this.loadState();
+    const hinted = state.projects.find((p) => p.name === projectName);
+    const owners = hinted ? [hinted, ...state.projects.filter((p) => p !== hinted)] : state.projects;
+    for (const project of owners) {
+      const match = project.sessions.find((item) => item.backend === "codex" && item.codexThreadId === threadId);
+      if (!match) continue;
+      const target = { projectName: project.name, sessionId: match.id };
+      this.codexLocalIds.set(threadId, target);
+      if (!this.sessionTitles.has(`${project.name}::${match.id}`)) {
+        this.sessionTitles.set(`${project.name}::${match.id}`, match.title);
+      }
+      return target;
+    }
+    return null;
+  }
+
+  private claimProjectRunLock(projectName: string, backend: AgentBackend, sessionId: string): void {
+    const existing = this.projectRunLocks.get(projectName);
+    if (existing && existing.backend !== backend) {
+      const other = existing.backend === "codex" ? "Codex" : "OpenCode";
+      throw new Error(`${other} is already working on this project. Wait for it to finish or stop it before starting the other agent.`);
+    }
+    if (!existing) this.projectRunLocks.set(projectName, { backend, sessions: new Set([sessionId]) });
+    else existing.sessions.add(sessionId);
+  }
+
+  private releaseProjectRunLock(projectName: string, sessionId: string): void {
+    const lock = this.projectRunLocks.get(projectName);
+    if (!lock) return;
+    lock.sessions.delete(sessionId);
+    if (!lock.sessions.size) this.projectRunLocks.delete(projectName);
+  }
+
+  private getCodex(): CodexManager {
+    if (!this.codex) {
+      this.codex = new CodexManager({
+        gitBashPath: this.gitBashPath,
+        cacheDir: this.cacheDir,
+        log: (message) => this.logLine(message),
+        executable: this.codexPath,
+      });
+      this.codex.on("runtime", (status: { projectName: string; mode: "local"; state: string; startedAt?: number }) => {
+        this.emit("runtime", status);
+        this.syncServer?.publish({
+          projectName: status.projectName,
+          runtimeMode: status.mode,
+          runtimeState: status.state,
+        });
+      });
+      this.codex.on("event", (event: V2Event) => {
+        this.codexForwardQueue = this.codexForwardQueue
+          .then(async () => {
+            const target = await this.resolveLocalCodexSession(event.projectName, event.sessionId);
+            const subagent = !target && Boolean(this.codex?.isSubagentThread(event.projectName, event.sessionId));
+            let mapped: V2Event = target ? this.mapV2EventToLocalIds(event, target) : (subagent ? { ...event, subagent: true } : event);
+            if (target) {
+              const appTitle = this.sessionTitles.get(`${target.projectName}::${target.sessionId}`);
+              if (appTitle) mapped = this.withSessionTitle(mapped, appTitle);
+              const terminal = mapped.type === "session" &&
+                (mapped.state.status === "completed" || mapped.state.status === "failed" || mapped.state.status === "cancelled");
+              if (terminal || mapped.type === "question" || mapped.type === "permission") {
+                await this.recordSessionActivity(target.projectName, target.sessionId);
+              }
+              if (terminal && mapped.type === "session"
+                && !mapped.state.subagents?.some((item) => item.status === "running" || item.status === "waiting")) {
+                this.releaseProjectRunLock(target.projectName, target.sessionId);
+              }
+              this.publishV2EventToSync(mapped, "codex");
+            } else if (!subagent) {
+              this.publishUnmappedNotificationEvent(event);
+            }
+            this.emit("v2-event", mapped);
+          })
+          .catch((error: unknown) => this.logLine(`[codex] failed to forward ${event.type}: ${error instanceof Error ? error.message : String(error)}`));
+      });
+    }
+    return this.codex;
+  }
+
   private getChatV2(): ChatV2Manager {
     if (!this.chatV2) {
       this.chatV2 = new ChatV2Manager({
@@ -574,7 +708,12 @@ export class OpenCodeHost extends EventEmitter {
               if (terminal || mapped.type === "question" || mapped.type === "permission") {
                 await this.recordSessionActivity(target.projectName, target.sessionId);
               }
-              this.publishV2EventToSync(mapped);
+              if (terminal && mapped.type === "session"
+                && !mapped.state.subagents?.some((item) => item.status === "running" || item.status === "waiting")
+                && !mapped.state.backgroundJobs?.some((job) => job.status === "running")) {
+                this.releaseProjectRunLock(target.projectName, target.sessionId);
+              }
+              this.publishV2EventToSync(mapped, "opencode");
             } else if (!subagent) {
               this.publishUnmappedNotificationEvent(event);
             }
@@ -589,6 +728,54 @@ export class OpenCodeHost extends EventEmitter {
   // ---------------------------------------------------------------------------------------
   // Mobile sync
   // ---------------------------------------------------------------------------------------
+
+  private async codexSyncSession(projectName: string, session: StoredSession): Promise<{
+    messages: ReturnType<typeof mapV2MessagesToSync>;
+    status?: string;
+    lastTurn?: SyncLastTurn;
+    model?: { providerID: string; id: string };
+    contextUsage?: SyncContextUsage;
+    usage?: ChatV2SessionUsage;
+    tasks?: ChatV2TaskUsage[];
+    subagents?: SyncSubagent[];
+    pendingQuestions?: SyncQuestion[];
+    pendingPermissions?: SyncPermission[];
+    historyReady?: boolean;
+    historyError?: string;
+  }> {
+    const threadId = session.codexThreadId;
+    if (!threadId) return { messages: [], historyReady: true };
+    const mgr = this.getCodex();
+    const historyReady = mgr.hasHistory(projectName, threadId);
+    const cached = mgr.cachedSession(projectName, threadId);
+    if (cached) {
+      return {
+        messages: mapV2MessagesToSync(cached.messages),
+        historyReady,
+        status: effectiveV2Status(cached.state),
+        ...(cached.state.lastTurn ? { lastTurn: cached.state.lastTurn } : {}),
+        ...(cached.state.model ? { model: cached.state.model } : {}),
+        ...(cached.state.contextUsage ? { contextUsage: cached.state.contextUsage } : {}),
+        ...(cached.state.usage ? { usage: cached.state.usage } : {}),
+        ...(cached.state.tasks?.length ? { tasks: cached.state.tasks } : {}),
+        ...(cached.state.subagents?.length ? { subagents: cached.state.subagents } : {}),
+        ...(cached.state.pendingQuestions.length ? { pendingQuestions: cached.state.pendingQuestions as SyncQuestion[] } : {}),
+        ...(cached.state.pendingPermissions.length ? { pendingPermissions: cached.state.pendingPermissions as SyncPermission[] } : {}),
+      };
+    }
+    const summary = await mgr.cachedUsageSummary(projectName, threadId);
+    if (summary) {
+      return {
+        messages: [],
+        historyReady,
+        ...(summary.usage ? { usage: summary.usage } : {}),
+        ...(summary.tasks?.length ? { tasks: summary.tasks } : {}),
+      };
+    }
+    if (historyReady) return { messages: [], historyReady: true };
+    const historyError = this.syncHistoryErrors.get(`codex::${projectName}::${session.id}`);
+    return { messages: [], historyReady: historyError !== undefined, ...(historyError ? { historyError } : {}) };
+  }
 
   private async v2SyncSession(projectName: string, session: StoredSession, state: AppState): Promise<{
     messages: ReturnType<typeof mapV2MessagesToSync>;
@@ -605,6 +792,7 @@ export class OpenCodeHost extends EventEmitter {
     historyReady?: boolean;
     historyError?: string;
   }> {
+    if (sessionBackend(session) === "codex") return this.codexSyncSession(projectName, session);
     const sandbox = state.sandbox;
     const ocId = sessionV2Id(session, sandbox);
     if (!ocId) return { messages: [], historyReady: true };
@@ -659,6 +847,23 @@ export class OpenCodeHost extends EventEmitter {
   async loadSyncSessionHistory(projectName: string, sessionId: string): Promise<void> {
     const state = await this.loadState();
     const { session } = requireProjectSession(state, projectName, sessionId);
+    if (sessionBackend(session) === "codex") {
+      const key = `codex::${projectName}::${session.id}`;
+      if (this.warmingSessions.has(key)) return;
+      this.warmingSessions.set(key, Date.now());
+      try {
+        await this.loadCodexSnapshot(projectName, sessionId);
+        this.syncHistoryErrors.delete(key);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.syncHistoryErrors.set(key, message);
+        this.logLine(`[sync] codex history load failed project=${projectName} session=${session.id}: ${message}`);
+      } finally {
+        this.warmingSessions.delete(key);
+        await this.publishSyncSnapshot();
+      }
+      return;
+    }
     const sandbox = state.sandbox;
     const ocId = sessionV2Id(session, sandbox);
     const key = this.syncHistoryKey(projectName, session.id, sandbox);
@@ -707,6 +912,7 @@ export class OpenCodeHost extends EventEmitter {
           updatedAt: session.updatedAt,
           ...(session.createdAt ? { createdAt: session.createdAt } : {}),
           ...(session.group ? { group: session.group } : {}),
+          ...(sessionBackend(session) === "codex" ? { backend: "codex" as const } : {}),
           ...(session.seenAt ? { seenAt: session.seenAt } : {}),
           ...(sync.status ? { status: sync.status } : {}),
           ...(sync.model ? { model: sync.model } : {}),
@@ -723,11 +929,15 @@ export class OpenCodeHost extends EventEmitter {
           messages: sync.messages,
         });
       }
-      const runtime = this.getChatV2().getRuntime(
-        project.name,
-        projectPath(state.workspacePath, project.name),
-        state.sandbox ? sandboxExecutable(state) : null,
-      );
+      const activeSession = project.sessions.find((session) => session.id === project.activeSessionId);
+      const cwd = projectPath(state.workspacePath, project.name);
+      const runtime = activeSession && sessionBackend(activeSession) === "codex"
+        ? this.getCodex().getRuntime(project.name)
+        : this.getChatV2().getRuntime(
+          project.name,
+          cwd,
+          state.sandbox ? sandboxExecutable(state) : null,
+        );
       const sandboxMemory = project.sandboxMemory ?? state.sandboxMemory;
       const sandboxCpus = project.sandboxCpus ?? state.sandboxCpus;
       projects.push({
@@ -744,7 +954,7 @@ export class OpenCodeHost extends EventEmitter {
     return { projects };
   }
 
-  private publishV2EventToSync(event: V2Event): void {
+  private publishV2EventToSync(event: V2Event, backend: AgentBackend = "opencode"): void {
     const server = this.syncServer;
     if (!server) return;
     const sessionKey = `${event.projectName}::${event.sessionId}`;
@@ -790,7 +1000,8 @@ export class OpenCodeHost extends EventEmitter {
         void server.publishSnapshot();
         return;
       case "part-upsert": {
-        const routed = this.v2PartRouter.route(event.part);
+        const router = backend === "codex" ? this.codexPartRouter : this.v2PartRouter;
+        const routed = router.route(event.part);
         if (routed) server.publish({ ...base, status: "running", ...routed });
         return;
       }
@@ -1003,7 +1214,19 @@ export class OpenCodeHost extends EventEmitter {
 
   async ensureV2Session(projectName: string, sessionId: string, sandbox: boolean): Promise<{ opencodeSessionId: string; title: string }> {
     const state = await this.loadState();
-    const { session, cwd } = requireProjectSession(state, projectName, sessionId);
+    const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
+    if (sessionBackend(session) === "codex") {
+      const ensured = await this.getCodex().ensureThread(projectName, cwd, session.codexThreadId, session.title !== "New session" ? session.title : undefined, project.codexModel);
+      session.codexThreadId = ensured.id;
+      this.rememberCodexThreadId(projectName, ensured.id, session.id);
+      if (ensured.title && !session.titleLocked && session.title === "New session") {
+        session.title = ensured.title;
+        this.sessionTitles.set(`${projectName}::${session.id}`, ensured.title);
+      }
+      await this.saveState(state);
+      this.publishSyncSnapshot();
+      return { opencodeSessionId: ensured.id, title: session.title };
+    }
     const ensured = await this.getChatV2().ensureSession(projectName, cwd, sandbox ? sandboxExecutable(state) : null, sessionV2Id(session, sandbox), session.title !== "New session" ? session.title : undefined, state.projects.find((p) => p.name === projectName)?.model);
     setSessionV2Id(session, sandbox, ensured.id);
     this.rememberV2SessionId(projectName, ensured.id, session.id);
@@ -1024,6 +1247,7 @@ export class OpenCodeHost extends EventEmitter {
   async loadOlderV2History(projectName: string, sessionId: string, sandbox: boolean): Promise<ChatV2Snapshot> {
     const state = await this.loadState();
     const { session, cwd } = requireProjectSession(state, projectName, sessionId);
+    if (sessionBackend(session) === "codex") return this.loadCodexSnapshot(projectName, sessionId);
     const ocId = sessionV2Id(session, sandbox);
     if (!ocId) return this.loadV2Snapshot(projectName, sessionId, sandbox);
     this.rememberV2SessionId(projectName, ocId, session.id);
@@ -1049,9 +1273,42 @@ export class OpenCodeHost extends EventEmitter {
    * exists (deleted SBX sandbox / wiped storage). Shared by the desktop IPC and the mobile history
    * loader, so opening a session on the phone behaves exactly like opening it on the desktop.
    */
+  private async loadCodexSnapshot(projectName: string, sessionId: string): Promise<ChatV2Snapshot> {
+    const state = await this.loadState();
+    const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
+    const mgr = this.getCodex();
+    let threadId = session.codexThreadId;
+    if (!threadId) {
+      const ensured = await mgr.ensureThread(projectName, cwd, undefined, session.title !== "New session" ? session.title : undefined, project.codexModel);
+      threadId = ensured.id;
+      session.codexThreadId = threadId;
+      await this.saveState(state);
+    }
+    this.rememberCodexThreadId(projectName, threadId, session.id);
+    const snap = await mgr.getSnapshot(projectName, cwd, threadId);
+    const nextUpdatedAt = Math.max(session.updatedAt ?? 0, snap.session?.updatedAt ?? 0) || session.updatedAt;
+    if (nextUpdatedAt > (session.updatedAt ?? 0)) {
+      session.updatedAt = nextUpdatedAt;
+      await this.saveState(state);
+    }
+    return {
+      ...snap,
+      sessionId,
+      session: {
+        id: sessionId,
+        title: snap.session?.title ?? session.title,
+        updatedAt: nextUpdatedAt,
+        ...(snap.session?.model ? { model: snap.session.model } : {}),
+      },
+      messages: snap.messages.map((message) => ({ ...message, sessionId, parts: (message.parts || []).map((part) => ({ ...part, sessionId })) })),
+      state: { ...snap.state, sessionId },
+    };
+  }
+
   private async loadV2Snapshot(projectName: string, sessionId: string, sandbox: boolean): Promise<ChatV2Snapshot> {
     const state = await this.loadState();
     const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
+    if (sessionBackend(session) === "codex") return this.loadCodexSnapshot(projectName, sessionId);
     const mgr = this.getChatV2();
     const sbx = sandbox ? sandboxExecutable(state) : null;
     let ocId = sessionV2Id(session, sandbox);
@@ -1129,12 +1386,14 @@ export class OpenCodeHost extends EventEmitter {
     };
   }
 
-  async listV2Models(projectName: string, sandbox: boolean): Promise<string[]> {
+  async listV2Models(projectName: string, sandbox: boolean, backend?: AgentBackend): Promise<string[]> {
     const state = await this.loadState();
     const project = state.projects.find((item) => item.name === projectName);
     if (!project) throw new Error("Project not found.");
     if (!state.workspacePath) throw new Error("Choose a projects folder first.");
     const cwd = projectPath(state.workspacePath, projectName);
+    const target = backend === "codex" || backend === "opencode" ? backend : projectBackend(project);
+    if (target === "codex") return this.getCodex().listModels(projectName, cwd);
     return this.getChatV2().listModels(projectName, cwd, sandbox ? sandboxExecutable(state) : null);
   }
 
@@ -1144,6 +1403,7 @@ export class OpenCodeHost extends EventEmitter {
     if (!project) throw new Error("Project not found.");
     if (!state.workspacePath) throw new Error("Choose a projects folder first.");
     const cwd = projectPath(state.workspacePath, projectName);
+    if (projectBackend(project) === "codex") return this.getCodex().getAuthInfo(projectName, cwd);
     return this.getChatV2().getAuthInfo(projectName, cwd, sandbox ? sandboxExecutable(state) : null);
   }
 
@@ -1153,10 +1413,19 @@ export class OpenCodeHost extends EventEmitter {
     if (!project) throw new Error("Project not found.");
     if (!state.workspacePath) throw new Error("Choose a projects folder first.");
     const cwd = projectPath(state.workspacePath, projectName);
+    if (projectBackend(project) === "codex") {
+      await this.getCodex().restartServer(projectName, cwd);
+      return;
+    }
     await this.getChatV2().restartServer(projectName, cwd, sandbox ? sandboxExecutable(state) : null);
   }
 
   async promptV2(projectName: string, sessionId: string, prompt: string, sandbox: boolean, enforceIdle = false, delivery?: ChatV2Delivery): Promise<{ opencodeSessionId: string; userMessageId: string }> {
+    {
+      const initial = await this.loadState();
+      const { session } = requireProjectSession(initial, projectName, sessionId);
+      if (sessionBackend(session) === "codex") return this.promptCodex(projectName, sessionId, prompt, enforceIdle);
+    }
     const lockKey = `${sandbox ? "sandbox" : "local"}::${projectName}::${sessionId}`;
     if (this.pendingPrompts.has(lockKey)) {
       throw new Error("The agent is still working in this session. Wait for it to finish or stop it first.");
@@ -1165,6 +1434,7 @@ export class OpenCodeHost extends EventEmitter {
     const mgr = this.getChatV2();
     let earlyOcId: string | undefined;
     let earlyMessageId: string | undefined;
+    let lockClaimed = false;
     try {
       const state = await this.loadState();
       const { session } = requireProjectSession(state, projectName, sessionId);
@@ -1175,6 +1445,8 @@ export class OpenCodeHost extends EventEmitter {
           throw new Error("The agent is still working in this session. Wait for it to finish or stop it first.");
         }
       }
+      this.claimProjectRunLock(projectName, "opencode", sessionId);
+      lockClaimed = true;
       // Echo the user's message immediately — before the idle probe, session verification or model
       // check round-trips (each can take seconds, especially through `sbx exec`). The desktop and
       // the phone both learn about the row from this event/snapshot.
@@ -1188,7 +1460,55 @@ export class OpenCodeHost extends EventEmitter {
         return await this.promptV2Unlocked(projectName, sessionId, prompt, sandbox, earlyOcId, earlyMessageId, delivery);
       } catch (error) {
         if (earlyOcId && earlyMessageId) mgr.dropPrompt(projectName, earlyOcId, earlyMessageId, true);
+        if (lockClaimed) {
+          this.releaseProjectRunLock(projectName, sessionId);
+          lockClaimed = false;
+        }
         throw error;
+      }
+    } catch (error) {
+      if (lockClaimed) this.releaseProjectRunLock(projectName, sessionId);
+      throw error;
+    } finally {
+      this.pendingPrompts.delete(lockKey);
+    }
+  }
+
+  private async promptCodex(projectName: string, sessionId: string, prompt: string, enforceIdle: boolean): Promise<{ opencodeSessionId: string; userMessageId: string }> {
+    const lockKey = `codex::${projectName}::${sessionId}`;
+    if (this.pendingPrompts.has(lockKey)) {
+      throw new Error("The agent is still working in this session. Wait for it to finish or stop it first.");
+    }
+    this.pendingPrompts.add(lockKey);
+    try {
+      const state = await this.loadState();
+      const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
+      const mgr = this.getCodex();
+      if (enforceIdle && session.codexThreadId) {
+        const cached = mgr.cachedSession(projectName, session.codexThreadId);
+        if (cached && isRunningStatus(cached.state.status)) {
+          throw new Error("The agent is still working in this session. Wait for it to finish or stop it first.");
+        }
+      }
+      this.claimProjectRunLock(projectName, "codex", sessionId);
+      try {
+        if (!session.titleLocked && session.title === "New session") {
+          session.title = prompt.slice(0, 48) || "New session";
+          this.sessionTitles.set(`${projectName}::${session.id}`, session.title);
+        }
+        const ensured = await mgr.ensureThread(projectName, cwd, session.codexThreadId, session.title !== "New session" ? session.title : undefined, project.codexModel);
+        session.codexThreadId = ensured.id;
+        this.rememberCodexThreadId(projectName, ensured.id, session.id);
+        session.updatedAt = Date.now();
+        await this.saveState(state);
+        this.publishSyncSnapshot();
+        const result = await mgr.prompt(projectName, cwd, ensured.id, prompt, undefined, project.codexModel);
+        return { opencodeSessionId: ensured.id, userMessageId: result.userMessageId };
+      } catch (error) {
+        this.releaseProjectRunLock(projectName, sessionId);
+        const message = error instanceof Error ? error.message : String(error);
+        this.logLine(`[codex] prompt failed project=${projectName} localSession=${sessionId}: ${message}`);
+        throw new Error(`Codex prompt failed (project=${projectName}, session=${sessionId}): ${message}`);
       }
     } finally {
       this.pendingPrompts.delete(lockKey);
@@ -1346,6 +1666,13 @@ export class OpenCodeHost extends EventEmitter {
   async interruptV2(projectName: string, sessionId: string, sandbox: boolean): Promise<void> {
     const state = await this.loadState();
     const { session, cwd } = requireProjectSession(state, projectName, sessionId);
+    if (sessionBackend(session) === "codex") {
+      const threadId = session.codexThreadId;
+      if (!threadId) return;
+      this.rememberCodexThreadId(projectName, threadId, session.id);
+      await this.getCodex().interrupt(projectName, cwd, threadId);
+      return;
+    }
     const ocId = sessionV2Id(session, sandbox);
     if (!ocId) return;
     this.rememberV2SessionId(projectName, ocId, session.id);
@@ -1355,6 +1682,12 @@ export class OpenCodeHost extends EventEmitter {
   async replyPermissionV2(projectName: string, sessionId: string, requestId: string, reply: "once" | "always" | "reject", sandbox: boolean): Promise<void> {
     const state = await this.loadState();
     const { session, cwd } = requireProjectSession(state, projectName, sessionId);
+    if (sessionBackend(session) === "codex") {
+      const threadId = session.codexThreadId;
+      if (!threadId) throw new Error("No Codex thread for this chat.");
+      await this.getCodex().replyPermission(threadId, requestId, reply, projectName);
+      return;
+    }
     const ocId = sessionV2Id(session, sandbox);
     if (!ocId) throw new Error("No OpenCode session for this chat.");
     this.rememberV2SessionId(projectName, ocId, session.id);
@@ -1364,6 +1697,12 @@ export class OpenCodeHost extends EventEmitter {
   async replyQuestionV2(projectName: string, sessionId: string, questionId: string, answer: unknown, sandbox: boolean): Promise<void> {
     const state = await this.loadState();
     const { session, cwd } = requireProjectSession(state, projectName, sessionId);
+    if (sessionBackend(session) === "codex") {
+      const threadId = session.codexThreadId;
+      if (!threadId) throw new Error("No Codex thread for this chat.");
+      await this.getCodex().replyQuestion(threadId, questionId, answer, projectName);
+      return;
+    }
     const ocId = sessionV2Id(session, sandbox);
     if (!ocId) throw new Error("No OpenCode session for this chat.");
     this.rememberV2SessionId(projectName, ocId, session.id);
@@ -1408,6 +1747,11 @@ export class OpenCodeHost extends EventEmitter {
       this.chatV2?.shutdown();
     } catch (error) {
       this.logLine(`[host] chat shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    try {
+      await this.codex?.shutdown();
+    } catch (error) {
+      this.logLine(`[host] codex shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

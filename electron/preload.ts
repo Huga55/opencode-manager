@@ -14,7 +14,9 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("project:recreate-sandbox", project, memory, cpus),
   createProject: (name: string) => ipcRenderer.invoke("project:create", name),
   openProject: (name: string) => ipcRenderer.invoke("project:open", name),
-  createSession: (project: string) => ipcRenderer.invoke("session:create", project),
+  setProjectBackend: (project: string, backend: "opencode" | "codex") =>
+    ipcRenderer.invoke("project:set-backend", project, backend),
+  createSession: (project: string, backend?: "opencode" | "codex") => ipcRenderer.invoke("session:create", project, backend),
   selectSession: (project: string, sessionId: string) =>
     ipcRenderer.invoke("session:select", project, sessionId),
   deleteSession: (project: string, sessionId: string) =>
@@ -59,16 +61,16 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("opencode:models", project),
   getSbxInfo: (project: string) => ipcRenderer.invoke("sbx:info", project),
   checkEnvironment: () => ipcRenderer.invoke("opencode:check"),
-  setModel: (project: string, model: string) =>
-    ipcRenderer.invoke("project:set-model", project, model),
+  setModel: (project: string, model: string, backend?: "opencode" | "codex") =>
+    ipcRenderer.invoke("project:set-model", project, model, backend),
   v2EnsureSession: (project: string, sessionId: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:ensure-session", project, sessionId, sandbox),
   v2GetSnapshot: (project: string, sessionId: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:get-snapshot", project, sessionId, sandbox),
   v2LoadOlderHistory: (project: string, sessionId: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:load-older-history", project, sessionId, sandbox),
-  v2ListModels: (project: string, sandbox: boolean) =>
-    ipcRenderer.invoke("opencode:v2:models", project, sandbox),
+  v2ListModels: (project: string, sandbox: boolean, backend?: "opencode" | "codex") =>
+    ipcRenderer.invoke("opencode:v2:models", project, sandbox, backend),
   v2AuthInfo: (project: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:auth-info", project, sandbox),
   v2Restart: (project: string, sandbox: boolean) =>

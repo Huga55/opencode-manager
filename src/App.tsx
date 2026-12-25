@@ -43,7 +43,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AppLogLine, AppState, ChatV2Snapshot, ChatV2TaskUsage, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, OpenCodeAuthInfo, Project, Session, TerminalOutput, V2RuntimeStatus } from "./types";
+import type { AgentBackend, AppLogLine, AppState, ChatV2Snapshot, ChatV2TaskUsage, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, OpenCodeAuthInfo, Project, Session, TerminalOutput, V2RuntimeStatus } from "./types";
 import { hasUsage } from "./usage";
 import type { SyncStatus } from "./types";
 import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
@@ -354,6 +354,7 @@ export default function App() {
   const fileRenameInput = useRef<HTMLInputElement>(null);
   const project = state?.projects.find((item) => item.name === selectedProject) ?? null;
   const session = activeSession(project);
+  const activeBackend: AgentBackend = session?.backend === "codex" ? "codex" : session ? "opencode" : project?.backend === "codex" ? "codex" : "opencode";
   const v2Key = project && session ? `${project.name}::${session.id}` : "";
   const validSessionTabs = useMemo(() => {
     if (!state) return [];
@@ -1164,9 +1165,10 @@ export default function App() {
     const loadModels = async (): Promise<string[]> => {
       try {
         // Prefer the ACTIVE server: its auth/config decides which models actually exist.
-        const serverModels = await window.opencode.v2ListModels(selectedProject, sandbox);
+        const serverModels = await window.opencode.v2ListModels(selectedProject, sandbox, activeBackend);
         if (serverModels.length) return serverModels;
       } catch { /* fall back to the CLI catalog below */ }
+      if (activeBackend === "codex") return [];
       // The host CLI catalog describes the HOST install. In SBX it would advertise models the
       // sandbox server does not have (e.g. subscription models before sign-in), which then fail
       // mid-turn with "Model unavailable".
@@ -1182,7 +1184,7 @@ export default function App() {
       }
     });
     return () => { active = false; };
-  }, [selectedProject, state?.workspacePath, language, sandbox, modelsRefresh]);
+  }, [selectedProject, state?.workspacePath, language, sandbox, modelsRefresh, activeBackend]);
 
   const runAction = async (action: () => Promise<unknown>) => {
     setError("");
@@ -1345,12 +1347,12 @@ export default function App() {
   const newSession = async () => {
     if (!project) return;
     await runAction(async () => {
-      const created = await window.opencode.createSession(project.name);
+      const created = await window.opencode.createSession(project.name, project.backend === "codex" ? "codex" : "opencode");
       await refresh();
       setState((current) => current ? {
         ...current,
         projects: current.projects.map((item) =>
-          item.name === project.name ? { ...item, activeSessionId: created.id } : item),
+          item.name === project.name ? { ...item, activeSessionId: created.id, sessions: [created, ...item.sessions.filter((entry) => entry.id !== created.id)] } : item),
       } : current);
     });
   };
@@ -1520,13 +1522,15 @@ export default function App() {
       return;
     }
     if (!project || !session || !prompt.trim() || v2Busy) return;
-    if (!environment?.opencode) {
-      setError(t("installOpenCodeRestart"));
-      return;
-    }
-    if (sandbox && !environment.sandbox) {
-      setError(`${t("sbxUnavailable")}${diagnosticSuffix(environment.sandboxDiagnostic)}`);
-      return;
+    if (activeBackend === "opencode") {
+      if (!environment?.opencode) {
+        setError(t("installOpenCodeRestart"));
+        return;
+      }
+      if (sandbox && !environment.sandbox) {
+        setError(`${t("sbxUnavailable")}${diagnosticSuffix(environment.sandboxDiagnostic)}`);
+        return;
+      }
     }
     setDraft("");
     setError("");
@@ -1984,12 +1988,27 @@ export default function App() {
 
   const setModel = async (model: string) => {
     if (!project) return;
+    const backend = activeBackend;
     await runAction(async () => {
-      await window.opencode.setModel(project.name, model);
+      await window.opencode.setModel(project.name, model, backend);
       setState((current) => current ? {
         ...current,
-        projects: current.projects.map((item) => item.name === project.name ? { ...item, model } : item),
+        projects: current.projects.map((item) => item.name === project.name
+          ? (backend === "codex" ? { ...item, codexModel: model } : { ...item, model })
+          : item),
       } : current);
+    });
+  };
+
+  const setProjectBackend = async (backend: AgentBackend) => {
+    if (!project) return;
+    await runAction(async () => {
+      await window.opencode.setProjectBackend(project.name, backend);
+      setState((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) => item.name === project.name ? { ...item, backend } : item),
+      } : current);
+      setModelsRefresh((value) => value + 1);
     });
   };
 
@@ -2127,12 +2146,16 @@ export default function App() {
     }
   };
 
-  const executionLabel = sandbox
-    ? environment === null ? t("modeChecking") : environment.sandbox ? t("modeActive") : t("modeUnavailable")
-    : t("modeLocal");
-  const executionStatusClass = sandbox
-    ? environment === null ? "checking" : environment.sandbox ? "sandbox" : "unavailable"
-    : "local";
+  const executionLabel = activeBackend === "codex"
+    ? t("codexHostMode")
+    : sandbox
+      ? environment === null ? t("modeChecking") : environment.sandbox ? t("modeActive") : t("modeUnavailable")
+      : t("modeLocal");
+  const executionStatusClass = activeBackend === "codex"
+    ? "local"
+    : sandbox
+      ? environment === null ? "checking" : environment.sandbox ? "sandbox" : "unavailable"
+      : "local";
   const currentRuntime = project ? v2Runtime[`${project.name}::${sandbox ? "sandbox" : "local"}`] : undefined;
   const runtimeLabel = currentRuntime?.state === "starting"
     ? t(sandbox ? "startingSandbox" : "startingServer")
@@ -2707,6 +2730,7 @@ export default function App() {
           onClick={() => void selectSession(item.id)}
         >
           {deleting ? <LoaderCircle className="spin" size={15} /> : <MessageSquarePlus size={15} />}
+          {item.backend === "codex" && <span className="session-backend-badge" title="Codex">C</span>}
           <span>{item.title}</span>
           {unread && <span className="unread-indicator" title={t("unreadMessages")} />}
         </button>
@@ -3104,11 +3128,20 @@ export default function App() {
                 aria-pressed={renderMarkdown}
                 onClick={() => setRenderMarkdown((value) => !value)}
               ><FileText size={13} /> MD</button>
+              <select
+                className="backend-select"
+                value={project.backend === "codex" ? "codex" : "opencode"}
+                title={t("backendHint")}
+                onChange={(event) => void setProjectBackend(event.target.value === "codex" ? "codex" : "opencode")}
+              >
+                <option value="opencode">{t("backendOpenCode")}</option>
+                <option value="codex">{t("backendCodex")}</option>
+              </select>
               <ModelPicker
-                value={project.model}
+                value={activeBackend === "codex" ? (project.codexModel ?? "") : project.model}
                 models={models}
                 label={t("model")}
-                defaultLabel={t("defaultModel")}
+                defaultLabel={t(activeBackend === "codex" ? "defaultCodexModel" : "defaultModel")}
                 searchPlaceholder={t("searchModels")}
                 emptyLabel={t("noModelsFound")}
                 favoritesLabel={t("favoriteModels")}
@@ -3174,6 +3207,9 @@ export default function App() {
             </div>
           </div>
         </div>
+        {activeBackend === "codex" && sandbox && (
+          <div className="codex-host-banner">{t("codexHostWarning")}</div>
+        )}
         {view === "chat" ? <div
           className="chat-scroll"
           ref={chatScroll}

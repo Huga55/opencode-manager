@@ -1,0 +1,2141 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import type {
+  ChatV2ContextUsage,
+  ChatV2Event,
+  ChatV2Message,
+  ChatV2MessageStatus,
+  ChatV2ModelRef,
+  ChatV2Part,
+  ChatV2PermissionRequest,
+  ChatV2QuestionRequest,
+  ChatV2RunStatus,
+  ChatV2SessionState,
+  ChatV2SessionUsage,
+  ChatV2Snapshot,
+  ChatV2Subagent,
+  ChatV2SubagentStatus,
+  ChatV2TaskUsage,
+  ChatV2TurnOutcome,
+  ChatV2TurnSummary,
+  ChatV2Usage,
+} from "../src/types";
+import { addUsage, cloneUsage, emptyUsage, hasUsage, maxUsage, subtractUsage, sumUsage } from "../src/usage";
+import { ChatV2Cache, chatV2CacheKey, type ChatV2CacheEntry } from "./chatv2-cache";
+import { ShellEnvResolver } from "./shell-env";
+import { arr, asObj, num, short, str, type Json } from "./chatv2-events";
+
+/**
+ * Codex backend (host-only MVP).
+ *
+ * Codex exposes a JSON-RPC 2.0 `app-server` over stdio (threads/turns/items). This manager
+ * normalizes its events into the same Chat v2 snapshots/events the OpenCode manager emits, so
+ * the desktop chat, usage accounting, mobile sync and notifications can be shared unchanged.
+ */
+
+export type CodexManagerOptions = {
+  gitBashPath?: string;
+  cacheDir?: string;
+  log?: (message: string) => void;
+  now?: () => number;
+  executable?: string;
+};
+
+export type CodexRuntimeStatus = {
+  projectName: string;
+  mode: "local";
+  state: "starting" | "running" | "stopping" | "stopped";
+  startedAt?: number;
+};
+
+type CodexTaskRecord = {
+  id: string;
+  turnId?: string;
+  prompt?: string;
+  startedAt?: number;
+  completedAt?: number;
+  order: number;
+  base?: ChatV2Usage;
+  incremental: ChatV2Usage;
+  finalOrchestrator?: ChatV2Usage;
+  closed?: boolean;
+  rootDone?: boolean;
+  subagentIds: Set<string>;
+};
+
+type CodexThreadLedger = {
+  cumulative: ChatV2Usage;
+  known: boolean;
+  tasks: Map<string, CodexTaskRecord>;
+  taskOrder: string[];
+  currentTaskId?: string;
+  contextWindow?: number;
+  compactionCount?: number;
+};
+
+type PendingRequest = {
+  serverKey: string;
+  rpcId: number | string;
+  streamKey: string;
+  threadId: string;
+  turnId?: string;
+  kind: "permission" | "question";
+  method: string;
+  params: Json;
+};
+
+type ThreadTurn = {
+  turnId: string;
+  taskId?: string;
+  startedAt: number;
+  completedAt?: number;
+  outcome?: ChatV2TurnOutcome;
+};
+
+type CodexThreadState = {
+  projectName: string;
+  threadId: string;
+  cwd: string;
+  title?: string;
+  updatedAt?: number;
+  status: ChatV2RunStatus;
+  error?: string;
+  model?: ChatV2ModelRef;
+  contextUsage?: ChatV2ContextUsage;
+  lastTurn?: ChatV2TurnSummary;
+  messages: Map<string, ChatV2Message>;
+  ledger: CodexThreadLedger;
+  activeTurnId?: string;
+  turns: Map<string, ThreadTurn>;
+  pendingTurnTaskId?: string;
+  pendingLocalEcho?: { id: string; text: string; createdAt: number };
+  pendingPermissions: ChatV2PermissionRequest[];
+  pendingQuestions: ChatV2QuestionRequest[];
+  pendingRequests: Map<string, PendingRequest>;
+  parentThreadId?: string;
+  subagentAgent?: string;
+  subagentDescription?: string;
+  subagentStatus?: ChatV2SubagentStatus;
+  subagentStartedAt?: number;
+  subagentCompletedAt?: number;
+  historyLoaded: boolean;
+  loaded: boolean;
+  cacheSeeded?: boolean;
+};
+
+type RpcPending = {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer?: ReturnType<typeof setTimeout>;
+};
+
+type CodexServer = {
+  key: string;
+  projectName: string;
+  cwd: string;
+  child: ChildProcessWithoutNullStreams;
+  ready: Promise<void>;
+  nextId: number;
+  pending: Map<number, RpcPending>;
+  buffer: string;
+  threads: Set<string>;
+  focusThreadId?: string;
+  closing: boolean;
+  startedAt: number;
+};
+
+function codexQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function errorMessageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function timestampMs(value: unknown): number | undefined {
+  const n = num(value);
+  if (n === undefined || n <= 0) return undefined;
+  return n < 100_000_000_000 ? Math.round(n * 1000) : Math.round(n);
+}
+
+function textFromUnknown(value: unknown): string {
+  if (typeof value === "string") return value;
+  const obj = asObj(value);
+  if (!obj) return "";
+  return str(obj.text) ?? str(obj.value) ?? str(obj.content) ?? "";
+}
+
+function contentTexts(raw: unknown): string {
+  return arr(raw).map((item) => textFromUnknown(item)).filter(Boolean).join("\n");
+}
+
+/** Convert Codex `TokenUsageBreakdown` into the app's usage shape (no USD cost from Codex). */
+export function codexUsageBreakdown(raw: unknown): ChatV2Usage | undefined {
+  const obj = asObj(raw);
+  if (!obj) return undefined;
+  if ("input" in obj || "cacheRead" in obj) {
+    const input = num(obj.input) ?? 0;
+    const output = num(obj.output) ?? 0;
+    const reasoning = num(obj.reasoning) ?? 0;
+    const cacheRead = num(obj.cacheRead) ?? 0;
+    const cacheWrite = num(obj.cacheWrite) ?? 0;
+    const cost = num(obj.cost);
+    return { input, output, reasoning, cacheRead, cacheWrite, ...(cost !== undefined ? { cost } : {}) };
+  }
+  const inputTokens = num(obj.inputTokens) ?? 0;
+  const cached = num(obj.cachedInputTokens) ?? 0;
+  const cacheWrite = num(obj.cacheWriteInputTokens) ?? 0;
+  const outputTokens = num(obj.outputTokens) ?? 0;
+  const reasoning = num(obj.reasoningOutputTokens) ?? 0;
+  return {
+    input: Math.max(0, inputTokens - cached - cacheWrite),
+    output: Math.max(0, outputTokens - reasoning),
+    reasoning: Math.max(0, reasoning),
+    cacheRead: Math.max(0, cached),
+    cacheWrite: Math.max(0, cacheWrite),
+  };
+}
+
+function mapItemToolState(status: string | undefined, fallback: "completed" | "failed" | "declined" = "completed"): "running" | "completed" | "error" | "pending" {
+  if (!status) return fallback === "completed" ? "completed" : "error";
+  if (status === "inProgress" || status === "in_progress" || status === "running" || status === "pending") return status === "pending" ? "pending" : "running";
+  if (status === "completed") return "completed";
+  if (status === "failed" || status === "declined" || status === "interrupted") return "error";
+  return "completed";
+}
+
+function subagentStatusFromTurn(status: string | undefined): ChatV2SubagentStatus {
+  if (status === "failed") return "failed";
+  if (status === "interrupted") return "cancelled";
+  if (status === "completed") return "completed";
+  return "running";
+}
+
+function messageTime(message: ChatV2Message): number {
+  return message.createdAt ?? message.updatedAt ?? 0;
+}
+
+export class CodexManager extends EventEmitter {
+  private servers = new Map<string, CodexServer>();
+  private starting = new Map<string, Promise<CodexServer>>();
+  private runtime = new Map<string, CodexRuntimeStatus>();
+  private threads = new Map<string, CodexThreadState>();
+  private threadServers = new Map<string, string>();
+  private threadParents = new Map<string, string>();
+  private pendingRequests = new Map<string, PendingRequest>();
+  private cache?: ChatV2Cache;
+  private cacheTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private cachedUsagePromises = new Map<string, Promise<{ usage?: ChatV2SessionUsage; tasks?: ChatV2TaskUsage[] } | undefined>>();
+  private shellEnv: ShellEnvResolver;
+  private executable: string;
+  private closed = false;
+
+  constructor(private opts: CodexManagerOptions) {
+    super();
+    this.executable = opts.executable || process.env.CODEX_PATH || "codex";
+    this.shellEnv = new ShellEnvResolver({ bashPath: opts.gitBashPath, log: (message) => this.log(message) });
+    if (opts.cacheDir) {
+      this.cache = new ChatV2Cache(opts.cacheDir, { log: (message) => this.log(`cache: ${message}`) });
+    }
+  }
+
+  private now(): number {
+    return this.opts.now?.() ?? Date.now();
+  }
+
+  private log(message: string): void {
+    this.opts.log?.(`[codex] ${message.replace(/^\[codex\]\s*/, "")}`);
+  }
+
+  private threadKey(projectName: string, threadId: string): string {
+    return `${projectName}::${threadId}`;
+  }
+
+  private requestKey(streamKey: string, id: number | string): string {
+    return `${streamKey}::${String(id)}`;
+  }
+
+  private setRuntime(projectName: string, state: CodexRuntimeStatus["state"]): void {
+    const previous = this.runtime.get(projectName);
+    if (previous?.state === state) return;
+    const next: CodexRuntimeStatus = {
+      projectName,
+      mode: "local",
+      state,
+      ...(state === "starting" ? { startedAt: this.now() } : previous?.startedAt ? { startedAt: previous.startedAt } : {}),
+    };
+    this.runtime.set(projectName, next);
+    this.emit("runtime", next);
+  }
+
+  getRuntime(projectName: string): CodexRuntimeStatus {
+    return this.runtime.get(projectName) ?? { projectName, mode: "local", state: "stopped" };
+  }
+
+  isSubagentThread(projectName: string, threadId: string): boolean {
+    const state = this.threads.get(this.threadKey(projectName, threadId));
+    return Boolean(state?.parentThreadId);
+  }
+
+  hasActiveRun(projectName: string): boolean {
+    for (const state of this.threads.values()) {
+      if (state.projectName !== projectName || state.parentThreadId) continue;
+      if (state.status === "running" || state.status === "starting" || state.status === "waiting" || state.status === "needs-input") return true;
+    }
+    return false;
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // App-server process and JSON-RPC transport
+  // ---------------------------------------------------------------------------------------
+
+  private async ensureServer(projectName: string, cwd: string): Promise<CodexServer> {
+    if (this.closed) throw new Error("Codex manager is shut down.");
+    const existing = this.servers.get(projectName);
+    if (existing && !existing.closing && existing.cwd === cwd) {
+      await existing.ready;
+      return existing;
+    }
+    if (existing && existing.cwd !== cwd) this.stopServer(existing, "working directory changed");
+    const pendingStart = this.starting.get(projectName);
+    if (pendingStart) return pendingStart;
+    const task = this.startServer(projectName, cwd).finally(() => {
+      if (this.starting.get(projectName) === task) this.starting.delete(projectName);
+    });
+    this.starting.set(projectName, task);
+    return task;
+  }
+
+  private async spawnCodex(cwd: string): Promise<ChildProcessWithoutNullStreams> {
+    const command = `${codexQuote(this.executable)} app-server`;
+    if (this.opts.gitBashPath) {
+      const launch = await this.shellEnv.launch(command, true);
+      return spawn(this.opts.gitBashPath, launch.args, {
+        cwd,
+        env: launch.env,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    }
+    return spawn(this.executable, ["app-server"], {
+      cwd,
+      env: process.env,
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  }
+
+  private async startServer(projectName: string, cwd: string): Promise<CodexServer> {
+    this.setRuntime(projectName, "starting");
+    const child = await this.spawnCodex(cwd);
+    const server: CodexServer = {
+      key: projectName,
+      projectName,
+      cwd,
+      child,
+      ready: Promise.resolve(),
+      nextId: 1,
+      pending: new Map(),
+      buffer: "",
+      threads: new Set(),
+      closing: false,
+      startedAt: this.now(),
+    };
+    this.servers.set(projectName, server);
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      const text = chunk.toString();
+      stderr = `${stderr}${text}`.slice(-2000);
+      for (const line of text.split(/\r?\n/)) {
+        if (line.trim()) this.log(`stderr: ${line.slice(0, 500)}`);
+      }
+    });
+    child.stdout.on("data", (chunk: Buffer) => this.handleStdout(server, chunk.toString()));
+    child.on("error", (error) => {
+      this.log(`process error: ${errorMessageOf(error)}`);
+      this.failServer(server, `Codex process error: ${errorMessageOf(error)}`);
+    });
+    child.on("close", (code, signal) => {
+      if (server.closing) return;
+      const reason = stderr.trim().split(/\r?\n/).slice(-2).join(" | ");
+      this.failServer(server, `Codex app-server exited (code ${code ?? "null"}${signal ? `, ${signal}` : ""})${reason ? `: ${reason}` : ""}`);
+    });
+    server.ready = (async () => {
+      const response = await this.request(server, "initialize", {
+        clientInfo: { name: "opencode_manager", title: "OpenCode Manager", version: "1.15.0" },
+        capabilities: { experimentalApi: true },
+      }, 60_000);
+      // Current app-server uses the `initialized` notification after the response; older builds
+      // may ignore it, so a write (not a request) is safe in both directions.
+      this.write(server, { method: "initialized" });
+      if (this.servers.get(projectName) !== server) throw new Error(response ? "Codex server replaced" : "Codex server replaced");
+      if (child.exitCode !== null || child.killed) throw new Error("Codex app-server exited before initialization.");
+      this.setRuntime(projectName, "running");
+    })();
+    try {
+      await server.ready;
+      return server;
+    } catch (error) {
+      this.stopServer(server, "startup failed");
+      throw new Error(`Failed to start Codex app-server (${cwd}): ${errorMessageOf(error)}`);
+    }
+  }
+
+  private stopServer(server: CodexServer, reason: string): void {
+    if (server.closing) return;
+    server.closing = true;
+    if (this.servers.get(server.projectName) === server) this.servers.delete(server.projectName);
+    for (const pending of server.pending.values()) {
+      if (pending.timer) clearTimeout(pending.timer);
+      pending.reject(new Error(`Codex server stopped: ${reason}`));
+    }
+    server.pending.clear();
+    try { server.child.stdin.end(); } catch { /* already closed */ }
+    try { server.child.kill(); } catch { /* already gone */ }
+    this.setRuntime(server.projectName, "stopped");
+  }
+
+  private failServer(server: CodexServer, reason: string): void {
+    if (server.closing) return;
+    this.log(reason);
+    server.closing = true;
+    if (this.servers.get(server.projectName) === server) this.servers.delete(server.projectName);
+    for (const pending of server.pending.values()) {
+      if (pending.timer) clearTimeout(pending.timer);
+      pending.reject(new Error(reason));
+    }
+    server.pending.clear();
+    const now = this.now();
+    for (const state of this.threads.values()) {
+      if (state.projectName !== server.projectName || state.parentThreadId) continue;
+      if (state.status === "running" || state.status === "starting" || state.status === "waiting" || state.status === "needs-input") {
+        state.status = "failed";
+        state.error = reason;
+        state.lastTurn = state.lastTurn ? { ...state.lastTurn, outcome: "failed" } : state.lastTurn;
+        for (const request of state.pendingPermissions) {
+          this.emit("event", { type: "permission-resolved", projectName: state.projectName, sessionId: state.threadId, requestId: request.id });
+        }
+        for (const request of state.pendingQuestions) {
+          this.emit("event", { type: "question-resolved", projectName: state.projectName, sessionId: state.threadId, requestId: request.id });
+        }
+        state.pendingPermissions = [];
+        state.pendingQuestions = [];
+        state.pendingRequests.clear();
+        this.emitSession(state, now);
+      }
+    }
+    this.setRuntime(server.projectName, "stopped");
+  }
+
+  private write(server: CodexServer, message: Record<string, unknown>): void {
+    if (server.child.stdin.destroyed || server.child.killed) throw new Error("Codex app-server is not running.");
+    server.child.stdin.write(`${JSON.stringify(message)}\n`);
+  }
+
+  private request(server: CodexServer, method: string, params: Record<string, unknown>, timeoutMs = 30_000): Promise<unknown> {
+    const id = server.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        server.pending.delete(id);
+        reject(new Error(`Codex ${method} timed out after ${Math.round(timeoutMs / 1000)}s`));
+      }, timeoutMs);
+      timer.unref?.();
+      server.pending.set(id, { resolve, reject, timer });
+      try {
+        this.write(server, { method, id, params });
+      } catch (error) {
+        clearTimeout(timer);
+        server.pending.delete(id);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
+  private respond(server: CodexServer, id: number | string, result: unknown): void {
+    try {
+      this.write(server, { id, result });
+    } catch (error) {
+      this.log(`response to request ${String(id)} failed: ${errorMessageOf(error)}`);
+    }
+  }
+
+  private respondError(server: CodexServer, id: number | string, message: string, code = -32601): void {
+    try {
+      this.write(server, { id, error: { code, message } });
+    } catch (error) {
+      this.log(`error response to request ${String(id)} failed: ${errorMessageOf(error)}`);
+    }
+  }
+
+  private handleStdout(server: CodexServer, chunk: string): void {
+    server.buffer += chunk;
+    const lines = server.buffer.split(/\r?\n/);
+    server.buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      let parsed: unknown;
+      try { parsed = JSON.parse(line); } catch { this.log(`non-JSON stdout: ${line.slice(0, 300)}`); continue; }
+      const msg = asObj(parsed);
+      if (!msg) continue;
+      try {
+        if (msg.method && msg.id !== undefined) this.handleServerRequest(server, msg);
+        else if (msg.method) this.handleNotification(server, msg);
+        else this.handleResponse(server, msg);
+      } catch (error) {
+        this.log(`message handling failed: ${errorMessageOf(error)}`);
+      }
+    }
+  }
+
+  private handleResponse(server: CodexServer, msg: Json): void {
+    const id = num(msg.id);
+    if (id === undefined) return;
+    const pending = server.pending.get(id);
+    if (!pending) return;
+    server.pending.delete(id);
+    if (pending.timer) clearTimeout(pending.timer);
+    const error = asObj(msg.error);
+    if (error) {
+      pending.reject(new Error(str(error.message) ?? `Codex JSON-RPC error ${String(error.code ?? "")}`.trim()));
+      return;
+    }
+    pending.resolve(msg.result);
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Server-initiated requests (approvals and user input)
+  // ---------------------------------------------------------------------------------------
+
+  private handleServerRequest(server: CodexServer, msg: Json): void {
+    const method = str(msg.method) ?? "";
+    const rpcId = msg.id as number | string;
+    const params = asObj(msg.params) ?? {};
+    const streamKey = server.key;
+    const threadId = str(params.threadId) ?? str(params.thread_id) ?? server.focusThreadId ?? "";
+    const state = threadId ? this.threads.get(this.threadKey(server.projectName, threadId)) : undefined;
+    if (!state) {
+      this.log(`server request ${method} for unknown thread ${threadId || "(none)"}; declining`);
+      if (method.includes("requestApproval")) this.respond(server, rpcId, { decision: "decline" });
+      else if (method === "item/tool/requestUserInput") this.respond(server, rpcId, { answers: {} });
+      else this.respondError(server, rpcId, `Unsupported request: ${method}`);
+      return;
+    }
+
+    if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
+      const requestId = String(rpcId);
+      const isCommand = method === "item/commandExecution/requestApproval";
+      const command = str(params.command);
+      const cwd = str(params.cwd);
+      const reason = str(params.reason);
+      const permission: ChatV2PermissionRequest = {
+        id: requestId,
+        sessionId: threadId,
+        action: isCommand ? "command" : "file change",
+        resources: isCommand
+          ? (command ? [command] : [params.networkApprovalContext ? "network" : "command"])
+          : [str(params.grantRoot) ?? str(params.itemId) ?? "workspace"],
+        ...(reason ? { message: reason } : isCommand && command ? { message: command } : {}),
+        metadata: { ...params, codexMethod: method },
+      };
+      const pending: PendingRequest = {
+        serverKey: streamKey,
+        rpcId,
+        streamKey,
+        threadId,
+        turnId: str(params.turnId) ?? str(params.turn_id),
+        kind: "permission",
+        method,
+        params,
+      };
+      state.pendingRequests.set(requestId, pending);
+      this.pendingRequests.set(this.requestKey(streamKey, rpcId), pending);
+      if (!state.pendingPermissions.some((item) => item.id === requestId)) state.pendingPermissions.push(permission);
+      state.status = "needs-input";
+      this.emit("event", { type: "permission", projectName: state.projectName, sessionId: threadId, request: permission });
+      this.emitSession(state);
+      return;
+    }
+
+    if (method === "item/tool/requestUserInput") {
+      const requestId = String(rpcId);
+      const questions = arr(params.questions).map(asObj).filter((item): item is Json => Boolean(item));
+      const fields = questions.map((question) => {
+        const id = str(question.id) ?? "answer";
+        const options = arr(question.options).map(asObj).filter((item): item is Json => Boolean(item)).map((option) => {
+          const label = str(option.label) ?? textFromUnknown(option);
+          return { value: label, label, ...(str(option.description) ? { description: str(option.description) } : {}) };
+        }).filter((option) => option.value);
+        return {
+          key: id,
+          type: "string",
+          title: str(question.header) ?? str(question.question) ?? id,
+          description: str(question.question) ?? str(question.header) ?? undefined,
+          ...(options.length ? { options } : {}),
+          ...(question.isOther === true ? { custom: true, placeholder: "Other answer" } : {}),
+          required: false,
+        };
+      });
+      const request: ChatV2QuestionRequest = {
+        id: requestId,
+        sessionID: threadId,
+        title: str(questions[0]?.header) ?? str(questions[0]?.question) ?? "Codex question",
+        fields,
+        metadata: { ...params, codexMethod: method },
+      };
+      const pending: PendingRequest = {
+        serverKey: streamKey,
+        rpcId,
+        streamKey,
+        threadId,
+        turnId: str(params.turnId) ?? str(params.turn_id),
+        kind: "question",
+        method,
+        params,
+      };
+      state.pendingRequests.set(requestId, pending);
+      this.pendingRequests.set(this.requestKey(streamKey, rpcId), pending);
+      if (!state.pendingQuestions.some((item) => item.id === requestId)) state.pendingQuestions.push(request);
+      state.status = "needs-input";
+      this.emit("event", { type: "question", projectName: state.projectName, sessionId: threadId, request });
+      this.emitSession(state);
+      return;
+    }
+
+    if (method === "item/permissions/requestApproval") {
+      // MVP: per-tool permission requests are declined rather than blocking the turn.
+      this.respond(server, rpcId, { permissions: {} });
+      return;
+    }
+
+    this.log(`unsupported Codex server request: ${method}`);
+    if (method.includes("requestApproval")) this.respond(server, rpcId, { decision: "decline" });
+    else if (method.includes("elicitation")) this.respond(server, rpcId, { action: "decline", content: null });
+    else this.respondError(server, rpcId, `Unsupported request: ${method}`);
+  }
+
+  async replyPermission(threadId: string, requestId: string, reply: "once" | "always" | "reject", projectName?: string): Promise<void> {
+    const pending = this.findPendingRequest(threadId, requestId, projectName);
+    if (!pending) throw new Error("No pending Codex approval for this request.");
+    const server = this.servers.get(pending.serverKey);
+    if (!server) throw new Error("Codex app-server is not running.");
+    const decision = reply === "once" ? "accept" : reply === "always" ? "acceptForSession" : "decline";
+    this.respond(server, pending.rpcId, { decision });
+    this.clearPendingRequest(pending);
+  }
+
+  async replyQuestion(threadId: string, questionId: string, answer: unknown, projectName?: string): Promise<void> {
+    const pending = this.findPendingRequest(threadId, questionId, projectName);
+    if (!pending) throw new Error("No pending Codex question for this request.");
+    const server = this.servers.get(pending.serverKey);
+    if (!server) throw new Error("Codex app-server is not running.");
+    const answerObj = asObj(answer) ?? {};
+    const answers: Record<string, { answers: string[] }> = {};
+    const questions = arr(pending.params.questions).map(asObj).filter((item): item is Json => Boolean(item));
+    for (const question of questions) {
+      const id = str(question.id);
+      if (!id || !(id in answerObj)) continue;
+      const raw = answerObj[id];
+      const values = (Array.isArray(raw) ? raw : [raw]).flatMap((value) => {
+        if (Array.isArray(value)) return value;
+        return [value];
+      }).map((value) => typeof value === "string" ? value : String(value ?? "")).filter(Boolean);
+      if (values.length) answers[id] = { answers: values };
+    }
+    if (!Object.keys(answers).length) {
+      // Fallback for free-form answers keyed by "answer" or raw values.
+      for (const question of questions) {
+        const id = str(question.id);
+        if (!id) continue;
+        const raw = answerObj[id] ?? answerObj.answer ?? Object.values(answerObj)[0];
+        if (raw === undefined || raw === null || raw === "") continue;
+        const values = (Array.isArray(raw) ? raw : [raw]).map(String).filter(Boolean);
+        if (values.length) answers[id] = { answers: values };
+      }
+    }
+    this.respond(server, pending.rpcId, { answers });
+    this.clearPendingRequest(pending);
+  }
+
+  private findPendingRequest(threadId: string, requestId: string, projectName?: string): PendingRequest | undefined {
+    if (projectName) {
+      const state = this.threads.get(this.threadKey(projectName, threadId));
+      const fromState = state?.pendingRequests.get(requestId);
+      if (fromState) return fromState;
+    }
+    return [...this.pendingRequests.values()].find((request) => request.threadId === threadId && String(request.rpcId) === requestId);
+  }
+
+  private clearPendingRequest(pending: PendingRequest): void {
+    const key = this.requestKey(pending.streamKey, pending.rpcId);
+    this.pendingRequests.delete(key);
+    const state = this.threads.get(this.threadKey(this.projectNameForThread(pending.threadId), pending.threadId));
+    if (!state) return;
+    state.pendingRequests.delete(String(pending.rpcId));
+    state.pendingPermissions = state.pendingPermissions.filter((item) => item.id !== String(pending.rpcId));
+    state.pendingQuestions = state.pendingQuestions.filter((item) => item.id !== String(pending.rpcId));
+    if (pending.kind === "permission") {
+      this.emit("event", { type: "permission-resolved", projectName: state.projectName, sessionId: state.threadId, requestId: String(pending.rpcId) });
+    } else {
+      this.emit("event", { type: "question-resolved", projectName: state.projectName, sessionId: state.threadId, requestId: String(pending.rpcId) });
+    }
+    if (state.status === "needs-input" && !state.pendingPermissions.length && !state.pendingQuestions.length) {
+      state.status = state.activeTurnId ? "running" : (state.lastTurn ? "completed" : "idle");
+    }
+    this.emitSession(state);
+  }
+
+  private projectNameForThread(threadId: string): string {
+    for (const state of this.threads.values()) if (state.threadId === threadId) return state.projectName;
+    return "";
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Thread state, usage ledger and snapshots
+  // ---------------------------------------------------------------------------------------
+
+  private ensureThreadState(projectName: string, threadId: string, cwd: string): CodexThreadState {
+    const key = this.threadKey(projectName, threadId);
+    let state = this.threads.get(key);
+    if (!state) {
+      state = {
+        projectName,
+        threadId,
+        cwd,
+        status: "idle",
+        messages: new Map(),
+        ledger: { cumulative: emptyUsage(), known: false, tasks: new Map(), taskOrder: [] },
+        turns: new Map(),
+        pendingPermissions: [],
+        pendingQuestions: [],
+        pendingRequests: new Map(),
+        historyLoaded: false,
+        loaded: false,
+      };
+      this.threads.set(key, state);
+      this.threadServers.set(this.threadKey(projectName, threadId), projectName);
+    }
+    return state;
+  }
+
+  private ensureLedger(state: CodexThreadState): CodexThreadLedger {
+    return state.ledger;
+  }
+
+  private createTask(state: CodexThreadState, opts: { id?: string; turnId?: string; prompt?: string; startedAt?: number; activate?: boolean }): CodexTaskRecord {
+    const ledger = state.ledger;
+    let task = opts.id ? ledger.tasks.get(opts.id) : undefined;
+    if (task) {
+      if (opts.prompt && !task.prompt) task.prompt = opts.prompt;
+      if (task.startedAt === undefined && opts.startedAt !== undefined) task.startedAt = opts.startedAt;
+      if (opts.turnId && !task.turnId) task.turnId = opts.turnId;
+      if (opts.activate && !task.closed && ledger.currentTaskId !== task.id) this.activateTask(state, task.id, opts.startedAt);
+      return task;
+    }
+    const id = opts.id ?? `task_${randomUUID()}`;
+    task = {
+      id,
+      ...(opts.turnId ? { turnId: opts.turnId } : {}),
+      ...(opts.prompt ? { prompt: opts.prompt } : {}),
+      ...(opts.startedAt !== undefined ? { startedAt: opts.startedAt } : {}),
+      order: ledger.taskOrder.length,
+      incremental: emptyUsage(),
+      subagentIds: new Set<string>(),
+    };
+    ledger.tasks.set(id, task);
+    ledger.taskOrder.push(id);
+    if (opts.activate) this.activateTask(state, id, opts.startedAt);
+    return task;
+  }
+
+  private activateTask(state: CodexThreadState, taskId: string, at?: number): void {
+    const ledger = state.ledger;
+    const task = ledger.tasks.get(taskId);
+    if (!task || task.closed) return;
+    const previousId = ledger.currentTaskId;
+    if (previousId && previousId !== taskId) {
+      const previous = ledger.tasks.get(previousId);
+      if (previous && !previous.closed) {
+        previous.finalOrchestrator = this.taskOrchestratorUsage(state, previous);
+        previous.closed = true;
+        if (previous.completedAt === undefined) previous.completedAt = at ?? task.startedAt ?? this.now();
+      }
+    }
+    ledger.currentTaskId = taskId;
+    task.finalOrchestrator = undefined;
+    if (ledger.known) {
+      if (task.base === undefined) task.base = subtractUsage(ledger.cumulative, task.incremental);
+    } else {
+      task.base = undefined;
+    }
+  }
+
+  private taskOrchestratorUsage(state: CodexThreadState, task: CodexTaskRecord): ChatV2Usage {
+    if (task.finalOrchestrator) return cloneUsage(task.finalOrchestrator);
+    if (task.base && state.ledger.known) return subtractUsage(state.ledger.cumulative, task.base);
+    return cloneUsage(task.incremental);
+  }
+
+  private sortedTasks(ledger: CodexThreadLedger): CodexTaskRecord[] {
+    return ledger.taskOrder
+      .map((id) => ledger.tasks.get(id))
+      .filter((task): task is CodexTaskRecord => Boolean(task))
+      .sort((left, right) => (left.startedAt ?? 0) - (right.startedAt ?? 0) || left.order - right.order || left.id.localeCompare(right.id));
+  }
+
+  private childThreadIds(projectName: string, threadId: string): Set<string> {
+    const result = new Set<string>();
+    const queue = [threadId];
+    while (queue.length) {
+      const current = queue.shift()!;
+      if (result.has(current)) continue;
+      for (const [child, parent] of this.threadParents) {
+        if (parent !== current) continue;
+        if (!this.threads.has(this.threadKey(projectName, child))) continue;
+        if (!result.has(child)) { result.add(child); queue.push(child); }
+      }
+    }
+    return result;
+  }
+
+  private threadOwnUsage(state: CodexThreadState): ChatV2Usage {
+    return cloneUsage(state.ledger.cumulative);
+  }
+
+  private sessionUsageState(state: CodexThreadState): { usage?: ChatV2SessionUsage; tasks?: ChatV2TaskUsage[] } {
+    const own = this.threadOwnUsage(state);
+    const children = this.childThreadIds(state.projectName, state.threadId);
+    const childUsages = [...children].map((childId) => this.threads.get(this.threadKey(state.projectName, childId))).filter((child): child is CodexThreadState => Boolean(child)).map((child) => this.threadOwnUsage(child));
+    const subagentsTotal = sumUsage(childUsages);
+    const total = addUsage(own, subagentsTotal);
+    if (!hasUsage(total) && !state.ledger.known) return {};
+    const usage: ChatV2SessionUsage = { total, orchestrator: own, subagents: subagentsTotal };
+    const tasks: ChatV2TaskUsage[] = [];
+    if (!state.parentThreadId) {
+      for (const task of this.sortedTasks(state.ledger)) {
+        const orchestrator = this.taskOrchestratorUsage(state, task);
+        const subagents = [...task.subagentIds].map((childId) => this.subagentUsage(state.projectName, childId)).filter((item): item is ChatV2TaskUsage["subagents"][number] => Boolean(item));
+        const taskTotal = addUsage(orchestrator, sumUsage(subagents.map((subagent) => subagent.usage)));
+        tasks.push({
+          id: task.id,
+          ...(task.prompt ? { prompt: task.prompt } : {}),
+          ...(task.startedAt !== undefined ? { startedAt: task.startedAt } : {}),
+          ...(task.completedAt !== undefined ? { completedAt: task.completedAt } : {}),
+          orchestrator,
+          subagents,
+          total: taskTotal,
+        });
+      }
+    }
+    return { usage, ...(tasks.length ? { tasks } : {}) };
+  }
+
+  private subagentUsage(projectName: string, childThreadId: string): ChatV2TaskUsage["subagents"][number] | undefined {
+    const child = this.threads.get(this.threadKey(projectName, childThreadId));
+    if (!child) return undefined;
+    return {
+      sessionId: childThreadId,
+      ...(child.parentThreadId ? { parentSessionId: child.parentThreadId } : {}),
+      ...(child.subagentAgent ? { agent: child.subagentAgent } : {}),
+      ...(child.title ? { title: child.title } : {}),
+      ...(child.subagentDescription ? { description: child.subagentDescription } : {}),
+      status: child.subagentStatus ?? (child.parentThreadId ? "running" : undefined),
+      usage: this.threadOwnUsage(child),
+    };
+  }
+
+  private subagentsFor(state: CodexThreadState): ChatV2Subagent[] {
+    const direct = [...this.threadParents.entries()].filter(([child, parent]) => parent === state.threadId && this.threads.has(this.threadKey(state.projectName, child))).map(([child]) => child);
+    return direct.map((childId) => {
+      const child = this.threads.get(this.threadKey(state.projectName, childId))!;
+      return {
+        sessionId: childId,
+        parentSessionId: state.threadId,
+        ...(child.subagentAgent ? { agent: child.subagentAgent } : {}),
+        ...(child.subagentDescription ? { description: child.subagentDescription } : {}),
+        ...(child.title ? { title: child.title } : {}),
+        status: child.subagentStatus ?? (child.status === "failed" ? "failed" : child.status === "cancelled" ? "cancelled" : child.status === "completed" ? "completed" : "running"),
+        ...(child.subagentStartedAt !== undefined ? { startedAt: child.subagentStartedAt } : {}),
+        ...(child.updatedAt !== undefined ? { updatedAt: child.updatedAt } : {}),
+        ...(child.subagentCompletedAt !== undefined ? { completedAt: child.subagentCompletedAt } : {}),
+        ...(hasUsage(this.threadOwnUsage(child)) ? { usage: this.threadOwnUsage(child) } : {}),
+      };
+    });
+  }
+
+  stateSnapshot(state: CodexThreadState): ChatV2SessionState {
+    const usageState = this.sessionUsageState(state);
+    const snapshot: ChatV2SessionState = {
+      sessionId: state.threadId,
+      status: state.status,
+      ...(state.title ? { title: state.title } : {}),
+      ...(state.updatedAt !== undefined ? { updatedAt: state.updatedAt } : {}),
+      ...(state.error ? { error: state.error } : {}),
+      ...(state.model ? { model: state.model } : {}),
+      ...(state.contextUsage ? { contextUsage: state.contextUsage } : {}),
+      ...(state.lastTurn ? { lastTurn: state.lastTurn } : {}),
+      subagents: this.subagentsFor(state),
+      backgroundJobs: [],
+      ...(usageState.usage ? { usage: usageState.usage } : {}),
+      ...(usageState.tasks?.length ? { tasks: usageState.tasks } : {}),
+      pendingPermissions: [...state.pendingPermissions],
+      pendingQuestions: [...state.pendingQuestions],
+    };
+    return snapshot;
+  }
+
+  private sortedMessages(state: CodexThreadState): ChatV2Message[] {
+    return [...state.messages.values()]
+      .map((message) => ({ ...message, parts: [...message.parts] }))
+      .sort((left, right) => messageTime(left) - messageTime(right) || left.id.localeCompare(right.id));
+  }
+
+  private snapshotFor(state: CodexThreadState): ChatV2Snapshot {
+    return {
+      projectName: state.projectName,
+      sessionId: state.threadId,
+      session: {
+        id: state.threadId,
+        ...(state.title ? { title: state.title } : {}),
+        ...(state.updatedAt !== undefined ? { updatedAt: state.updatedAt } : {}),
+        ...(state.model ? { model: state.model } : {}),
+      },
+      messages: this.sortedMessages(state),
+      state: this.stateSnapshot(state),
+      hasOlderHistory: false,
+    };
+  }
+
+  private emitSession(state: CodexThreadState, updatedAt?: number, opts?: { usageOnly?: boolean; notify?: boolean }): void {
+    if (updatedAt !== undefined) state.updatedAt = updatedAt;
+    const event: ChatV2Event = {
+      type: "session",
+      projectName: state.projectName,
+      sessionId: state.threadId,
+      state: this.stateSnapshot(state),
+      ...(opts?.notify === false || opts?.usageOnly ? { notify: false } : {}),
+      ...(opts?.usageOnly ? { usageOnly: true } : {}),
+    };
+    this.emit("event", event);
+    this.scheduleCache(state);
+  }
+
+  private emitSnapshot(state: CodexThreadState): ChatV2Snapshot {
+    const snapshot = this.snapshotFor(state);
+    this.emit("event", { type: "snapshot", projectName: state.projectName, sessionId: state.threadId, source: "server", snapshot });
+    this.scheduleCache(state);
+    return snapshot;
+  }
+
+  private emitMessage(state: CodexThreadState, message: ChatV2Message): void {
+    state.messages.set(message.id, message);
+    this.emit("event", { type: "message-upsert", projectName: state.projectName, sessionId: state.threadId, message });
+  }
+
+  private emitPart(state: CodexThreadState, message: ChatV2Message, part: ChatV2Part): void {
+    const index = message.parts.findIndex((item) => item.id === part.id);
+    if (index < 0) message.parts = [...message.parts, part];
+    else message.parts = message.parts.map((item, i) => i === index ? part : item);
+    state.messages.set(message.id, message);
+    this.emit("event", { type: "part-upsert", projectName: state.projectName, sessionId: state.threadId, messageId: message.id, part });
+  }
+
+  private updateMessage(state: CodexThreadState, message: ChatV2Message): void {
+    state.messages.set(message.id, message);
+    this.emit("event", { type: "message-upsert", projectName: state.projectName, sessionId: state.threadId, message });
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Thread lifecycle and history
+  // ---------------------------------------------------------------------------------------
+
+  async ensureThread(projectName: string, cwd: string, existingThreadId?: string, title?: string, model?: string): Promise<{ id: string; title?: string }> {
+    const server = await this.ensureServer(projectName, cwd);
+    if (existingThreadId) {
+      const state = this.ensureThreadState(projectName, existingThreadId, cwd);
+      this.threadServers.set(this.threadKey(projectName, existingThreadId), server.key);
+      server.threads.add(existingThreadId);
+      if (!state.loaded) {
+        try {
+          const result = await this.request(server, "thread/resume", {
+            threadId: existingThreadId,
+            ...(model ? { model } : {}),
+            cwd,
+          }, 60_000);
+          this.applyThreadPayload(state, result, server);
+          state.loaded = true;
+        } catch (error) {
+          // The thread may simply be a brand-new id; create a fresh thread if resume failed hard.
+          this.log(`thread/resume failed thread=${existingThreadId}: ${errorMessageOf(error)}`);
+          throw error;
+        }
+      }
+      return { id: existingThreadId, ...(state.title ? { title: state.title } : title ? { title } : {}) };
+    }
+    const result = await this.request(server, "thread/start", {
+      cwd,
+      ...(model ? { model } : {}),
+      serviceName: "opencode_manager",
+    }, 60_000);
+    const thread = asObj(asObj(result)?.thread);
+    const id = str(thread?.id);
+    if (!id) throw new Error("Codex did not return a thread id.");
+    const state = this.ensureThreadState(projectName, id, cwd);
+    this.threadServers.set(this.threadKey(projectName, id), server.key);
+    server.threads.add(id);
+    state.loaded = true;
+    state.status = "idle";
+    this.applyThreadPayload(state, result, server);
+    if (title && title !== "New session") state.title = title;
+    return { id, ...(state.title ? { title: state.title } : {}) };
+  }
+
+  private applyThreadPayload(state: CodexThreadState, rawResult: unknown, server: CodexServer): void {
+    const result = asObj(rawResult) ?? {};
+    const thread = asObj(result.thread) ?? result;
+    const title = str(thread.name) ?? str(thread.title) ?? str(thread.preview);
+    if (title) state.title = title;
+    const updatedAt = timestampMs(thread.updatedAt ?? thread.updated_at) ?? timestampMs(asObj(thread.time)?.updated);
+    if (updatedAt !== undefined) state.updatedAt = updatedAt;
+    const model = str(result.model) ?? str(thread.model);
+    if (model) state.model = { providerID: str(result.modelProvider) ?? str(thread.modelProvider) ?? "codex", id: model };
+    const turns = arr(thread.turns);
+    if (turns.length) this.importHistoryTurns(state, turns);
+    const parentId = str(thread.parentThreadId) ?? str(thread.parent_thread_id);
+    if (parentId && parentId !== state.threadId) this.registerSubagentThread(state.projectName, parentId, state.threadId, {
+      agent: str(thread.agentNickname) ?? str(thread.agentRole) ?? undefined,
+      title,
+      status: this.subagentStatusForThread(thread),
+    });
+    state.historyLoaded = true;
+    state.loaded = true;
+    if (!state.activeTurnId) {
+      const lastTurn = [...state.turns.values()].filter((turn) => turn.outcome).sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0)).at(-1);
+      if (lastTurn?.outcome) {
+        state.status = lastTurn.outcome === "completed" ? "completed" : lastTurn.outcome === "failed" ? "failed" : "cancelled";
+      } else if (turns.length) {
+        state.status = "completed";
+      }
+      if (thread.status && typeof thread.status === "object") {
+        const type = str(asObj(thread.status)?.type);
+        if (type === "active" || type === "running") state.status = "running";
+      }
+    }
+    this.threadServers.set(this.threadKey(state.projectName, state.threadId), server.key);
+  }
+
+  private subagentStatusForThread(thread: Json): ChatV2SubagentStatus {
+    const status = thread.status;
+    if (typeof status === "string") {
+      if (status === "failed") return "failed";
+      if (status === "cancelled" || status === "interrupted") return "cancelled";
+      if (status === "completed" || status === "idle" || status === "notLoaded") return "completed";
+      return "running";
+    }
+    const type = str(asObj(status)?.type);
+    if (type === "failed") return "failed";
+    if (type === "cancelled" || type === "interrupted") return "cancelled";
+    if (type === "idle" || type === "notLoaded" || type === "completed") return "completed";
+    return "running";
+  }
+
+  private importHistoryTurns(state: CodexThreadState, turns: unknown[]): void {
+    const existingMessages = new Set(state.messages.keys());
+    for (const rawTurn of turns) {
+      const turn = asObj(rawTurn);
+      if (!turn) continue;
+      const turnId = str(turn.id) ?? `turn_${randomUUID()}`;
+      const startedAt = timestampMs(turn.startedAt ?? turn.started_at) ?? state.updatedAt ?? this.now();
+      const completedAt = timestampMs(turn.completedAt ?? turn.completed_at);
+      const status = str(turn.status);
+      const outcome = status === "completed" ? "completed" : status === "interrupted" ? "cancelled" : status === "failed" ? "failed" : undefined;
+      state.turns.set(turnId, { turnId, startedAt, ...(completedAt !== undefined ? { completedAt } : {}), ...(outcome ? { outcome } : {}) });
+      if (outcome) {
+        const durationMs = num(turn.durationMs) ?? (completedAt !== undefined ? Math.max(0, completedAt - startedAt) : undefined);
+        if (durationMs !== undefined) state.lastTurn = { startedAt, endedAt: completedAt ?? startedAt + durationMs, durationMs, outcome };
+      }
+      let taskId: string | undefined;
+      const items = arr(turn.items);
+      for (let index = 0; index < items.length; index++) {
+        const item = asObj(items[index]);
+        if (!item) continue;
+        const itemId = str(item.id) ?? `${turnId}:item:${index}`;
+        const itemAt = timestampMs(item.startedAtMs ?? item.started_at_ms) ?? startedAt + index;
+        if (str(item.type) === "userMessage" && !taskId) {
+          const text = contentTexts(item.content);
+          taskId = itemId;
+          const task = this.createTask(state, { id: itemId, turnId, prompt: text.slice(0, 500), startedAt: itemAt });
+          task.completedAt = completedAt;
+          task.closed = true;
+          task.rootDone = outcome === "completed" || outcome === "failed" || outcome === "cancelled";
+          task.finalOrchestrator = cloneUsage(task.incremental);
+          const turnRecord = state.turns.get(turnId);
+          if (turnRecord) turnRecord.taskId = taskId;
+        }
+        if (existingMessages.has(itemId)) continue;
+        this.applyCodexItem(state, item, { history: true, createdAt: itemAt, turnId });
+      }
+      if (!taskId) {
+        taskId = `turn_${turnId}`;
+        const task = this.createTask(state, { id: taskId, turnId, startedAt });
+        task.completedAt = completedAt;
+        task.closed = true;
+        task.rootDone = Boolean(outcome);
+        const turnRecord = state.turns.get(turnId);
+        if (turnRecord) turnRecord.taskId = taskId;
+      }
+    }
+  }
+
+  async getSnapshot(projectName: string, cwd: string, threadId: string): Promise<ChatV2Snapshot> {
+    const server = await this.ensureServer(projectName, cwd);
+    const state = this.ensureThreadState(projectName, threadId, cwd);
+    this.threadServers.set(this.threadKey(projectName, threadId), server.key);
+    server.threads.add(threadId);
+    if (!state.loaded || !state.historyLoaded) {
+      try {
+        const result = await this.request(server, "thread/resume", {
+          threadId,
+          ...(state.model?.id ? { model: state.model.id } : {}),
+          cwd,
+        }, 60_000);
+        this.applyThreadPayload(state, result, server);
+      } catch (error) {
+        this.log(`thread/resume failed thread=${threadId}: ${errorMessageOf(error)}`);
+        try {
+          const read = await this.request(server, "thread/read", { threadId, includeTurns: true }, 60_000);
+          this.applyThreadPayload(state, read, server);
+        } catch (readError) {
+          this.log(`thread/read failed thread=${threadId}: ${errorMessageOf(readError)}`);
+          const cached = await this.loadCachedSnapshot(projectName, threadId);
+          if (cached) return cached;
+          throw error;
+        }
+      }
+    }
+    if (!state.cacheSeeded) {
+      state.cacheSeeded = true;
+      const cached = await this.cache?.load(this.cacheKey(projectName, threadId)).catch(() => undefined);
+      if (cached) this.seedCachedUsage(state, cached);
+    }
+    const snapshot = this.emitSnapshot(state);
+    return snapshot;
+  }
+
+  private seedCachedUsage(state: CodexThreadState, entry: ChatV2CacheEntry): void {
+    if (entry.usage) {
+      const own = cloneUsage(entry.usage.orchestrator);
+      if (hasUsage(own) || entry.usage.total) {
+        state.ledger.cumulative = state.ledger.known ? maxUsage(own, state.ledger.cumulative) : own;
+        state.ledger.known = true;
+      }
+    }
+    for (const cachedTask of entry.tasks ?? []) {
+      let record = state.ledger.tasks.get(cachedTask.id);
+      if (!record) {
+        record = {
+          id: cachedTask.id,
+          ...(cachedTask.prompt ? { prompt: cachedTask.prompt } : {}),
+          ...(cachedTask.startedAt !== undefined ? { startedAt: cachedTask.startedAt } : {}),
+          ...(cachedTask.completedAt !== undefined ? { completedAt: cachedTask.completedAt } : {}),
+          order: state.ledger.taskOrder.length,
+          incremental: emptyUsage(),
+          closed: true,
+          subagentIds: new Set<string>(),
+        };
+        state.ledger.tasks.set(cachedTask.id, record);
+        state.ledger.taskOrder.push(cachedTask.id);
+      }
+      if (hasUsage(cachedTask.orchestrator) && (!record.finalOrchestrator || !hasUsage(record.finalOrchestrator))) {
+        record.finalOrchestrator = cloneUsage(cachedTask.orchestrator);
+      }
+      if (cachedTask.completedAt !== undefined && record.completedAt === undefined) record.completedAt = cachedTask.completedAt;
+      if (!record.closed && state.ledger.currentTaskId !== record.id) record.closed = true;
+      for (const subagent of cachedTask.subagents) {
+        const parentId = subagent.parentSessionId ?? state.threadId;
+        if (subagent.sessionId !== state.threadId) {
+          this.registerSubagentThread(state.projectName, parentId, subagent.sessionId, {
+            ...(subagent.agent ? { agent: subagent.agent } : {}),
+            ...(subagent.title ? { title: subagent.title } : {}),
+            ...(subagent.description ? { description: subagent.description } : {}),
+            status: subagent.status === "failed" || subagent.status === "cancelled" || subagent.status === "completed" || subagent.status === "waiting" || subagent.status === "running"
+              ? subagent.status
+              : "completed",
+          });
+          const child = this.ensureThreadState(state.projectName, subagent.sessionId, state.cwd);
+          const usage = cloneUsage(subagent.usage);
+          if (hasUsage(usage)) {
+            child.ledger.cumulative = child.ledger.known ? maxUsage(usage, child.ledger.cumulative) : usage;
+            child.ledger.known = true;
+          }
+        }
+        record.subagentIds.add(subagent.sessionId);
+      }
+    }
+  }
+
+  async loadOlderHistory(projectName: string, cwd: string, threadId: string): Promise<ChatV2Snapshot> {
+    const state = this.threads.get(this.threadKey(projectName, threadId));
+    if (state) return this.snapshotFor(state);
+    return this.getSnapshot(projectName, cwd, threadId);
+  }
+
+  cachedSession(projectName: string, threadId: string): { messages: ChatV2Message[]; state: ChatV2SessionState } | undefined {
+    const state = this.threads.get(this.threadKey(projectName, threadId));
+    if (!state || !state.messages.size) return undefined;
+    return { messages: this.sortedMessages(state), state: this.stateSnapshot(state) };
+  }
+
+  hasHistory(projectName: string, threadId: string): boolean {
+    return Boolean(this.threads.get(this.threadKey(projectName, threadId))?.historyLoaded);
+  }
+
+  async prompt(
+    projectName: string,
+    cwd: string,
+    threadId: string,
+    prompt: string,
+    _messageId?: string,
+    model?: string,
+  ): Promise<{ userMessageId: string }> {
+    const server = await this.ensureServer(projectName, cwd);
+    const state = this.ensureThreadState(projectName, threadId, cwd);
+    this.threadServers.set(this.threadKey(projectName, threadId), server.key);
+    server.threads.add(threadId);
+    server.focusThreadId = threadId;
+    const localEchoId = `msg_codex_${randomUUID().replace(/-/g, "")}`;
+    const createdAt = this.now();
+    state.pendingLocalEcho = { id: localEchoId, text: prompt, createdAt };
+    this.emitMessage(state, {
+      id: localEchoId,
+      sessionId: threadId,
+      role: "user",
+      status: "pending",
+      createdAt,
+      updatedAt: createdAt,
+      source: "prompt",
+      parts: [{ id: `${localEchoId}:text:0`, messageId: localEchoId, sessionId: threadId, kind: "text", text: prompt, createdAt }],
+    });
+    // Create and activate the task BEFORE sending the request: Codex can emit usage events
+    // before its turn/start response arrives, and the baseline must exist first.
+    const task = this.createTask(state, { id: localEchoId, prompt: prompt.slice(0, 500), startedAt: createdAt, activate: true });
+    state.pendingTurnTaskId = task.id;
+    const turnResult = await this.request(server, "turn/start", {
+      threadId,
+      input: [{ type: "text", text: prompt }],
+      cwd,
+      ...(model ? { model } : {}),
+    }, 60_000).catch((error) => {
+      state.pendingLocalEcho = undefined;
+      state.pendingTurnTaskId = undefined;
+      if (state.messages.delete(localEchoId)) {
+        this.emit("event", { type: "message-remove", projectName, sessionId: threadId, messageId: localEchoId });
+      }
+      if (!state.ledger.tasks.has(localEchoId) || !hasUsage(this.taskOrchestratorUsage(state, state.ledger.tasks.get(localEchoId)!))) {
+        state.ledger.tasks.delete(localEchoId);
+        state.ledger.taskOrder = state.ledger.taskOrder.filter((id) => id !== localEchoId);
+        if (state.ledger.currentTaskId === localEchoId) state.ledger.currentTaskId = undefined;
+      }
+      throw error;
+    });
+    const turn = asObj(asObj(turnResult)?.turn) ?? asObj(turnResult);
+    const turnId = str(turn?.id) ?? `turn_${randomUUID()}`;
+    server.focusThreadId = threadId;
+    state.activeTurnId = turnId;
+    state.pendingTurnTaskId = undefined;
+    state.status = "running";
+    state.error = undefined;
+    state.updatedAt = createdAt;
+    if (!this.ledgerHasTask(state, turnId)) {
+      const currentTaskId = state.ledger.currentTaskId;
+      if (currentTaskId && state.ledger.tasks.has(currentTaskId)) {
+        const current = state.ledger.tasks.get(currentTaskId)!;
+        current.turnId ??= turnId;
+        state.turns.set(turnId, { turnId, taskId: current.id, startedAt: timestampMs(turn?.startedAt) ?? createdAt });
+      } else {
+        const nextTask = this.createTask(state, { id: turnId, turnId, prompt: prompt.slice(0, 500), startedAt: createdAt, activate: true });
+        state.turns.set(turnId, { turnId, taskId: nextTask.id, startedAt: timestampMs(turn?.startedAt) ?? createdAt });
+      }
+    }
+    this.emitSession(state, createdAt);
+    return { userMessageId: localEchoId };
+  }
+
+  private ledgerHasTask(state: CodexThreadState, turnId: string): boolean {
+    if (state.turns.has(turnId)) return true;
+    return [...state.turns.values()].some((turn) => turn.turnId === turnId);
+  }
+
+
+  async interrupt(projectName: string, _cwd: string, threadId: string): Promise<void> {
+    const server = this.servers.get(projectName);
+    if (!server) return;
+    const state = this.threads.get(this.threadKey(projectName, threadId));
+    const turnId = state?.activeTurnId;
+    if (!turnId) return;
+    await this.request(server, "turn/interrupt", { threadId, turnId }, 15_000).catch((error) => {
+      this.log(`turn/interrupt failed thread=${threadId}: ${errorMessageOf(error)}`);
+    });
+  }
+
+  async deleteSession(projectName: string, threadId: string): Promise<void> {
+    const server = this.servers.get(projectName);
+    if (server) {
+      await this.request(server, "thread/delete", { threadId }, 15_000).catch(async (error) => {
+        this.log(`thread/delete failed thread=${threadId}: ${errorMessageOf(error)}`);
+        await this.request(server, "thread/archive", { threadId }, 15_000).catch(() => undefined);
+      });
+    }
+    this.threads.delete(this.threadKey(projectName, threadId));
+    this.cache?.removeKey(chatV2CacheKey(projectName, "local", threadId)).catch(() => undefined);
+  }
+
+  async listModels(projectName: string, cwd: string): Promise<string[]> {
+    try {
+      const server = await this.ensureServer(projectName, cwd);
+      const result = await this.request(server, "model/list", { limit: 100, includeHidden: false }, 20_000);
+      const data = arr(asObj(result)?.data).map(asObj).filter((item): item is Json => Boolean(item));
+      return data.map((item) => str(item.id) ?? str(item.model) ?? str(item.displayName)).filter((value): value is string => Boolean(value));
+    } catch (error) {
+      this.log(`model/list failed: ${errorMessageOf(error)}`);
+      return [];
+    }
+  }
+
+  async getAuthInfo(projectName: string, cwd: string): Promise<import("../src/types").OpenCodeAuthInfo> {
+    const models = await this.listModels(projectName, cwd).catch(() => []);
+    return {
+      mode: "local",
+      serverUrl: "codex app-server",
+      models: { total: models.length, providers: models.length ? [{ id: "openai", count: models.length }] : [] },
+      serverCredentials: [],
+      hostCredentials: [],
+      hostEnv: [],
+    };
+  }
+
+  async restartServer(projectName: string, cwd: string): Promise<void> {
+    const server = this.servers.get(projectName);
+    if (server) this.stopServer(server, "restarted");
+    this.runtime.delete(projectName);
+    await this.ensureServer(projectName, cwd);
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Live notifications
+  // ---------------------------------------------------------------------------------------
+
+  private resolveThreadId(server: CodexServer, params: Json): string | undefined {
+    const direct = str(params.threadId) ?? str(params.thread_id);
+    if (direct) return direct;
+    const turn = asObj(params.turn);
+    const turnId = str(params.turnId) ?? str(params.turn_id) ?? str(turn?.id);
+    if (turnId) {
+      for (const state of this.threads.values()) {
+        if (state.projectName === server.projectName && state.turns.has(turnId)) return state.threadId;
+      }
+    }
+    if (server.focusThreadId) return server.focusThreadId;
+    if (server.threads.size === 1) return [...server.threads][0];
+    return undefined;
+  }
+
+  private handleNotification(server: CodexServer, msg: Json): void {
+    const method = str(msg.method) ?? "";
+    const params = asObj(msg.params) ?? {};
+    if (method === "serverRequest/resolved") {
+      const threadId = str(params.threadId) ?? str(params.thread_id) ?? this.resolveThreadId(server, params);
+      const requestId = params.requestId ?? params.request_id;
+      if (threadId && requestId !== undefined) {
+        const state = this.threads.get(this.threadKey(server.projectName, threadId));
+        const pending = state?.pendingRequests.get(String(requestId)) ?? [...this.pendingRequests.values()].find((item) => item.streamKey === server.key && String(item.rpcId) === String(requestId));
+        if (pending) this.clearPendingRequest(pending);
+      }
+      return;
+    }
+    if (method === "thread/started") {
+      const thread = asObj(params.thread) ?? params;
+      const threadId = str(thread.id);
+      if (!threadId) return;
+      const existing = this.threads.get(this.threadKey(server.projectName, threadId));
+      if (existing) {
+        const parentId = str(thread.parentThreadId) ?? str(thread.parent_thread_id);
+        if (parentId && parentId !== threadId) {
+          this.registerSubagentThread(server.projectName, parentId, threadId, {
+            agent: str(thread.agentNickname) ?? str(thread.agentRole),
+            title: str(thread.name) ?? str(thread.preview),
+            status: this.subagentStatusForThread(thread),
+          });
+        }
+        return;
+      }
+      const parentId = str(thread.parentThreadId) ?? str(thread.parent_thread_id);
+      if (!parentId) return;
+      const child = this.ensureThreadState(server.projectName, threadId, server.cwd);
+      child.title = str(thread.name) ?? str(thread.preview) ?? child.title;
+      child.updatedAt = timestampMs(thread.updatedAt) ?? this.now();
+      this.threadServers.set(this.threadKey(server.projectName, threadId), server.key);
+      server.threads.add(threadId);
+      this.registerSubagentThread(server.projectName, parentId, threadId, {
+        agent: str(thread.agentNickname) ?? str(thread.agentRole),
+        title: child.title,
+        status: this.subagentStatusForThread(thread),
+      });
+      return;
+    }
+    if (method === "thread/name/updated" || method === "thread/updated") {
+      const threadId = str(params.threadId) ?? str(asObj(params.thread)?.id);
+      const state = threadId ? this.threads.get(this.threadKey(server.projectName, threadId)) : undefined;
+      if (state) {
+        const title = str(params.name) ?? str(params.title) ?? str(asObj(params.thread)?.name);
+        if (title) state.title = title;
+        state.updatedAt = this.now();
+        this.emitSession(state);
+      }
+      return;
+    }
+    if (method === "thread/status/changed") {
+      const threadId = str(params.threadId) ?? str(params.thread_id);
+      const state = threadId ? this.threads.get(this.threadKey(server.projectName, threadId)) : undefined;
+      if (state) {
+        const status = str(asObj(params.status)?.type) ?? str(params.status);
+        if (status === "active") state.status = "running";
+        else if (status === "idle" && !state.activeTurnId) state.status = state.lastTurn?.outcome === "failed" ? "failed" : state.lastTurn?.outcome === "cancelled" ? "cancelled" : state.messages.size ? "completed" : "idle";
+        this.emitSession(state);
+      }
+      return;
+    }
+    if (method === "thread/tokenUsage/updated") {
+      const threadId = str(params.threadId) ?? str(params.thread_id);
+      if (!threadId) return;
+      this.handleTokenUsage(server, threadId, params);
+      return;
+    }
+    if (method === "turn/started") {
+      const threadId = this.resolveThreadId(server, params);
+      if (!threadId) return;
+      this.handleTurnStarted(server, threadId, params);
+      return;
+    }
+    if (method === "turn/completed") {
+      const threadId = this.resolveThreadId(server, params);
+      if (!threadId) return;
+      this.handleTurnCompleted(server, threadId, params);
+      return;
+    }
+    if (method === "turn/failed" || method === "turn/error") {
+      const threadId = this.resolveThreadId(server, params);
+      if (!threadId) return;
+      this.handleTurnCompleted(server, threadId, params, "failed");
+      return;
+    }
+    if (method === "turn/diff/updated" || method === "turn/plan/updated" || method === "item/mcpToolCall/progress") {
+      const threadId = this.resolveThreadId(server, params);
+      if (!threadId) return;
+      const state = this.threads.get(this.threadKey(server.projectName, threadId));
+      if (!state) return;
+      if (method === "turn/plan/updated") {
+        const explanation = str(params.explanation);
+        const plan = arr(params.plan).map(asObj).filter((item): item is Json => Boolean(item)).map((item) => `${str(item.step) ?? ""} [${str(item.status) ?? ""}]`).join("\n");
+        if (explanation || plan) {
+          const messageId = `turn_plan_${str(params.turnId) ?? state.activeTurnId ?? "current"}`;
+          const text = [explanation, plan].filter(Boolean).join("\n");
+          const existing = state.messages.get(messageId);
+          if (existing) {
+            this.updateMessage(state, { ...existing, parts: [{ id: `${messageId}:status`, messageId, sessionId: threadId, kind: "status", text, status: "running" }], updatedAt: this.now() });
+          } else {
+            this.emitMessage(state, { id: messageId, sessionId: threadId, role: "system", status: "streaming", createdAt: this.now(), updatedAt: this.now(), parts: [{ id: `${messageId}:status`, messageId, sessionId: threadId, kind: "status", text, status: "running" }] });
+          }
+        }
+      }
+      return;
+    }
+    if (method === "item/started" || method === "item/completed") {
+      const threadId = this.resolveThreadId(server, params);
+      if (!threadId) return;
+      const item = asObj(params.item) ?? asObj(params);
+      if (!item) return;
+      this.handleItemEvent(server, threadId, method === "item/started", item, params);
+      return;
+    }
+    const lowerMethod = method.toLowerCase();
+    if (lowerMethod === "item/agentmessage/delta" || lowerMethod.includes("/delta") || lowerMethod.endsWith("delta")) {
+      const threadId = this.resolveThreadId(server, params);
+      if (!threadId) return;
+      const itemId = str(params.itemId) ?? str(params.item_id);
+      const delta = str(params.delta) ?? str(params.text);
+      if (!itemId || delta === undefined) return;
+      this.handleItemDelta(server, threadId, method, itemId, delta, params);
+      return;
+    }
+    // Known bookkeeping notifications that need no UI state.
+    if (method.startsWith("thread/") || method.startsWith("account/") || method.startsWith("config") || method === "deprecationNotice") return;
+    if (method.startsWith("item/")) return;
+    this.log(`unhandled notification ${method}`);
+  }
+
+  private handleTokenUsage(server: CodexServer, threadId: string, params: Json): void {
+    const state = this.ensureThreadState(server.projectName, threadId, server.cwd);
+    const tokenUsage = asObj(params.tokenUsage) ?? asObj(params.token_usage) ?? asObj(params);
+    const totalRaw = asObj(tokenUsage?.total) ?? asObj(tokenUsage?.totalTokenUsage);
+    const lastRaw = asObj(tokenUsage?.last) ?? asObj(tokenUsage?.lastTokenUsage);
+    const total = codexUsageBreakdown(totalRaw);
+    const last = codexUsageBreakdown(lastRaw);
+    if (total) {
+      const had = state.ledger.known;
+      const next = had ? maxUsage(total, state.ledger.cumulative) : cloneUsage(total);
+      if (!had || JSON.stringify(next) !== JSON.stringify(state.ledger.cumulative)) {
+        const before = cloneUsage(state.ledger.cumulative);
+        state.ledger.cumulative = next;
+        state.ledger.known = true;
+        if (state.ledger.currentTaskId) {
+          const task = state.ledger.tasks.get(state.ledger.currentTaskId);
+          if (task && !task.closed && !task.base) {
+            const prior = state.ledger.taskOrder.some((id) => id !== task.id);
+            task.base = prior ? subtractUsage(next, task.incremental) : cloneUsage(before);
+            if (prior && !hasUsage(before) && !hasUsage(task.incremental)) task.base = emptyUsage();
+            if (!prior) task.base = emptyUsage();
+          }
+        }
+        if (!state.parentThreadId) {
+          this.emitSession(state, this.now(), { usageOnly: true, notify: false });
+        } else {
+          this.propagateChildUsage(state);
+        }
+      }
+    }
+    const windowSize = num(tokenUsage?.modelContextWindow) ?? num(tokenUsage?.model_context_window) ?? num(params.modelContextWindow) ?? num(params.model_context_window);
+    if (windowSize && windowSize > 0) {
+      state.ledger.contextWindow = windowSize;
+      const used = last ? (last.input + last.output + last.reasoning + last.cacheRead + last.cacheWrite) : 0;
+      const nextContext: ChatV2ContextUsage = {
+        used: Math.max(0, used),
+        limit: windowSize,
+        ...(state.ledger.compactionCount ? { compactionCount: state.ledger.compactionCount } : {}),
+      };
+      if (!state.contextUsage || state.contextUsage.used !== nextContext.used || state.contextUsage.limit !== nextContext.limit || (state.contextUsage.compactionCount ?? 0) !== (nextContext.compactionCount ?? 0)) {
+        state.contextUsage = nextContext;
+        if (!state.parentThreadId) this.emitSession(state, this.now(), { usageOnly: true, notify: false });
+        else this.propagateChildUsage(state);
+      }
+    }
+  }
+
+  private propagateChildUsage(child: CodexThreadState): void {
+    const parentId = child.parentThreadId;
+    if (!parentId) return;
+    const parent = this.threads.get(this.threadKey(child.projectName, parentId));
+    if (!parent) return;
+    let current: CodexThreadState | undefined = parent;
+    const visited = new Set<string>();
+    while (current && !visited.has(current.threadId)) {
+      visited.add(current.threadId);
+      if (current.parentThreadId) {
+        this.threadParents.set(child.threadId, parentId);
+      }
+      const rootTask = current.ledger.currentTaskId
+        ? current.ledger.tasks.get(current.ledger.currentTaskId)
+        : [...this.sortedTasks(current.ledger)].reverse().find((task) => !task.closed);
+      if (rootTask && !rootTask.closed) rootTask.subagentIds.add(child.threadId);
+      if (!current.parentThreadId) {
+        current.updatedAt = this.now();
+        this.emitSession(current, current.updatedAt, { usageOnly: true, notify: false });
+        break;
+      }
+      current = this.threads.get(this.threadKey(current.projectName, current.parentThreadId));
+    }
+    this.emitSession(child, child.updatedAt, { notify: false });
+  }
+
+  private registerSubagentThread(projectName: string, parentThreadId: string, childThreadId: string, info: { agent?: string; title?: string; description?: string; status?: ChatV2SubagentStatus; startedAt?: number }): void {
+    if (!parentThreadId || !childThreadId || parentThreadId === childThreadId) return;
+    const parent = this.threads.get(this.threadKey(projectName, parentThreadId));
+    const child = this.ensureThreadState(projectName, childThreadId, parent?.cwd ?? process.cwd());
+    this.threadParents.set(childThreadId, parentThreadId);
+    child.parentThreadId = parentThreadId;
+    if (info.agent) child.subagentAgent = info.agent;
+    if (info.description) child.subagentDescription = info.description;
+    if (info.title && !child.title) child.title = info.title;
+    child.subagentStatus = info.status ?? child.subagentStatus ?? "running";
+    if (info.startedAt !== undefined) child.subagentStartedAt = info.startedAt;
+    else child.subagentStartedAt ??= this.now();
+    if (child.subagentStatus === "completed" || child.subagentStatus === "failed" || child.subagentStatus === "cancelled") {
+      child.subagentCompletedAt ??= this.now();
+    }
+    let root = parent;
+    let rootId = parentThreadId;
+    const visited = new Set<string>();
+    while (root?.parentThreadId && !visited.has(root.threadId)) {
+      visited.add(root.threadId);
+      rootId = root.parentThreadId;
+      root = this.threads.get(this.threadKey(projectName, rootId));
+    }
+    const task = root?.ledger.currentTaskId ? root.ledger.tasks.get(root.ledger.currentTaskId) : undefined;
+    if (task && !task.closed) task.subagentIds.add(childThreadId);
+    else if (!parent && parentThreadId) {
+      const parentTask = this.ensureThreadState(projectName, parentThreadId, process.cwd());
+      const fallback = parentTask.ledger.currentTaskId ? parentTask.ledger.tasks.get(parentTask.ledger.currentTaskId) : undefined;
+      if (fallback && !fallback.closed) fallback.subagentIds.add(childThreadId);
+    }
+    if (parent) {
+      parent.updatedAt = this.now();
+      this.emitSession(parent, parent.updatedAt, { notify: false });
+      if (root && root !== parent) {
+        root.updatedAt = this.now();
+        this.emitSession(root, root.updatedAt, { notify: false });
+      }
+    }
+  }
+
+  private handleTurnStarted(server: CodexServer, threadId: string, params: Json): void {
+    const state = this.ensureThreadState(server.projectName, threadId, server.cwd);
+    const turn = asObj(params.turn) ?? params;
+    const turnId = str(turn.id) ?? str(params.turnId) ?? `turn_${randomUUID()}`;
+    const startedAt = timestampMs(turn.startedAt ?? turn.started_at) ?? this.now();
+    state.activeTurnId = turnId;
+    state.status = "running";
+    state.error = undefined;
+    state.updatedAt = startedAt;
+    if (state.parentThreadId) {
+      state.subagentStatus = "running";
+      state.subagentCompletedAt = undefined;
+    }
+    if (!state.turns.has(turnId)) {
+      const pendingTaskId = state.pendingTurnTaskId;
+      const currentTaskId = state.ledger.currentTaskId;
+      const existing = (pendingTaskId ? state.ledger.tasks.get(pendingTaskId) : undefined)
+        ?? (currentTaskId ? state.ledger.tasks.get(currentTaskId) : undefined);
+      if (existing && !existing.closed && (!existing.turnId || existing.turnId === turnId)) {
+        existing.turnId ??= turnId;
+        state.turns.set(turnId, { turnId, taskId: existing.id, startedAt });
+      } else {
+        const created = this.createTask(state, { id: turnId, turnId, startedAt, activate: true });
+        state.turns.set(turnId, { turnId, taskId: created.id, startedAt });
+      }
+    }
+    this.emitSession(state, startedAt);
+  }
+
+  private handleTurnCompleted(server: CodexServer, threadId: string, params: Json, forcedOutcome?: ChatV2TurnOutcome): void {
+    const state = this.ensureThreadState(server.projectName, threadId, server.cwd);
+    const turn = asObj(params.turn) ?? params;
+    const turnId = str(turn.id) ?? str(params.turnId) ?? state.activeTurnId ?? "";
+    const rawStatus = str(turn.status) ?? str(params.status);
+    const outcome: ChatV2TurnOutcome = forcedOutcome ?? (rawStatus === "interrupted" ? "cancelled" : rawStatus === "failed" ? "failed" : "completed");
+    const completedAt = timestampMs(turn.completedAt ?? turn.completed_at) ?? this.now();
+    const turnRecord = turnId ? state.turns.get(turnId) : undefined;
+    const startedAt = timestampMs(turn.startedAt ?? turn.started_at) ?? turnRecord?.startedAt ?? completedAt;
+    const durationMs = num(turn.durationMs) ?? Math.max(0, completedAt - startedAt);
+    state.lastTurn = { startedAt, endedAt: completedAt, durationMs, outcome };
+    if (turnId) {
+      state.turns.set(turnId, { turnId, taskId: turnRecord?.taskId, startedAt, completedAt, outcome });
+    }
+    const taskId = turnRecord?.taskId ?? state.ledger.currentTaskId;
+    if (taskId) {
+      const task = state.ledger.tasks.get(taskId);
+      if (task) {
+        task.rootDone = true;
+        task.completedAt = completedAt;
+      }
+    }
+    state.activeTurnId = undefined;
+    state.status = outcome === "completed" ? "completed" : outcome === "failed" ? "failed" : "cancelled";
+    state.error = outcome === "failed" ? (str(asObj(turn.error)?.message) ?? str(turn.error) ?? "Codex turn failed") : undefined;
+    state.updatedAt = completedAt;
+    const childStatus: ChatV2SubagentStatus = outcome === "completed" ? "completed" : outcome === "failed" ? "failed" : "cancelled";
+    if (state.parentThreadId) {
+      state.subagentStatus = childStatus;
+      state.subagentCompletedAt = completedAt;
+      const childLedgerTask = state.ledger.tasks.get(state.ledger.currentTaskId ?? "");
+      if (childLedgerTask) {
+        childLedgerTask.rootDone = true;
+        childLedgerTask.completedAt = completedAt;
+      }
+      this.emitSession(state, completedAt, { notify: false });
+      this.propagateChildUsage(state);
+      return;
+    }
+    for (const request of state.pendingPermissions) {
+      this.emit("event", { type: "permission-resolved", projectName: state.projectName, sessionId: threadId, requestId: request.id });
+    }
+    for (const request of state.pendingQuestions) {
+      this.emit("event", { type: "question-resolved", projectName: state.projectName, sessionId: threadId, requestId: request.id });
+    }
+    state.pendingPermissions = [];
+    state.pendingQuestions = [];
+    state.pendingRequests.clear();
+    this.emitSession(state, completedAt);
+    void this.saveCache(state).catch((error) => this.log(`cache save failed thread=${threadId}: ${errorMessageOf(error)}`));
+  }
+
+  private handleItemEvent(server: CodexServer, threadId: string, started: boolean, item: Json, params: Json): void {
+    const state = this.ensureThreadState(server.projectName, threadId, server.cwd);
+    const itemId = str(item.id) ?? `item_${randomUUID()}`;
+    const turnId = str(params.turnId) ?? str(params.turn_id) ?? state.activeTurnId;
+    if (turnId) state.activeTurnId ??= turnId;
+    if (str(item.type) === "collabToolCall") this.registerCollabThread(state, item);
+    if (started) {
+      this.applyCodexItem(state, { ...item, id: itemId }, { started: true, turnId, createdAt: timestampMs(item.startedAtMs ?? item.started_at_ms) ?? this.now() });
+    } else {
+      this.applyCodexItem(state, { ...item, id: itemId }, { started: false, turnId, createdAt: timestampMs(item.startedAtMs ?? item.started_at_ms) ?? this.now(), completedAt: timestampMs(item.completedAtMs ?? item.completed_at_ms) ?? this.now() });
+      if (state.activeTurnId) {
+        // A completed item is enough to refresh context/usage-derived widgets.
+        this.emitSession(state, this.now());
+      }
+    }
+  }
+
+  private registerCollabThread(state: CodexThreadState, item: Json): void {
+    const newThreadId = str(item.newThreadId) ?? str(item.new_thread_id) ?? str(item.receiverThreadId) ?? str(item.receiver_thread_id);
+    if (!newThreadId || newThreadId === state.threadId) return;
+    const agent = str(item.agentNickname) ?? str(item.agent_nickname) ?? str(item.agentRole) ?? str(item.agent_role) ?? str(item.tool);
+    const description = str(item.prompt);
+    const status = subagentStatusFromTurn(str(item.agentStatus) ?? str(item.agent_status));
+    this.registerSubagentThread(state.projectName, state.threadId, newThreadId, {
+      ...(agent ? { agent } : {}),
+      ...(description ? { description } : {}),
+      status,
+      startedAt: timestampMs(item.startedAtMs ?? item.started_at_ms) ?? this.now(),
+    });
+  }
+
+  private handleItemDelta(server: CodexServer, threadId: string, method: string, itemId: string, delta: string, params: Json): void {
+    const state = this.ensureThreadState(server.projectName, threadId, server.cwd);
+    const reasoning = method.toLowerCase().includes("reasoning");
+    const kind: ChatV2Part["kind"] = reasoning ? "reasoning" : "text";
+    let message = state.messages.get(itemId);
+    if (!message) {
+      message = {
+        id: itemId,
+        sessionId: threadId,
+        role: "assistant",
+        status: "streaming",
+        createdAt: this.now(),
+        updatedAt: this.now(),
+        parts: [],
+      };
+      this.emitMessage(state, message);
+    }
+    const partId = `${itemId}:${reasoning ? "reasoning:0" : "text:0"}`;
+    const existingPart = message.parts.find((part) => part.id === partId);
+    const nextPart: ChatV2Part = {
+      ...(existingPart ?? {}),
+      id: partId,
+      messageId: itemId,
+      sessionId: threadId,
+      kind,
+      text: `${existingPart?.text ?? ""}${delta}`,
+      status: "streaming",
+      createdAt: existingPart?.createdAt ?? this.now(),
+      updatedAt: this.now(),
+    };
+    this.emitPart(state, message, nextPart);
+    if (state.status === "idle" || state.status === "completed" || state.status === "cancelled" || state.status === "failed") {
+      state.status = "running";
+      this.emitSession(state);
+    }
+  }
+
+  /** Convert one Codex ThreadItem into normalized Chat v2 messages/parts. */
+  private applyCodexItem(
+    state: CodexThreadState,
+    item: Json,
+    opts: { started?: boolean; history?: boolean; turnId?: string; createdAt?: number; completedAt?: number },
+  ): void {
+    const id = str(item.id) ?? `item_${randomUUID()}`;
+    const type = str(item.type) ?? "unknown";
+    const createdAt = opts.createdAt ?? timestampMs(item.startedAtMs ?? item.started_at_ms) ?? this.now();
+    const completedAt = opts.completedAt ?? timestampMs(item.completedAtMs ?? item.completed_at_ms);
+    const liveStarted = opts.started === true;
+
+    if (type === "userMessage") {
+      const text = contentTexts(item.content);
+      if (!text && !arr(item.content).length) return;
+      if (state.pendingLocalEcho) {
+        const localId = state.pendingLocalEcho.id;
+        state.pendingLocalEcho = undefined;
+        if (state.messages.delete(localId)) {
+          this.emit("event", { type: "message-remove", projectName: state.projectName, sessionId: state.threadId, messageId: localId });
+        }
+        // Rename the provisional task to the real user item id so the UI anchors usage
+        // under the user message and cache keys match thread/read history.
+        const turnId = opts.turnId ?? state.activeTurnId;
+        const turnTaskId = turnId ? state.turns.get(turnId)?.taskId : undefined;
+        const task = (turnTaskId ? state.ledger.tasks.get(turnTaskId) : undefined)
+          ?? state.ledger.tasks.get(localId)
+          ?? (state.activeTurnId ? state.ledger.tasks.get(state.ledger.currentTaskId ?? "") : undefined);
+        if (task && task.id !== id) {
+          const oldId = task.id;
+          state.ledger.tasks.delete(oldId);
+          task.id = id;
+          state.ledger.tasks.set(id, task);
+          state.ledger.taskOrder = state.ledger.taskOrder.map((taskId) => taskId === oldId ? id : taskId);
+          if (state.ledger.currentTaskId === oldId) state.ledger.currentTaskId = id;
+          if (state.pendingTurnTaskId === oldId) state.pendingTurnTaskId = id;
+          for (const turnEntry of state.turns.values()) {
+            if (turnEntry.taskId === oldId) turnEntry.taskId = id;
+          }
+        }
+      }
+      const parts: ChatV2Part[] = [];
+      arr(item.content).forEach((rawPart, index) => {
+        const part = asObj(rawPart);
+        if (!part) return;
+        const partType = str(part.type);
+        if (partType === "text") {
+          const value = str(part.text) ?? "";
+          if (value) parts.push({ id: `${id}:text:${index}`, messageId: id, sessionId: state.threadId, kind: "text", text: value, createdAt });
+        } else if (partType === "image" || partType === "localImage") {
+          const value = str(part.url) ?? str(part.path) ?? "[image]";
+          parts.push({ id: `${id}:file:${index}`, messageId: id, sessionId: state.threadId, kind: "file", text: value, createdAt });
+        } else if (partType === "skill" || partType === "mention") {
+          const value = str(part.name) ?? str(part.path) ?? str(part.text) ?? "";
+          if (value) parts.push({ id: `${id}:text:${index}`, messageId: id, sessionId: state.threadId, kind: "text", text: `@${value}`, createdAt });
+        }
+      });
+      if (!parts.length) return;
+      const message: ChatV2Message = { id, sessionId: state.threadId, role: "user", status: "completed", createdAt, updatedAt: completedAt ?? createdAt, parts };
+      this.emitMessage(state, message);
+      const task = state.ledger.tasks.get(id)
+        ?? (opts.turnId ? state.ledger.tasks.get(state.turns.get(opts.turnId)?.taskId ?? "") : undefined)
+        ?? (state.pendingTurnTaskId ? state.ledger.tasks.get(state.pendingTurnTaskId) : undefined);
+      if (task && !task.prompt) {
+        task.prompt = parts.filter((part) => part.kind === "text").map((part) => part.text ?? "").join("\n").slice(0, 500);
+        if (opts.turnId && !task.turnId) task.turnId = opts.turnId;
+      }
+      return;
+    }
+
+    if (type === "agentMessage") {
+      const text = str(item.text) ?? contentTexts(item.content);
+      let message = state.messages.get(id);
+      if (!message) {
+        message = {
+          id,
+          sessionId: state.threadId,
+          role: "assistant",
+          status: liveStarted ? "streaming" : completedAt ? "completed" : "streaming",
+          createdAt,
+          updatedAt: completedAt ?? createdAt,
+          parts: [],
+        };
+        this.emitMessage(state, message);
+      }
+      if (text) {
+        const partId = `${id}:text:0`;
+        const part: ChatV2Part = {
+          id: partId,
+          messageId: id,
+          sessionId: state.threadId,
+          kind: "text",
+          text,
+          status: liveStarted ? "streaming" : "completed",
+          createdAt: message.parts.find((entry) => entry.id === partId)?.createdAt ?? createdAt,
+          updatedAt: completedAt ?? this.now(),
+        };
+        this.emitPart(state, message, part);
+      }
+      const nextStatus = liveStarted ? "streaming" : completedAt ? "completed" : message.parts.some((part) => part.status === "streaming") ? "streaming" : "completed";
+      if (message.status !== nextStatus) {
+        message.status = nextStatus;
+        if (completedAt !== undefined) message.updatedAt = completedAt;
+        this.updateMessage(state, message);
+      }
+      return;
+    }
+
+    if (type === "reasoning") {
+      const text = contentTexts(item.summary) || contentTexts(item.content) || textFromUnknown(item);
+      const partId = `${id}:reasoning:0`;
+      const existing = state.messages.get(id);
+      const message: ChatV2Message = existing ?? {
+        id,
+        sessionId: state.threadId,
+        role: "assistant",
+        status: liveStarted ? "streaming" : "completed",
+        createdAt,
+        updatedAt: completedAt ?? createdAt,
+        parts: [],
+      };
+      if (!existing) this.emitMessage(state, message);
+      this.emitPart(state, message, {
+        id: partId,
+        messageId: id,
+        sessionId: state.threadId,
+        kind: "reasoning",
+        text: text || existing?.parts.find((part) => part.id === partId)?.text || "",
+        status: liveStarted ? "streaming" : "completed",
+        createdAt: existing?.parts.find((part) => part.id === partId)?.createdAt ?? createdAt,
+        updatedAt: completedAt ?? this.now(),
+      });
+      if (!liveStarted) {
+        message.status = "completed";
+        message.updatedAt = completedAt ?? this.now();
+        this.updateMessage(state, message);
+      }
+      return;
+    }
+
+    const toolMessage = (parts: ChatV2Part[], messageStatus: ChatV2MessageStatus = liveStarted ? "streaming" : "completed"): void => {
+      const existing = state.messages.get(id);
+      const message: ChatV2Message = existing ?? {
+        id,
+        sessionId: state.threadId,
+        role: "assistant",
+        status: messageStatus,
+        createdAt,
+        updatedAt: completedAt ?? createdAt,
+        parts: [],
+      };
+      if (!existing) this.emitMessage(state, message);
+      for (const part of parts) this.emitPart(state, message, part);
+      message.status = messageStatus;
+      if (completedAt !== undefined || !liveStarted) message.updatedAt = completedAt ?? this.now();
+      this.updateMessage(state, message);
+    };
+
+    if (type === "commandExecution") {
+      const status = str(item.status);
+      const toolState = mapItemToolState(status, "completed");
+      const command = str(item.command) ?? "";
+      const output = str(item.aggregatedOutput) ?? str(item.aggregated_output);
+      const exitCode = num(item.exitCode) ?? num(item.exit_code);
+      const durationMs = num(item.durationMs) ?? num(item.duration_ms);
+      toolMessage([{
+        id: `${id}:tool`,
+        messageId: id,
+        sessionId: state.threadId,
+        kind: "tool",
+        toolName: "shell",
+        toolState,
+        status: status ?? undefined,
+        input: command,
+        ...(output ? { output } : {}),
+        ...(toolState === "error" ? { error: exitCode !== undefined ? `exit code ${exitCode}` : status ?? "command failed" } : {}),
+        metadata: { ...(str(item.cwd) ? { cwd: str(item.cwd) } : {}), ...(exitCode !== undefined ? { exit: exitCode } : {}), ...(durationMs !== undefined ? { durationMs } : {}), itemId: id },
+        createdAt,
+        updatedAt: completedAt ?? this.now(),
+      }]);
+      return;
+    }
+
+    if (type === "fileChange") {
+      const status = str(item.status);
+      const toolState = mapItemToolState(status, "completed");
+      const changes = arr(item.changes).map(asObj).filter((change): change is Json => Boolean(change));
+      const parts: ChatV2Part[] = changes.length ? changes.map((change, index) => {
+        const path = str(change.path) ?? str(asObj(change.kind)?.movePath) ?? `file ${index + 1}`;
+        const diff = str(change.diff) ?? "";
+        return {
+          id: `${id}:patch:${index}`,
+          messageId: id,
+          sessionId: state.threadId,
+          kind: "patch" as const,
+          text: diff ? `${path}\n${diff}` : path,
+          status: toolState === "error" ? "error" : liveStarted ? "running" : "completed",
+          createdAt,
+          updatedAt: completedAt ?? this.now(),
+        };
+      }) : [{
+        id: `${id}:patch:0`,
+        messageId: id,
+        sessionId: state.threadId,
+        kind: "patch" as const,
+        text: "file change",
+        status: toolState === "error" ? "error" : "completed",
+        createdAt,
+        updatedAt: completedAt ?? this.now(),
+      }];
+      toolMessage(parts);
+      return;
+    }
+
+    if (type === "mcpToolCall" || type === "dynamicToolCall" || type === "webSearch" || type === "collabToolCall" || type === "imageView") {
+      const status = str(item.status);
+      const toolState = mapItemToolState(status, "completed");
+      const toolName = type === "collabToolCall"
+        ? "subagent"
+        : type === "mcpToolCall"
+          ? [str(item.server), str(item.tool)].filter(Boolean).join(".") || "mcp"
+          : type === "webSearch"
+            ? "webSearch"
+            : type === "imageView"
+              ? "imageView"
+              : str(item.name) ?? str(item.tool) ?? type;
+      const input = type === "collabToolCall"
+        ? str(item.prompt) ?? str(item.tool) ?? ""
+        : short(item.arguments ?? item.action ?? item.query ?? item.path ?? item.tool ?? item);
+      const output = type === "collabToolCall"
+        ? (str(item.agentStatus) ?? str(item.agent_status) ?? str(item.receiverThreadId) ?? "")
+        : short(item.result ?? item.output ?? item.aggregatedOutput ?? item.content);
+      toolMessage([{
+        id: `${id}:tool`,
+        messageId: id,
+        sessionId: state.threadId,
+        kind: "tool",
+        toolName,
+        toolState,
+        status: status ?? undefined,
+        ...(input ? { input } : {}),
+        ...(output ? { output } : {}),
+        ...(toolState === "error" ? { error: str(item.error) ?? status ?? `${toolName} failed` } : {}),
+        metadata: { ...item, type, itemId: id },
+        createdAt,
+        updatedAt: completedAt ?? this.now(),
+      }]);
+      return;
+    }
+
+    if (type === "contextCompaction") {
+      state.ledger.compactionCount = (state.ledger.compactionCount ?? 0) + (liveStarted ? 0 : 1);
+      if (state.contextUsage) {
+        state.contextUsage = {
+          ...state.contextUsage,
+          ...(state.ledger.compactionCount ? { compactionCount: state.ledger.compactionCount } : {}),
+        };
+      }
+      if (!state.messages.has(id)) {
+        this.emitMessage(state, {
+          id,
+          sessionId: state.threadId,
+          role: "system",
+          status: liveStarted ? "streaming" : "completed",
+          createdAt,
+          updatedAt: completedAt ?? createdAt,
+          parts: [{ id: `${id}:status`, messageId: id, sessionId: state.threadId, kind: "status", text: liveStarted ? "Compacting conversation…" : "Conversation compacted", status: liveStarted ? "running" : "completed", createdAt, updatedAt: completedAt ?? this.now() }],
+        });
+      } else if (!liveStarted) {
+        const message = state.messages.get(id)!;
+        message.status = "completed";
+        message.parts = [{ id: `${id}:status`, messageId: id, sessionId: state.threadId, kind: "status", text: "Conversation compacted", status: "completed", createdAt, updatedAt: completedAt ?? this.now() }];
+        this.updateMessage(state, message);
+      }
+      return;
+    }
+
+    if (type === "plan") {
+      const text = str(item.text) ?? contentTexts(item.content);
+      if (text) {
+        const messageId = id;
+        const existing = state.messages.get(messageId);
+        const message: ChatV2Message = existing ?? { id: messageId, sessionId: state.threadId, role: "system", status: liveStarted ? "streaming" : "completed", createdAt, updatedAt: completedAt ?? createdAt, parts: [] };
+        if (!existing) this.emitMessage(state, message);
+        this.emitPart(state, message, { id: `${messageId}:status`, messageId, sessionId: state.threadId, kind: "status", text, status: liveStarted ? "running" : "completed", createdAt, updatedAt: completedAt ?? this.now() });
+      }
+      return;
+    }
+
+    if (type === "hookPrompt") {
+      const text = contentTexts(item.fragments) || str(item.text) || "";
+      if (text) {
+        this.emitMessage(state, {
+          id: `${id}:hook`,
+          sessionId: state.threadId,
+          role: "user",
+          status: "completed",
+          createdAt,
+          updatedAt: completedAt ?? createdAt,
+          parts: [{ id: `${id}:text:0`, messageId: id, sessionId: state.threadId, kind: "text", text, createdAt }],
+        });
+      }
+      return;
+    }
+
+    // Unknown item types are rendered as a small status part instead of being silently lost.
+    if (!opts.history) {
+      const messageId = id;
+      const existing = state.messages.get(messageId);
+      const message: ChatV2Message = existing ?? { id: messageId, sessionId: state.threadId, role: "assistant", status: liveStarted ? "streaming" : "completed", createdAt, updatedAt: completedAt ?? createdAt, parts: [] };
+      if (!existing) this.emitMessage(state, message);
+      this.emitPart(state, message, { id: `${messageId}:status`, messageId, sessionId: state.threadId, kind: "status", text: type, status: liveStarted ? "running" : "completed", createdAt, updatedAt: completedAt ?? this.now() });
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Cache (usage/tasks survive desktop restarts and seed the phone list)
+  // ---------------------------------------------------------------------------------------
+
+  private cacheKey(projectName: string, threadId: string): string {
+    return chatV2CacheKey(projectName, "local", threadId);
+  }
+
+  private scheduleCache(state: CodexThreadState): void {
+    if (!this.cache) return;
+    const key = this.threadKey(state.projectName, state.threadId);
+    if (state.parentThreadId) return;
+    const existing = this.cacheTimers.get(key);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.cacheTimers.delete(key);
+      void this.saveCache(state).catch((error) => this.log(`cache save failed thread=${state.threadId}: ${errorMessageOf(error)}`));
+    }, 600);
+    timer.unref?.();
+    this.cacheTimers.set(key, timer);
+  }
+
+  private async saveCache(state: CodexThreadState): Promise<void> {
+    if (!this.cache || state.parentThreadId) return;
+    const messages = this.sortedMessages(state);
+    const snapshotState = this.stateSnapshot(state);
+    const entry = {
+      projectName: state.projectName,
+      mode: "local" as const,
+      sessionId: state.threadId,
+      sessionUpdatedAt: state.updatedAt,
+      title: state.title,
+      model: state.model,
+      messageCount: messages.length,
+      lastMessageId: messages.at(-1)?.id,
+      messages,
+      ...(snapshotState.usage ? { usage: snapshotState.usage } : {}),
+      ...(snapshotState.tasks?.length ? { tasks: snapshotState.tasks } : {}),
+    };
+    await this.cache.save(entry);
+    this.cachedUsagePromises.delete(`${state.projectName}::${state.threadId}`);
+  }
+
+  private async loadCachedSnapshot(projectName: string, threadId: string): Promise<ChatV2Snapshot | undefined> {
+    if (!this.cache) return undefined;
+    const entry = await this.cache.load(this.cacheKey(projectName, threadId)).catch(() => undefined);
+    if (!entry?.messages.length) return undefined;
+    const state = this.ensureThreadState(projectName, threadId, "");
+    for (const message of entry.messages) state.messages.set(message.id, message);
+    if (entry.title) state.title = entry.title;
+    if (entry.sessionUpdatedAt) state.updatedAt = entry.sessionUpdatedAt;
+    if (entry.model) state.model = entry.model;
+    state.status = "completed";
+    this.seedCachedUsage(state, entry);
+    state.cacheSeeded = true;
+    return this.snapshotFor(state);
+  }
+
+  async cachedUsageSummary(projectName: string, threadId: string): Promise<{ usage?: ChatV2SessionUsage; tasks?: ChatV2TaskUsage[] } | undefined> {
+    const inMemory = this.threads.get(this.threadKey(projectName, threadId));
+    if (inMemory) {
+      const snap = this.stateSnapshot(inMemory);
+      if (snap.usage || snap.tasks?.length) return { ...(snap.usage ? { usage: snap.usage } : {}), ...(snap.tasks?.length ? { tasks: snap.tasks } : {}) };
+    }
+    if (!this.cache) return undefined;
+    const key = `${projectName}::${threadId}`;
+    const existing = this.cachedUsagePromises.get(key);
+    if (existing) return existing;
+    const task = (async () => {
+      const entry = await this.cache?.load(this.cacheKey(projectName, threadId)).catch(() => undefined);
+      if (!entry || (!entry.usage && !entry.tasks?.length)) return undefined;
+      return { ...(entry.usage ? { usage: entry.usage } : {}), ...(entry.tasks?.length ? { tasks: entry.tasks } : {}) };
+    })();
+    this.cachedUsagePromises.set(key, task);
+    return task;
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    for (const timer of this.cacheTimers.values()) clearTimeout(timer);
+    this.cacheTimers.clear();
+    for (const server of [...this.servers.values()]) this.stopServer(server, "shutdown");
+    for (const state of this.threads.values()) {
+      if (state.ledger.tasks.size) await this.saveCache(state).catch(() => undefined);
+    }
+  }
+}

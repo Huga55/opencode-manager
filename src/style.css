@@ -805,3 +805,9 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .v2-task-usage-label { color: #8b949e; }
 .v2-task-usage-total { color: #b9caa8; }
 .v2-task-usage-body { margin-top: 6px; padding: 8px 10px; max-width: 560px; border: 1px solid #252d36; border-radius: 8px; background: #11151a; }
+
+/* Codex backend markers (host-only MVP). */
+.session-backend-badge { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px; border-radius: 4px; background: #203548; color: #9ecbff; font-family: var(--mono); font-size: 9px; font-weight: 700; flex: 0 0 auto; }
+.backend-select { height: 26px; padding: 0 6px; border: 1px solid #30353d; border-radius: 6px; background: #15181d; color: var(--muted); font-size: 11px; }
+.backend-select:focus { outline: none; border-color: #4b6685; }
+.codex-host-banner { padding: 6px 18px; border-bottom: 1px solid #5b4b24; background: #2b2414; color: #f0d58d; font-size: 11px; line-height: 1.45; }

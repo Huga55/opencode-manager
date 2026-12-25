@@ -8,7 +8,7 @@ import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import { generate } from "selfsigned";
 import { parseByteRange, resolveProjectMedia, type MediaPreviewFactory } from "./media";
-import type { ChatV2Usage, ChatV2SessionUsage, ChatV2TaskUsage } from "../src/types";
+import type { AgentBackend, ChatV2Usage, ChatV2SessionUsage, ChatV2TaskUsage } from "../src/types";
 
 const PORT = 47621;
 const PAIRING_TTL_MS = 60_000;
@@ -134,6 +134,8 @@ export type SyncSnapshot = {
       createdAt?: number;
       /** Desktop sidebar group for this session, shared with the phone. */
       group?: string;
+      /** Which agent backend owns this session. */
+      backend?: AgentBackend;
       /** Shared read marker; the phone uses it to keep unread state in sync with desktop. */
       seenAt?: number;
       /** False while remote history is still warming; the phone must keep its current messages. */

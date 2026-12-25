@@ -1,0 +1,289 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { CodexManager, codexUsageBreakdown } from "../../electron/codex";
+import { OpenCodeHost } from "../../electron/host";
+import type { ChatV2Event } from "../../src/types";
+
+const PROJECT = "demo";
+
+const FAKE_APP_SERVER = `#!/usr/bin/env node
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let nextApprovalId = 9001;
+const pendingApproval = new Map();
+let active = null;
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+function notify(method, params) { send({ method, params }); }
+function usage(input, cached, output, reasoning) {
+  return {
+    totalTokens: input + output,
+    inputTokens: input,
+    cachedInputTokens: cached,
+    cacheWriteInputTokens: 0,
+    outputTokens: output,
+    reasoningOutputTokens: reasoning,
+  };
+}
+function startTurn(prompt, threadId, turnId, turnRequestId) {
+  active = { prompt, threadId, turnId, turnRequestId, approval: false };
+  send({ id: active.turnRequestId, result: { turn: { id: turnId, status: "inProgress", items: [] } } });
+  const now = Date.now();
+  notify("turn/started", { threadId, turn: { id: turnId, status: "inProgress", startedAt: now } });
+  notify("item/started", { threadId, turnId, item: { id: "item_user_1", type: "userMessage", content: [{ type: "text", text: prompt }], startedAtMs: now } });
+  notify("item/started", { threadId, turnId, item: { id: "item_agent_1", type: "agentMessage", text: "", startedAtMs: now } });
+  notify("item/agentMessage/delta", { threadId, turnId, itemId: "item_agent_1", delta: "Hello " });
+  notify("item/agentMessage/delta", { threadId, turnId, itemId: "item_agent_1", delta: "world" });
+  notify("item/started", { threadId, turnId, item: { id: "item_collab_1", type: "collabToolCall", tool: "spawn_agent", newThreadId: "thr_child", prompt: "Inspect repo", agentNickname: "explorer", agentStatus: "inProgress", startedAtMs: now } });
+  notify("thread/tokenUsage/updated", {
+    threadId, turnId,
+    tokenUsage: {
+      total: usage(1000, 400, 100, 20),
+      last: usage(1000, 400, 100, 20),
+      modelContextWindow: 200000,
+    },
+  });
+  notify("thread/tokenUsage/updated", {
+    threadId: "thr_child", turnId: "child_turn",
+    tokenUsage: {
+      total: usage(500, 100, 40, 10),
+      last: usage(500, 100, 40, 10),
+      modelContextWindow: 200000,
+    },
+  });
+  if (prompt.includes("needs approval")) {
+    const rpcId = nextApprovalId++;
+    active.approval = true;
+    pendingApproval.set(rpcId, active);
+    send({ method: "item/commandExecution/requestApproval", id: rpcId, params: { threadId, turnId, itemId: "cmd_1", command: "rm -rf /tmp/nope", cwd: process.cwd(), reason: "Run command?" } });
+  } else {
+    finishTurn(active, "declined");
+  }
+}
+function finishTurn(turn, decision) {
+  const now = Date.now();
+  const suffix = decision === "accept" || decision === "acceptForSession" ? " accepted" : "";
+  notify("item/completed", { threadId: turn.threadId, turnId: turn.turnId, item: { id: "item_agent_1", type: "agentMessage", text: "Hello world" + suffix, completedAtMs: now } });
+  notify("item/completed", { threadId: turn.threadId, turnId: turn.turnId, item: { id: "item_collab_1", type: "collabToolCall", tool: "spawn_agent", newThreadId: "thr_child", prompt: "Inspect repo", agentNickname: "explorer", agentStatus: "completed", completedAtMs: now } });
+  notify("item/completed", { threadId: "thr_child", turnId: "child_turn", item: { id: "child_agent_1", type: "agentMessage", text: "Child done", completedAtMs: now } });
+  notify("turn/completed", { threadId: turn.threadId, turn: { id: turn.turnId, status: "completed", startedAt: now - 1000, completedAt: now, durationMs: 1000 } });
+  notify("turn/completed", { threadId: "thr_child", turn: { id: "child_turn", status: "completed", startedAt: now - 1000, completedAt: now, durationMs: 1000 } });
+  active = null;
+}
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === undefined) {
+    const turn = pendingApproval.get(msg.id);
+    if (turn) {
+      pendingApproval.delete(msg.id);
+      finishTurn(turn, msg.result && msg.result.decision);
+    }
+    return;
+  }
+  if (msg.method === "initialize") {
+    send({ id: msg.id, result: { userAgent: "fake-codex" } });
+    return;
+  }
+  if (msg.method === "initialized") return;
+  if (msg.method === "thread/start") {
+    send({ id: msg.id, result: { thread: { id: "thr_test", modelProvider: "openai", model: "gpt-fake", turns: [] }, model: "gpt-fake", modelProvider: "openai", cwd: msg.params.cwd } });
+    return;
+  }
+  if (msg.method === "thread/resume" || msg.method === "thread/read") {
+    send({ id: msg.id, result: { thread: { id: msg.params.threadId || "thr_test", turns: [] } } });
+    return;
+  }
+  if (msg.method === "thread/delete" || msg.method === "thread/archive") {
+    send({ id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    const threadId = msg.params.threadId;
+    const turnId = "turn_1";
+    startTurn(msg.params.input[0].text, threadId, turnId, msg.id);
+    return;
+  }
+  if (msg.method === "turn/interrupt") {
+    send({ id: msg.id, result: {} });
+    if (active) {
+      const turn = active;
+      active = null;
+      notify("turn/completed", { threadId: turn.threadId, turn: { id: turn.turnId, status: "interrupted", startedAt: Date.now() - 500, completedAt: Date.now(), durationMs: 500 } });
+    }
+    return;
+  }
+  if (msg.method === "model/list") {
+    send({ id: msg.id, result: { data: [{ id: "gpt-fake", displayName: "GPT Fake" }], nextCursor: null } });
+    return;
+  }
+  if (msg.id !== undefined) send({ id: msg.id, result: {} });
+});
+`;
+
+async function createFakeCodex(): Promise<{ dir: string; executable: string; cleanup: () => Promise<void> }> {
+  const dir = await mkdtemp(path.join(tmpdir(), "codex-fake-"));
+  const executable = path.join(dir, "fake-codex.js");
+  await writeFile(executable, FAKE_APP_SERVER, "utf8");
+  await chmod(executable, 0o755);
+  return { dir, executable, cleanup: () => rm(dir, { recursive: true, force: true }) };
+}
+
+test("Codex usage breakdown maps cached and reasoning tokens without double counting", () => {
+  const usage = codexUsageBreakdown({
+    totalTokens: 1100,
+    inputTokens: 1000,
+    cachedInputTokens: 400,
+    cacheWriteInputTokens: 100,
+    outputTokens: 100,
+    reasoningOutputTokens: 20,
+  });
+  assert.deepEqual(usage, { input: 500, output: 80, reasoning: 20, cacheRead: 400, cacheWrite: 100 });
+  assert.equal((usage?.input ?? 0) + (usage?.output ?? 0) + (usage?.reasoning ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0), 1100);
+});
+
+test("Codex app-server streams a turn, answers approvals and attributes child usage", async () => {
+  const fake = await createFakeCodex();
+  const log: string[] = [];
+  const manager = new CodexManager({ executable: fake.executable, log: (line) => log.push(line) });
+  try {
+    const cwd = process.cwd();
+    const ensured = await manager.ensureThread(PROJECT, cwd, undefined, "Codex chat", undefined);
+    assert.equal(ensured.id, "thr_test");
+    assert.deepEqual(await manager.listModels(PROJECT, cwd), ["gpt-fake"]);
+
+    const events: ChatV2Event[] = [];
+    manager.on("event", (event: ChatV2Event) => events.push(event));
+    let resolvedPermission = false;
+    const completed = new Promise<ChatV2Event[]>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out; log=${log.join(" | ")}`)), 10_000);
+      manager.on("event", (event: ChatV2Event) => {
+        if (event.type === "permission" && !resolvedPermission) {
+          resolvedPermission = true;
+          void manager.replyPermission("thr_test", event.request.id, "once", PROJECT)
+            .catch((error) => reject(error));
+        }
+        if (event.type === "session" && event.sessionId === "thr_test" && event.state.status === "completed") {
+          clearTimeout(timer);
+          resolve(events);
+        }
+      });
+    });
+
+    const sent = await manager.prompt(PROJECT, cwd, "thr_test", "needs approval");
+    assert.match(sent.userMessageId, /^msg_codex_/);
+    await completed;
+
+    assert.ok(events.some((event) => event.type === "message-upsert" && event.message.role === "user" && event.message.status === "pending"), "optimistic user row is emitted");
+    assert.ok(events.some((event) => event.type === "permission" && event.request.action === "command" && event.request.resources[0] === "rm -rf /tmp/nope"));
+    assert.ok(events.some((event) => event.type === "permission-resolved"));
+
+    const snap = await manager.getSnapshot(PROJECT, cwd, "thr_test");
+    const user = snap.messages.find((message) => message.role === "user");
+    const assistant = snap.messages.find((message) => message.id === "item_agent_1");
+    assert.equal(user?.parts.find((part) => part.kind === "text")?.text, "needs approval");
+    assert.equal(assistant?.parts.find((part) => part.kind === "text")?.text, "Hello world accepted");
+    assert.equal(assistant?.status, "completed");
+
+    assert.equal(snap.state.usage?.orchestrator.input, 600);
+    assert.equal(snap.state.usage?.orchestrator.cacheRead, 400);
+    assert.equal(snap.state.usage?.orchestrator.output, 80);
+    assert.equal(snap.state.usage?.orchestrator.reasoning, 20);
+    assert.equal(snap.state.usage?.subagents.input, 400);
+    assert.equal(snap.state.usage?.total.input, 1000);
+    assert.equal(snap.state.tasks?.length, 1);
+    assert.equal(snap.state.tasks?.[0]?.id, "item_user_1");
+    assert.equal(snap.state.tasks?.[0]?.prompt, "needs approval");
+    assert.equal(snap.state.tasks?.[0]?.subagents.length, 1);
+    assert.equal(snap.state.tasks?.[0]?.subagents[0]?.sessionId, "thr_child");
+    assert.equal(snap.state.tasks?.[0]?.subagents[0]?.agent, "explorer");
+    assert.equal(snap.state.tasks?.[0]?.subagents[0]?.usage.input, 400);
+    assert.equal(snap.state.tasks?.[0]?.total.input, 1000);
+    assert.equal(snap.state.contextUsage?.limit, 200_000);
+    assert.equal(snap.state.lastTurn?.outcome, "completed");
+
+    assert.equal(manager.isSubagentThread(PROJECT, "thr_child"), true);
+    assert.equal(manager.cachedSession(PROJECT, "thr_test")?.messages.length, snap.messages.length);
+    const firstCount = events.filter((event) => event.type === "message-upsert" && event.message.role === "user").length;
+    assert.equal(firstCount >= 1, true);
+  } finally {
+    await manager.shutdown();
+    await fake.cleanup();
+  }
+});
+
+test("host routes a Codex session and publishes backend, usage and tasks to mobile sync", async () => {
+  const fake = await createFakeCodex();
+  const dir = await mkdtemp(path.join(tmpdir(), "codex-host-"));
+  const workspace = path.join(dir, "workspace");
+  await mkdir(path.join(workspace, PROJECT), { recursive: true });
+  const host = new OpenCodeHost({ userDataPath: path.join(dir, "user-data"), codexPath: fake.executable, log: () => undefined });
+  try {
+    await host.saveState({
+      workspacePath: workspace,
+      projects: [{
+        name: PROJECT,
+        model: "opencode/big-pickle",
+        backend: "codex",
+        activeSessionId: "s1",
+        sessions: [{ id: "s1", backend: "codex", title: "New session", updatedAt: 1, messages: [] }],
+      }],
+      workspaceProjects: {},
+      sandbox: false,
+      sandboxPath: "",
+      syncEnabled: false,
+    });
+
+    const internals = host as unknown as {
+      claimProjectRunLock(projectName: string, backend: "opencode" | "codex", sessionId: string): void;
+      releaseProjectRunLock(projectName: string, sessionId: string): void;
+      buildSyncSnapshot(): Promise<{ projects: Array<Record<string, any>> }>;
+    };
+    internals.claimProjectRunLock(PROJECT, "opencode", "other-session");
+    await assert.rejects(
+      host.promptV2(PROJECT, "s1", "needs approval", false),
+      /already working on this project/,
+      "Codex must not start while OpenCode is writing the same project",
+    );
+    internals.releaseProjectRunLock(PROJECT, "other-session");
+
+    let replied = false;
+    const completed = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timed out waiting for Codex host completion")), 10_000);
+      host.on("v2-event", (event: ChatV2Event) => {
+        if (event.type === "permission" && event.sessionId === "s1" && !replied) {
+          replied = true;
+          void host.replyPermissionV2(PROJECT, "s1", event.request.id, "once", false).catch((error) => reject(error));
+        }
+        if (event.type === "session" && event.sessionId === "s1" && event.state.status === "completed") {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+    await host.promptV2(PROJECT, "s1", "needs approval", false);
+    await completed;
+
+    const state = await host.loadState();
+    assert.equal(state.projects[0]?.sessions[0]?.backend, "codex");
+    assert.equal(state.projects[0]?.sessions[0]?.codexThreadId, "thr_test");
+
+    const snapshot = await host.getV2Snapshot(PROJECT, "s1", false);
+    assert.equal(snapshot.sessionId, "s1");
+    assert.equal(snapshot.state.usage?.total.input, 1000);
+    assert.equal(snapshot.state.tasks?.[0]?.subagents[0]?.sessionId, "thr_child");
+
+    const sync = await internals.buildSyncSnapshot();
+    const synced = sync.projects.find((project) => project.name === PROJECT)?.sessions.find((session: any) => session.id === "s1");
+    assert.equal(synced?.backend, "codex");
+    assert.equal(synced?.usage?.total.input, 1000);
+    assert.equal(synced?.tasks?.[0]?.id, "item_user_1");
+    assert.equal(synced?.messages.some((message: any) => message.role === "assistant" && message.content.includes("accepted")), true);
+  } finally {
+    await host.shutdown();
+    await fake.cleanup();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

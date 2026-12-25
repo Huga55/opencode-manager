@@ -346,6 +346,7 @@ app.whenReady().then(async () => {
     gitBashPath,
     log: (message) => appLog(message),
     createMediaPreview,
+    codexPath: process.env.CODEX_PATH,
   });
   protocol.handle("ocfile", async (request) => {
     try {
@@ -662,7 +663,7 @@ ipcMain.handle("file:list-directory", async (_event, projectName: string, relati
   return getEntries(locationRealPath, relativeDirectory);
 });
 
-ipcMain.handle("session:create", async (_event, projectName: string) => getHost().createSession(projectName));
+ipcMain.handle("session:create", async (_event, projectName: string, backend?: "opencode" | "codex") => getHost().createSession(projectName, "New session", false, backend));
 
 ipcMain.handle("session:select", async (_event, projectName: string, sessionId: string) => {
   const state = await loadState();
@@ -1198,8 +1199,10 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle("project:set-model", async (_event, projectName: string, model: string) =>
-  getHost().setProjectModel(projectName, model));
+ipcMain.handle("project:set-model", async (_event, projectName: string, model: string, backend?: "opencode" | "codex") =>
+  getHost().setProjectModel(projectName, model, false, backend));
+ipcMain.handle("project:set-backend", async (_event, projectName: string, backend: "opencode" | "codex") =>
+  getHost().setProjectBackend(projectName, backend));
 
 ipcMain.handle("sbx:info", async (_event, projectName: string) => {
   const state = await loadState();
@@ -1328,8 +1331,8 @@ ipcMain.handle("opencode:v2:get-snapshot", async (_event, projectName: string, s
 ipcMain.handle("opencode:v2:load-older-history", async (_event, projectName: string, sessionId: string, sandbox: boolean) =>
   getHost().loadOlderV2History(projectName, sessionId, sandbox));
 
-ipcMain.handle("opencode:v2:models", async (_event, projectName: string, sandbox: boolean) =>
-  getHost().listV2Models(projectName, sandbox));
+ipcMain.handle("opencode:v2:models", async (_event, projectName: string, sandbox: boolean, backend?: "opencode" | "codex") =>
+  getHost().listV2Models(projectName, sandbox, backend));
 ipcMain.handle("opencode:v2:auth-info", async (_event, projectName: string, sandbox: boolean) =>
   getHost().getV2AuthInfo(projectName, sandbox));
 ipcMain.handle("opencode:v2:restart", async (_event, projectName: string, sandbox: boolean) =>

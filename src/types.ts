@@ -1,10 +1,15 @@
 export type FileEntry = { name: string; path: string; directory: boolean };
 export type DroppedFile = { file: File; relativePath: string };
 export type ImportedFile = { sourcePath: string; relativePath: string };
-export type Session = { id: string; title: string; updatedAt: number; seenAt?: number; createdAt?: number; group?: string; messages?: ChatMessage[] };
+export type AgentBackend = "opencode" | "codex";
+export type Session = { id: string; title: string; updatedAt: number; seenAt?: number; createdAt?: number; group?: string; backend?: AgentBackend; messages?: ChatMessage[] };
 export type Project = {
   name: string;
   model: string;
+  /** Backend used for sessions created in this project (existing sessions keep their backend). */
+  backend?: AgentBackend;
+  /** Model selected for Codex sessions (Codex uses its own catalog). */
+  codexModel?: string;
   sessions: Session[];
   activeSessionId: string;
   keepSandboxAlive?: boolean;
@@ -337,7 +342,8 @@ export type OpenCodeBridge = {
   recreateProjectSandbox: (project: string, memory: string, cpus: number) => Promise<void>;
   createProject: (name: string) => Promise<Project>;
   openProject: (name: string) => Promise<Project>;
-  createSession: (project: string) => Promise<Session>;
+  setProjectBackend: (project: string, backend: "opencode" | "codex") => Promise<void>;
+  createSession: (project: string, backend?: "opencode" | "codex") => Promise<Session>;
   selectSession: (project: string, sessionId: string) => Promise<void>;
   deleteSession: (project: string, sessionId: string) => Promise<void>;
   markSessionSeen: (project: string, sessionId: string) => Promise<number | null>;
@@ -362,11 +368,11 @@ export type OpenCodeBridge = {
   getModels: (project: string) => Promise<string[]>;
   getSbxInfo: (project: string) => Promise<{ ok: boolean; name: string; output: string; error?: string }>;
   checkEnvironment: () => Promise<EnvironmentCheck>;
-  setModel: (project: string, model: string) => Promise<void>;
+  setModel: (project: string, model: string, backend?: "opencode" | "codex") => Promise<void>;
   v2EnsureSession: (project: string, sessionId: string, sandbox: boolean) => Promise<{ opencodeSessionId: string; title: string }>;
   v2GetSnapshot: (project: string, sessionId: string, sandbox: boolean) => Promise<ChatV2Snapshot>;
   v2LoadOlderHistory: (project: string, sessionId: string, sandbox: boolean) => Promise<ChatV2Snapshot>;
-  v2ListModels: (project: string, sandbox: boolean) => Promise<string[]>;
+  v2ListModels: (project: string, sandbox: boolean, backend?: "opencode" | "codex") => Promise<string[]>;
   v2SendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean, delivery?: ChatV2Delivery) => Promise<{ opencodeSessionId: string; userMessageId: string }>;
   v2Interrupt: (project: string, sessionId: string, sandbox: boolean) => Promise<void>;
   v2ReplyPermission: (project: string, sessionId: string, requestId: string, reply: "once" | "always" | "reject", sandbox: boolean) => Promise<void>;
