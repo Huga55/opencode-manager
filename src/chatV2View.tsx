@@ -10,7 +10,7 @@ import {
   type ChatV2FeedMessage,
 } from "./chatV2Feed";
 import { translate, type Language } from "./i18n";
-import type { ChatV2Part, ChatV2Snapshot, ChatV2Subagent } from "./types";
+import type { ChatV2BackgroundJob, ChatV2Part, ChatV2Snapshot, ChatV2Subagent } from "./types";
 import { ChatMarkdown } from "./chatMarkdown";
 import { rawMarkdownText, type MarkdownLocalMedia } from "./markdownParser";
 
@@ -123,6 +123,65 @@ function subagentStatusLabel(language: Language, status: ChatV2Subagent["status"
     }
   }
   return status;
+}
+
+function backgroundJobKindLabel(language: Language, kind: string): string {
+  if (language === "ru") {
+    switch (kind) {
+      case "shell": return "Фоновая команда";
+      case "subagent": return "Фоновый субагент";
+      case "image": return "Генерация изображения";
+      case "video": return "Генерация видео";
+      case "codemode": return "Фоновая программа";
+      default: return "Фоновая задача";
+    }
+  }
+  switch (kind) {
+    case "shell": return "Background command";
+    case "subagent": return "Background subagent";
+    case "image": return "Image generation";
+    case "video": return "Video generation";
+    case "codemode": return "Background program";
+    default: return "Background job";
+  }
+}
+
+function backgroundJobPrimary(job: ChatV2BackgroundJob): string {
+  return job.title?.trim() || job.description?.trim() || job.command?.trim() || job.path?.trim() || job.agent?.trim() || job.kind;
+}
+
+/**
+ * Hidden-waiting indicator: OpenCode can finish the visible assistant turn while a background
+ * shell/image/video/subagent job is still running and will wake the agent when it completes.
+ * Showing this card makes that wait visible instead of looking like a crashed/idle session.
+ */
+export function V2BackgroundJobsCard({ jobs, language }: {
+  jobs: ChatV2BackgroundJob[];
+  language: Language;
+}) {
+  const active = jobs.filter((job) => job.status === "running");
+  if (!active.length) return null;
+  return (
+    <div className="v2-background-jobs" role="status" aria-live="polite">
+      <div className="v2-background-jobs-heading">
+        <LoaderCircle className="spin" size={12} />
+        <span>{language === "ru" ? "Фоновая задача — ждём результат" : "Background task — waiting for result"}</span>
+      </div>
+      {active.map((job) => {
+        const primary = backgroundJobPrimary(job);
+        const secondary = [job.command, job.agent, job.description, job.path]
+          .find((value) => value && value.trim() && value.trim() !== primary);
+        return (
+          <div key={job.id} className="v2-background-job-row">
+            <span className="v2-background-job-kind">{backgroundJobKindLabel(language, job.kind)}</span>
+            <span className="v2-background-job-main" title={primary}>{primary}</span>
+            {secondary && <span className="v2-background-job-detail" title={secondary}>{secondary}</span>}
+            <span className="v2-background-job-status">{language === "ru" ? "Ждёт" : "Waiting"}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 /**

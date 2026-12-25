@@ -1,4 +1,5 @@
 import type {
+  ChatV2BackgroundJob,
   ChatV2Event,
   ChatV2Message,
   ChatV2Part,
@@ -21,7 +22,18 @@ export function v2Key(projectName: string, sessionId: string): string {
 }
 
 export function emptySessionState(sessionId: string): ChatV2SessionState {
-  return { sessionId, status: "idle", subagents: [], pendingPermissions: [], pendingQuestions: [] };
+  return { sessionId, status: "idle", subagents: [], backgroundJobs: [], pendingPermissions: [], pendingQuestions: [] };
+}
+
+function mergeBackgroundJobs(current?: ChatV2BackgroundJob[], incoming?: ChatV2BackgroundJob[]): ChatV2BackgroundJob[] | undefined {
+  if (!incoming) return current;
+  if (!current?.length) return incoming;
+  const byId = new Map<string, ChatV2BackgroundJob>();
+  for (const item of current) byId.set(item.id, item);
+  // Authoritative server/live entries win, but keep a live job the incoming snapshot missed.
+  for (const item of incoming) byId.set(item.id, item);
+  return [...byId.values()].sort((left, right) =>
+    (left.startedAt ?? 0) - (right.startedAt ?? 0) || left.id.localeCompare(right.id));
 }
 
 function mergeSubagents(current?: ChatV2Subagent[], incoming?: ChatV2Subagent[]): ChatV2Subagent[] | undefined {
@@ -238,6 +250,10 @@ export function mergeV2Snapshot(current: ChatV2Snapshot | undefined, snapshot: C
   else if (TERMINAL.has(snapshot.state.status)) status = snapshot.state.status;
   const statusFromCurrent = status === current.state.status;
   const lastTurn = snapshot.state.lastTurn ?? (TERMINAL.has(status) ? current.state.lastTurn : undefined);
+  const backgroundJobs = mergeBackgroundJobs(current.state.backgroundJobs, snapshot.state.backgroundJobs);
+  if (backgroundJobs?.some((job) => job.status === "running") && status !== "running" && status !== "starting" && status !== "needs-input") {
+    status = "waiting";
+  }
   return {
     ...snapshot,
     messages: sortMessages(messages),
@@ -246,6 +262,7 @@ export function mergeV2Snapshot(current: ChatV2Snapshot | undefined, snapshot: C
       status,
       error: statusFromCurrent ? (current.state.error ?? snapshot.state.error) : (snapshot.state.error ?? current.state.error),
       subagents: mergeSubagents(current.state.subagents, snapshot.state.subagents),
+      backgroundJobs,
       pendingPermissions: current.state.pendingPermissions.length ? current.state.pendingPermissions : snapshot.state.pendingPermissions,
       pendingQuestions: current.state.pendingQuestions.length ? current.state.pendingQuestions : snapshot.state.pendingQuestions,
       model: current.state.model ?? snapshot.state.model,

@@ -5,7 +5,7 @@ import path from "node:path";
 import { ChatV2Manager, DEFAULT_HISTORY_INITIAL_PAGE_SIZE, DEFAULT_HISTORY_OLDER_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE, MIN_HISTORY_PAGE_SIZE, isMissingSessionMessage, isV2SessionMissingError, type V2Event, type V2RuntimeStatus } from "./chatv2";
 import type { ChatV2Delivery } from "../src/types";
 import { type ChatV2SessionState, type ChatV2Snapshot } from "../src/types";
-import { DesktopSyncServer, type SyncCommand, type SyncContextUsage, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus, type SyncSubagent } from "./sync";
+import { DesktopSyncServer, type SyncBackgroundJob, type SyncCommand, type SyncContextUsage, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus, type SyncSubagent } from "./sync";
 import type { MediaPreviewFactory } from "./media";
 import { mapV2MessagesToSync, v2RunStatusToSync, V2PartRouter } from "./sync-v2";
 import { buildRestoredContextPrompt } from "./chatv2-events";
@@ -129,7 +129,9 @@ function isRunningStatus(status: string | undefined): boolean {
 
 /** OpenCode finishes the parent turn while a background subagent is still running. */
 function effectiveV2Status(state: ChatV2SessionState): ChatV2SessionState["status"] {
-  if (state.status === "running" || state.status === "starting" || state.status === "waiting" || state.status === "needs-input") return state.status;
+  if (state.status === "running" || state.status === "starting" || state.status === "needs-input") return state.status;
+  if (state.backgroundJobs?.some((job) => job.status === "running")) return "waiting";
+  if (state.status === "waiting") return state.status;
   return state.subagents?.some((subagent) => subagent.status === "running" || subagent.status === "waiting")
     ? "running"
     : state.status;
@@ -595,6 +597,7 @@ export class OpenCodeHost extends EventEmitter {
     model?: { providerID: string; id: string; variant?: string };
     contextUsage?: SyncContextUsage;
     subagents?: SyncSubagent[];
+    backgroundJobs?: SyncBackgroundJob[];
     pendingQuestions?: SyncQuestion[];
     pendingPermissions?: SyncPermission[];
     historyReady?: boolean;
@@ -618,6 +621,7 @@ export class OpenCodeHost extends EventEmitter {
         ...(cached.state.model ? { model: cached.state.model } : {}),
         ...(cached.state.contextUsage ? { contextUsage: cached.state.contextUsage } : {}),
         ...(cached.state.subagents?.length ? { subagents: cached.state.subagents } : {}),
+        ...(cached.state.backgroundJobs?.length ? { backgroundJobs: cached.state.backgroundJobs } : {}),
         ...(cached.state.pendingQuestions.length ? { pendingQuestions: cached.state.pendingQuestions as SyncQuestion[] } : {}),
         ...(cached.state.pendingPermissions.length ? { pendingPermissions: cached.state.pendingPermissions as SyncPermission[] } : {}),
       };
@@ -692,6 +696,7 @@ export class OpenCodeHost extends EventEmitter {
           ...(sync.lastTurn ? { lastTurn: sync.lastTurn } : {}),
           ...(sync.contextUsage ? { contextUsage: sync.contextUsage } : {}),
           ...(sync.subagents?.length ? { subagents: sync.subagents } : {}),
+          ...(sync.backgroundJobs?.length ? { backgroundJobs: sync.backgroundJobs } : {}),
           ...(sync.pendingQuestions?.length ? { pendingQuestions: sync.pendingQuestions } : {}),
           ...(sync.pendingPermissions?.length ? { pendingPermissions: sync.pendingPermissions } : {}),
           ...(sync.historyReady === false ? { historyReady: false } : {}),
@@ -737,6 +742,7 @@ export class OpenCodeHost extends EventEmitter {
           sessionStatus: status,
           ...(event.state.contextUsage ? { contextUsage: event.state.contextUsage } : {}),
           ...(event.state.subagents ? { subagents: event.state.subagents } : {}),
+          ...(event.state.backgroundJobs ? { backgroundJobs: event.state.backgroundJobs } : {}),
         };
         if (status === "running") server.publish(message);
         else server.publishNotification(message);

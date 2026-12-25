@@ -96,6 +96,24 @@ export type SyncSubagent = {
   completedAt?: number;
 };
 
+export type SyncBackgroundJob = {
+  id: string;
+  sessionId: string;
+  kind: string;
+  status: "running" | "completed" | "error" | "cancelled";
+  title?: string;
+  command?: string;
+  shellId?: string;
+  childSessionId?: string;
+  agent?: string;
+  description?: string;
+  path?: string;
+  model?: string;
+  startedAt?: number;
+  completedAt?: number;
+  updatedAt?: number;
+};
+
 export type SyncSnapshot = {
   projects: Array<{
     name: string;
@@ -127,6 +145,8 @@ export type SyncSnapshot = {
       contextUsage?: SyncContextUsage;
       /** Background child sessions owned by this session, including who is working. */
       subagents?: SyncSubagent[];
+      /** Background jobs keeping this session in hidden waiting state. */
+      backgroundJobs?: SyncBackgroundJob[];
       pendingQuestions?: SyncQuestion[];
       pendingPermissions?: SyncPermission[];
       messages: Array<{

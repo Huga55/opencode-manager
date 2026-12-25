@@ -165,6 +165,31 @@ export type ChatV2Subagent = {
   completedAt?: number;
 };
 
+export type ChatV2BackgroundJobStatus = "running" | "completed" | "error" | "cancelled";
+
+/**
+ * OpenCode background job (`/api/experimental/job`) still owned by a session: a background
+ * shell, image/video generation, codemode run or subagent. While a job is running the agent
+ * turn may look completed and consume no tokens while it actually waits for the job result.
+ */
+export type ChatV2BackgroundJob = {
+  id: string;
+  sessionId: string;
+  kind: string;
+  status: ChatV2BackgroundJobStatus;
+  title?: string;
+  command?: string;
+  shellId?: string;
+  childSessionId?: string;
+  agent?: string;
+  description?: string;
+  path?: string;
+  model?: string;
+  startedAt?: number;
+  completedAt?: number;
+  updatedAt?: number;
+};
+
 export type ChatV2ContextUsage = {
   /** Tokens currently occupying the model's context window (measured/estimated). */
   used: number;
@@ -192,6 +217,8 @@ export type ChatV2SessionState = {
   lastTurn?: ChatV2TurnSummary;
   /** Background subagent sessions owned by this session (running or already finished). */
   subagents?: ChatV2Subagent[];
+  /** Active/unconsumed OpenCode background jobs (including jobs owned by child subagents). */
+  backgroundJobs?: ChatV2BackgroundJob[];
   pendingPermissions: ChatV2PermissionRequest[];
   pendingQuestions: ChatV2QuestionRequest[];
 };

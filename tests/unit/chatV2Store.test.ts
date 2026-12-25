@@ -449,7 +449,7 @@ test("context usage badge levels follow pale green, bright green, yellow and red
   assert.equal(contextUsageLevel(100), "danger");
 });
 
-test("merging a cache snapshot keeps live context usage until the server probe answers", () => {
+test("merging a cache snapshot keeps live context usage and background jobs until the server answers", () => {
   const current: ChatV2Snapshot = {
     projectName: PROJECT,
     sessionId: SESSION,
@@ -457,6 +457,14 @@ test("merging a cache snapshot keeps live context usage until the server probe a
     state: {
       ...emptySessionState(SESSION),
       contextUsage: { used: 64_000, limit: 100_000, compactionTrigger: 85_000, compactionCount: 0 },
+      backgroundJobs: [{
+        id: "job_1",
+        sessionId: SESSION,
+        kind: "shell",
+        status: "running",
+        title: "Waiting for API",
+        startedAt: 100,
+      }],
     },
   };
   const cacheSnapshot: ChatV2Snapshot = {
@@ -465,4 +473,6 @@ test("merging a cache snapshot keeps live context usage until the server probe a
   };
   const merged = applyV2Event(current, { type: "snapshot", projectName: PROJECT, sessionId: SESSION, source: "cache", snapshot: cacheSnapshot });
   assert.deepEqual(merged.state.contextUsage, { used: 64_000, limit: 100_000, compactionTrigger: 85_000, compactionCount: 0 });
+  assert.equal(merged.state.backgroundJobs?.[0]?.id, "job_1");
+  assert.equal(merged.state.status, "waiting", "a running background job keeps hidden waiting visible");
 });

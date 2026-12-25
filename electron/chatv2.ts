@@ -427,11 +427,13 @@ export class ChatV2Manager extends EventEmitter {
     // Check both the tracked child sessions and the per-parent subagent list so an idle sweep can
     // never stop the SBX container while a subagent is still working.
     if (this.adapter.hasActiveSubagents(server.projectName, server.sessions)) return true;
+    if (this.adapter.hasActiveBackgroundJobs(server.projectName)) return true;
     for (const sessionId of server.sessions) {
       const state = this.adapter.stateSnapshot(server.projectName, sessionId);
       if (state.status === "running" || state.status === "starting" || state.status === "waiting" || state.status === "needs-input") return true;
       if (state.pendingPermissions.length || state.pendingQuestions.length) return true;
       if (state.subagents?.some((subagent) => subagent.status === "running" || subagent.status === "waiting")) return true;
+      if (state.backgroundJobs?.some((job) => job.status === "running")) return true;
     }
     return false;
   }
@@ -1462,6 +1464,7 @@ export class ChatV2Manager extends EventEmitter {
       if (mapKey.startsWith(`${key}::`)) this.appliedModels.delete(mapKey);
     }
     // If the server died while a background subagent was active, its child process died with it.
+    this.adapter.markBackgroundJobsStopped(server.projectName, server.sessions);
     this.adapter.markSubagentsStopped(server.projectName, server.sessions);
     if (failureReason) this.adapter.markServerStopped(server.projectName, server.sessions, failureReason);
     try { server.sseAbort?.abort(); } catch { /* */ }
@@ -1758,9 +1761,23 @@ export class ChatV2Manager extends EventEmitter {
     const payload = asObj(obj.data) ?? obj;
     const eventSessionId = str(payload.sessionID)
       ?? str(asObj(payload.form)?.sessionID)
+      ?? str(asObj(payload.info)?.sessionID)
       ?? str(asObj(asObj(payload.info)?.metadata)?.sessionID);
     if (eventSessionId && this.adapter.isSubagentSession(projectNameHint, eventSessionId)) {
       server.sessions.add(eventSessionId);
+    }
+    if (type === "experimental.job.updated") {
+      const info = asObj(payload.info);
+      if (str(info?.status) && str(info?.status) !== "running") {
+        // A finished background job can flip the parent from hidden waiting back to idle/completed;
+        // refresh shortly so the stale "waiting" status does not linger when no other event follows.
+        const timer = setTimeout(() => {
+          void this.resyncServer(server, projectNameHint).catch((error) => {
+            this.log(`job resync failed project=${projectNameHint}: ${this.errMsg(error)}`);
+          });
+        }, 400);
+        timer.unref?.();
+      }
     }
     if (eventSessionId && (type === "session.step.ended"
       || type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted"
@@ -2185,6 +2202,28 @@ export class ChatV2Manager extends EventEmitter {
     }
   }
 
+  /**
+   * Active and unconsumed background jobs for a session and its subagent children. While such a
+   * job runs the agent may be idle between turns (waiting for an API/shell/subagent result without
+   * spending tokens) — this is the only server signal that tells the UI it is still waiting.
+   */
+  private async fetchBackgroundJobs(server: ServerHandle, sessionId: string): Promise<Json[] | null> {
+    try {
+      const query = new URLSearchParams({ sessionID: sessionId, descendants: "true" });
+      const { res, json } = await this.apiFetch(
+        server,
+        `${server.url}/api/experimental/job?${query.toString()}`,
+        { method: "GET", headers: this.authHeaders(server) },
+        10000,
+      );
+      if (!res.ok) return null;
+      return arr(asObj(json)?.data).map(asObj).filter((item): item is Json => Boolean(item));
+    } catch (error) {
+      this.log(`background job probe failed sessionId=${sessionId}: ${this.errMsg(error)}`);
+      return null;
+    }
+  }
+
   /** Messages currently known for a session (no network round-trip). */
   cachedSession(projectName: string, sessionId: string): { messages: ChatV2Message[]; state: ChatV2SessionState } | undefined {
     const messages = this.adapter.sessionMessages(sessionId);
@@ -2428,7 +2467,11 @@ export class ChatV2Manager extends EventEmitter {
     // exists". `/api/session/active` is the live signal; `outcome` is the terminal outcome.
     // `time.busy > time.idle` is NOT reliable: OpenCode only updates `time.idle` for some runs,
     // so an old completed session can keep busy > idle forever.
-    const [active, childSessions] = await Promise.all([this.fetchActiveSessions(server), this.fetchChildSessions(server, sessionId)]);
+    const [active, childSessions, backgroundJobs] = await Promise.all([
+      this.fetchActiveSessions(server),
+      this.fetchChildSessions(server, sessionId),
+      this.fetchBackgroundJobs(server, sessionId),
+    ]);
     const now = Date.now();
     for (const child of childSessions) {
       const childId = str(child.id);
@@ -2470,6 +2513,8 @@ export class ChatV2Manager extends EventEmitter {
       // Let reconnect/mark-stale logic include active background children as well.
       server.sessions.add(childId);
     }
+    if (backgroundJobs) this.adapter.seedBackgroundJobs(projectName, sessionId, backgroundJobs);
+    const waitingOnBackground = this.adapter.hasActiveBackgroundJobsForSession(projectName, sessionId);
     // A chat whose OpenCode session had to be recreated (transcript import unavailable) still
     // owns its locally cached rows: keep them in front of the new server history, for the desktop
     // timeline, the phone sync and the disk cache alike. A partial (lazy) server page also keeps
@@ -2538,6 +2583,9 @@ export class ChatV2Manager extends EventEmitter {
       else if (reconciled.some((message) => message.role === "assistant")) status = "completed";
       else status = "idle";
     }
+    if (waitingOnBackground && status !== "running" && status !== "starting" && status !== "needs-input") {
+      status = "waiting";
+    }
 
     const nextState: ChatV2SessionState = {
       ...this.adapter.stateSnapshot(projectName, sessionId),
@@ -2548,14 +2596,14 @@ export class ChatV2Manager extends EventEmitter {
     // idle marker (`time.idle` / idle message). Never derived from the final assistant message.
     const turnIdleAt = num(asObj(sessionInfo?.time)?.idle);
     const lastUser = [...historyMessages].reverse().find((message) => message.role === "user");
-    if (!running && status !== "starting" && outcome && turnIdleAt !== undefined && lastUser?.createdAt !== undefined) {
+    if (!running && !waitingOnBackground && status !== "starting" && outcome && turnIdleAt !== undefined && lastUser?.createdAt !== undefined) {
       nextState.lastTurn = {
         startedAt: lastUser.createdAt,
         endedAt: turnIdleAt,
         durationMs: Math.max(0, turnIdleAt - lastUser.createdAt),
         outcome: outcome === "failed" ? "failed" : outcome === "interrupted" ? "cancelled" : "completed",
       };
-    } else if (running || status === "starting") {
+    } else if (running || waitingOnBackground || status === "starting") {
       nextState.lastTurn = undefined;
     }
     // The adapter now holds the reconciled timeline (history + live overlay).
@@ -2903,8 +2951,18 @@ export class ChatV2Manager extends EventEmitter {
       if (!res.ok && res.status !== 404) {
         throw new Error(`HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 300)}` : ""}`);
       }
-      // The orchestrator's Stop button must also stop background subagents; otherwise they keep
-      // consuming tokens after the parent session is interrupted.
+      // The orchestrator's Stop button must also stop background subagents and background jobs;
+      // otherwise they keep working/waiting after the parent session is interrupted.
+      const runningJobs = this.adapter.stateSnapshot(projectName, sessionId).backgroundJobs ?? [];
+      for (const job of runningJobs) {
+        if (job.status !== "running") continue;
+        const jobUrl = `${server.url}/api/experimental/job/${encodeURIComponent(job.id)}/cancel`;
+        try {
+          await this.apiFetch(server, jobUrl, { method: "POST", headers: this.authHeaders(server) }, 10000);
+        } catch (error) {
+          this.log(`cancel background job failed job=${job.id}: ${this.errMsg(error)}`);
+        }
+      }
       for (const childId of this.adapter.subagentSessionIds(projectName, sessionId, true)) {
         const childUrl = `${server.url}/api/session/${encodeURIComponent(childId)}/interrupt`;
         try {

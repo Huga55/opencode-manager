@@ -628,6 +628,106 @@ test("a failed child execution clears the active subagent flag", () => {
   assert.equal(adapter.hasActiveSubagents(PROJECT), false);
 });
 
+test("background job events expose hidden waiting work on the parent session", () => {
+  const { adapter, events } = createAdapter();
+  adapter.registerSubagent(PROJECT, SESSION, "ses_child_wait", { status: "running" });
+  adapter.handleRaw(PROJECT, {
+    id: "evt_job_shell_start",
+    type: "experimental.job.updated",
+    data: {
+      info: {
+        kind: "shell",
+        id: "job_shell",
+        sessionID: SESSION,
+        status: "running",
+        title: "Wait for API response",
+        command: "curl https://api.example/status",
+        time: { started: 5000 },
+      },
+    },
+  });
+  let jobs = adapter.stateSnapshot(PROJECT, SESSION).backgroundJobs ?? [];
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0]?.id, "job_shell");
+  assert.equal(jobs[0]?.kind, "shell");
+  assert.equal(jobs[0]?.status, "running");
+  assert.equal(jobs[0]?.title, "Wait for API response");
+  assert.equal(jobs[0]?.command, "curl https://api.example/status");
+  assert.equal(jobs[0]?.startedAt, 5000);
+  assert.equal(adapter.hasActiveBackgroundJobs(PROJECT), true);
+  assert.equal(adapter.hasActiveBackgroundJobsForSession(PROJECT, SESSION), true);
+  assert.ok(events.some((event) =>
+    event.type === "session" && event.sessionId === SESSION && event.state.backgroundJobs?.[0]?.id === "job_shell"));
+
+  // Jobs owned by a child subagent are part of the parent's visible waiting work too.
+  adapter.handleRaw(PROJECT, {
+    id: "evt_job_child_start",
+    type: "experimental.job.updated",
+    data: {
+      info: {
+        kind: "subagent",
+        id: "job_child",
+        sessionID: "ses_child_wait",
+        status: "running",
+        childSessionID: "ses_child_wait",
+        agent: "researcher",
+        description: "Check API",
+        time: { started: 6000 },
+      },
+    },
+  });
+  jobs = adapter.stateSnapshot(PROJECT, SESSION).backgroundJobs ?? [];
+  assert.deepEqual(jobs.map((job) => job.id), ["job_shell", "job_child"]);
+  assert.equal(jobs[1]?.childSessionId, "ses_child_wait");
+  assert.equal(jobs[1]?.agent, "researcher");
+  assert.ok(events.some((event) =>
+    event.type === "session" && event.sessionId === SESSION && event.state.backgroundJobs?.length === 2),
+    "a child job update notifies the parent session");
+
+  adapter.handleRaw(PROJECT, {
+    id: "evt_job_shell_done",
+    type: "experimental.job.updated",
+    data: {
+      info: {
+        kind: "shell",
+        id: "job_shell",
+        sessionID: SESSION,
+        status: "completed",
+        title: "Wait for API response",
+        time: { started: 5000, completed: 7000 },
+      },
+    },
+  });
+  jobs = adapter.stateSnapshot(PROJECT, SESSION).backgroundJobs ?? [];
+  assert.equal(jobs[0]?.status, "completed");
+  assert.equal(jobs[0]?.completedAt, 7000);
+  assert.equal(adapter.hasActiveBackgroundJobsForSession(PROJECT, SESSION), true, "child job is still running");
+
+  // Authoritative empty list clears stale/completed jobs for the session subtree.
+  adapter.seedBackgroundJobs(PROJECT, SESSION, []);
+  assert.deepEqual(adapter.stateSnapshot(PROJECT, SESSION).backgroundJobs, []);
+  assert.equal(adapter.hasActiveBackgroundJobs(PROJECT), false);
+});
+
+test("stopping the server cancels running background jobs", () => {
+  const { adapter } = createAdapter();
+  adapter.seedBackgroundJobs(PROJECT, SESSION, [{
+    kind: "image",
+    id: "job_img",
+    sessionID: SESSION,
+    status: "running",
+    title: "Generate cover",
+    path: "cover.png",
+    time: { started: 1000 },
+  }]);
+  assert.equal(adapter.stateSnapshot(PROJECT, SESSION).backgroundJobs?.[0]?.status, "running");
+  adapter.markBackgroundJobsStopped(PROJECT);
+  const job = adapter.stateSnapshot(PROJECT, SESSION).backgroundJobs?.[0];
+  assert.equal(job?.status, "cancelled");
+  assert.ok(job?.completedAt);
+  assert.equal(adapter.hasActiveBackgroundJobs(PROJECT), false);
+});
+
 test("shell events update the owning assistant message instead of creating phantom rows", () => {
   const events: ChatV2Event[] = [];
   const adapter = new V2EventAdapter({ emit: (event) => events.push(event), now: () => 1_000 });

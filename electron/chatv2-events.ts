@@ -1,4 +1,6 @@
 import type {
+  ChatV2BackgroundJob,
+  ChatV2BackgroundJobStatus,
   ChatV2ContextUsage,
   ChatV2Event,
   ChatV2Message,
@@ -291,6 +293,8 @@ export class V2EventAdapter {
   private subagents = new Map<string, SubagentMeta>();
   /** Parent session key `<project>::<parentSessionID>` -> direct child session ids. */
   private subagentChildren = new Map<string, Set<string>>();
+  /** OpenCode background jobs (shell/image/video/codemode/subagent) keyed by project + job id. */
+  private backgroundJobs = new Map<string, ChatV2BackgroundJob>();
   private seenEvents = new Set<string>();
   private unhandled = new Set<string>();
   private shells = new Map<string, ShellRef>();
@@ -342,9 +346,171 @@ export class V2EventAdapter {
     return {
       ...state,
       subagents: this.subagentsFor(projectName, sessionId),
+      backgroundJobs: this.backgroundJobsFor(projectName, sessionId),
       pendingPermissions: [...state.pendingPermissions],
       pendingQuestions: [...state.pendingQuestions],
     };
+  }
+
+  private jobKey(projectName: string, id: string): string {
+    return `${projectName}::${id}`;
+  }
+
+  private descendantSessionIds(projectName: string, sessionId: string): Set<string> {
+    const result = new Set<string>();
+    const queue = [sessionId];
+    while (queue.length) {
+      const current = queue.shift()!;
+      if (result.has(current)) continue;
+      result.add(current);
+      const children = this.subagentChildren.get(this.sessionKey(projectName, current));
+      if (children) for (const child of children) if (!result.has(child)) queue.push(child);
+    }
+    return result;
+  }
+
+  private backgroundJobsFor(projectName: string, sessionId: string): ChatV2BackgroundJob[] {
+    const owners = this.descendantSessionIds(projectName, sessionId);
+    const prefix = `${projectName}::`;
+    const list: ChatV2BackgroundJob[] = [];
+    for (const [key, job] of this.backgroundJobs) {
+      if (!key.startsWith(prefix) || !owners.has(job.sessionId)) continue;
+      list.push({ ...job });
+    }
+    return list.sort((left, right) =>
+      (left.startedAt ?? 0) - (right.startedAt ?? 0) || left.id.localeCompare(right.id));
+  }
+
+  private parseBackgroundJob(raw: Json): ChatV2BackgroundJob | undefined {
+    const id = str(raw.id);
+    const sessionId = str(raw.sessionID);
+    if (!id || !sessionId) return undefined;
+    const kind = str(raw.kind) ?? "shell";
+    const rawStatus = str(raw.status);
+    const status: ChatV2BackgroundJobStatus = rawStatus === "completed"
+      ? "completed"
+      : rawStatus === "error"
+        ? "error"
+        : rawStatus === "cancelled"
+          ? "cancelled"
+          : "running";
+    const time = asObj(raw.time);
+    const startedAt = num(time?.started);
+    const completedAt = num(time?.completed);
+    const title = str(raw.title);
+    const command = str(raw.command);
+    const shellId = str(raw.shellID);
+    const childSessionId = str(raw.childSessionID);
+    const agent = str(raw.agent);
+    const description = str(raw.description);
+    const jobPath = str(raw.path);
+    const model = str(raw.model);
+    return {
+      id,
+      sessionId,
+      kind,
+      status,
+      ...(title ? { title } : {}),
+      ...(command ? { command } : {}),
+      ...(shellId ? { shellId } : {}),
+      ...(childSessionId ? { childSessionId } : {}),
+      ...(agent ? { agent } : {}),
+      ...(description ? { description } : {}),
+      ...(jobPath ? { path: jobPath } : {}),
+      ...(model ? { model } : {}),
+      ...(startedAt !== undefined ? { startedAt } : {}),
+      ...(completedAt !== undefined ? { completedAt } : {}),
+      ...(completedAt !== undefined ? { updatedAt: completedAt } : startedAt !== undefined ? { updatedAt: startedAt } : {}),
+    };
+  }
+
+  private notifyBackgroundJobChange(projectName: string, ownerSessionId: string): void {
+    const visited = new Set<string>();
+    let current: string | undefined = ownerSessionId;
+    while (current && !visited.has(current)) {
+      visited.add(current);
+      this.emit({ type: "session", projectName, sessionId: current, state: this.stateSnapshot(projectName, current) });
+      const meta = this.subagents.get(this.sessionKey(projectName, current));
+      current = meta?.parentSessionId;
+    }
+  }
+
+  /** Apply one `experimental.job.updated` / `/api/experimental/job` entry. */
+  upsertBackgroundJob(projectName: string, raw: Json, notify = true): ChatV2BackgroundJob | undefined {
+    const parsed = this.parseBackgroundJob(raw);
+    if (!parsed) return undefined;
+    const key = this.jobKey(projectName, parsed.id);
+    const existing = this.backgroundJobs.get(key);
+    const now = this.now();
+    const completedAt = parsed.status === "running"
+      ? undefined
+      : parsed.completedAt ?? existing?.completedAt ?? now;
+    const startedAt = parsed.startedAt ?? existing?.startedAt ?? now;
+    const updatedAt = parsed.status === "running"
+      ? parsed.updatedAt ?? startedAt
+      : parsed.updatedAt ?? completedAt ?? now;
+    const next: ChatV2BackgroundJob = {
+      ...existing,
+      ...definedFields(parsed),
+      id: parsed.id,
+      sessionId: parsed.sessionId,
+      kind: parsed.kind,
+      status: parsed.status,
+      startedAt,
+      ...(completedAt !== undefined ? { completedAt } : {}),
+      updatedAt,
+    };
+    if (completedAt === undefined) delete next.completedAt;
+    this.backgroundJobs.set(key, next);
+    if (notify) this.notifyBackgroundJobChange(projectName, next.sessionId);
+    return next;
+  }
+
+  /** Replace stored jobs for `sessionId` and its child subagents with an authoritative API list. */
+  seedBackgroundJobs(projectName: string, sessionId: string, rawJobs: unknown[]): void {
+    const owners = this.descendantSessionIds(projectName, sessionId);
+    const prefix = `${projectName}::`;
+    for (const [key, job] of [...this.backgroundJobs]) {
+      if (key.startsWith(prefix) && owners.has(job.sessionId)) this.backgroundJobs.delete(key);
+    }
+    for (const raw of rawJobs) {
+      const info = asObj(raw);
+      if (info) this.upsertBackgroundJob(projectName, info, false);
+    }
+  }
+
+  /** True while an active background job belongs to any of the given sessions (or the project). */
+  hasActiveBackgroundJobs(projectName: string, sessionIds?: Set<string>): boolean {
+    const prefix = `${projectName}::`;
+    for (const [key, job] of this.backgroundJobs) {
+      if (!key.startsWith(prefix) || job.status !== "running") continue;
+      if (sessionIds && !sessionIds.has(job.sessionId)) continue;
+      return true;
+    }
+    return false;
+  }
+
+  hasActiveBackgroundJobsForSession(projectName: string, sessionId: string): boolean {
+    const owners = this.descendantSessionIds(projectName, sessionId);
+    const prefix = `${projectName}::`;
+    for (const [key, job] of this.backgroundJobs) {
+      if (key.startsWith(prefix) && owners.has(job.sessionId) && job.status === "running") return true;
+    }
+    return false;
+  }
+
+  /** The server process is gone: unfinished jobs cannot complete, so stop showing them as running. */
+  markBackgroundJobsStopped(projectName: string, sessionIds?: Set<string>): void {
+    const prefix = `${projectName}::`;
+    const now = this.now();
+    const owners = new Set<string>();
+    for (const [key, job] of [...this.backgroundJobs]) {
+      if (!key.startsWith(prefix) || job.status !== "running") continue;
+      if (sessionIds && !sessionIds.has(job.sessionId)) continue;
+      this.backgroundJobs.set(key, { ...job, status: "cancelled", completedAt: now, updatedAt: now });
+      owners.add(job.sessionId);
+    }
+    for (const owner of owners) this.notifyBackgroundJobChange(projectName, owner);
   }
 
   // ---------------------------------------------------------------------------------------
@@ -986,6 +1152,11 @@ export class V2EventAdapter {
       this.opts.onServerConnected?.();
       return;
     }
+    if (type === "experimental.job.updated") {
+      const info = asObj(payload.info);
+      if (info) this.upsertBackgroundJob(projectName, info);
+      return;
+    }
     // `shell.exited` carries no session id at all (only `{id, exit, status}`), so it must be
     // resolved through the shell registry before the session guard below.
     if (type === "shell.exited") {
@@ -1488,6 +1659,10 @@ export class V2EventAdapter {
   /** Forget per-session bookkeeping when a session is closed/reset. */
   resetSession(projectName: string, sessionId: string) {
     const sessionKey = this.sessionKey(projectName, sessionId);
+    const ownedSessions = this.descendantSessionIds(projectName, sessionId);
+    for (const [key, job] of [...this.backgroundJobs]) {
+      if (key.startsWith(`${projectName}::`) && ownedSessions.has(job.sessionId)) this.backgroundJobs.delete(key);
+    }
     for (const [key, part] of this.parts) if (key.startsWith(`${sessionKey}::`)) this.parts.delete(key);
     for (const [key, message] of this.messages) if (message.sessionId === sessionId) this.messages.delete(key);
     for (const [key, message] of this.localEcho) if (message.sessionId === sessionId) this.localEcho.delete(key);

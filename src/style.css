@@ -575,7 +575,16 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .v2-turn-summary.failed { color:#ff9b96; }
 .v2-turn-summary.cancelled { color:#e0c98a; }
 .v2-session-status.running, .v2-session-status.starting { color:#dce8c8; border-color:#39442a; }
+.v2-session-status.waiting { color:#f0c36a; border-color:#5a4a22; background:#1a160f; }
 .v2-session-status.needs-input { color:#f3d79a; border-color:#5a4a22; background:#1a160f; }
+.v2-background-jobs { display:flex; flex-direction:column; gap:7px; margin-top:12px; padding:9px 10px; border:1px solid #5a4a22; border-radius:8px; background:#17130c; }
+.v2-background-jobs-heading { display:flex; align-items:center; gap:7px; color:#f0c36a; font-size:12px; font-weight:600; }
+.v2-background-jobs-heading svg { flex:0 0 auto; }
+.v2-background-job-row { display:flex; flex-direction:column; gap:1px; padding-left:19px; min-width:0; }
+.v2-background-job-kind { color:var(--meta); font-family:var(--mono); font-size:8px; letter-spacing:.4px; text-transform:uppercase; }
+.v2-background-job-main { color:#e2e6ec; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.v2-background-job-detail { color:var(--meta); font-family:var(--mono); font-size:10px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.v2-background-job-status { color:#f0c36a; font-size:10px; }
 .v2-session-status.failed { color:#ffb1ac; border-color:#5a2a2a; background:#1a1212; }
 .v2-session-status.completed { color:#b8d6a2; }
 .v2-subagents { display:flex; flex-direction:column; gap:8px; margin-top:12px; }

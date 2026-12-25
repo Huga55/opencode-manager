@@ -52,7 +52,7 @@ import { mergeSessionUpdatedAt, sortSessionsByActivity } from "./sessionOrder";
 import { directoryCacheEntriesForProject, directoryCacheEntry, directoryCacheKey } from "./directoryCache";
 import { findFileSearchMatches, stepFileSearchMatch } from "./fileSearch";
 import { sortFileEntries } from "./fileSort";
-import { V2ActivityBlock, V2FeedMessage, V2SubagentCard } from "./chatV2View";
+import { V2ActivityBlock, V2BackgroundJobsCard, V2FeedMessage, V2SubagentCard } from "./chatV2View";
 import type { MarkdownLocalMedia } from "./markdownParser";
 import { ModelPicker } from "./modelPicker";
 import {
@@ -446,9 +446,11 @@ export default function App() {
   }, []);
   // OpenCode runs subagents in background child sessions: the parent execution can already be
   // `completed` while the child keeps working and spending tokens.
+  const activeBackgroundJobs = (v2SessionState?.backgroundJobs ?? []).filter((job) => job.status === "running");
+  const hasRunningBackgroundJobs = activeBackgroundJobs.length > 0;
   const hasRunningSubagents = Boolean(v2SessionState?.subagents?.some((subagent) => subagent.status === "running" || subagent.status === "waiting"));
   // A run is "active" while the prompt request itself is in flight or OpenCode reports progress.
-  const v2RunActive = v2Busy || hasRunningSubagents || v2SessionState?.status === "running" || v2SessionState?.status === "starting" || v2SessionState?.status === "waiting";
+  const v2RunActive = v2Busy || hasRunningSubagents || hasRunningBackgroundJobs || v2SessionState?.status === "running" || v2SessionState?.status === "starting" || v2SessionState?.status === "waiting";
   const t = (key: TranslationKey, values?: Record<string, string | number>) => translate(language, key, values);
   const contextTitle = contextPercent === undefined
     ? undefined
@@ -3190,6 +3192,7 @@ export default function App() {
                     ))}
                   </section>
                 ))}
+                {hasRunningBackgroundJobs && <V2BackgroundJobsCard jobs={activeBackgroundJobs} language={language} />}
                 {v2SessionState?.subagents?.length ? (
                   <div className="v2-subagents">
                     {v2SessionState.subagents.map((subagent) => (
@@ -3441,7 +3444,7 @@ export default function App() {
                     })}
                   </div>
                 ) : null}
-                {v2SessionState?.lastTurn && v2SessionState.lastTurn.outcome !== "failed" && !hasRunningSubagents && (
+                {v2SessionState?.lastTurn && v2SessionState.lastTurn.outcome !== "failed" && !hasRunningSubagents && !hasRunningBackgroundJobs && (
                   <div className={`v2-turn-summary ${v2SessionState.lastTurn.outcome}`}>
                     {t(
                       v2SessionState.lastTurn.outcome === "completed"
@@ -3459,7 +3462,9 @@ export default function App() {
                 {v2SessionState?.status && ["running", "starting", "waiting", "needs-input", "stale"].includes(v2SessionState.status) && (
                   <div className={`v2-session-status ${v2SessionState.status}`}>
                     {(v2SessionState.status === "running" || v2SessionState.status === "starting" || v2SessionState.status === "waiting" || v2SessionState.status === "stale") && <LoaderCircle className="spin" size={12} />}
-                    {" "}Session: {v2SessionState.status === "stale" ? t("sessionRefreshing") : v2SessionState.status}{v2SessionState.error && v2SessionState.status !== "failed" ? ` — ${v2SessionState.error}` : ""}
+                    {" "}{v2SessionState.status === "waiting" && hasRunningBackgroundJobs
+                      ? (language === "ru" ? "Ожидает завершения фоновой задачи" : "Waiting for background task")
+                      : <>Session: {v2SessionState.status === "stale" ? t("sessionRefreshing") : v2SessionState.status}{v2SessionState.error && v2SessionState.status !== "failed" ? ` — ${v2SessionState.error}` : ""}</>}
                   </div>
                 )}
                 {runtimeLabel && (
