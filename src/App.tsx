@@ -2776,12 +2776,30 @@ export default function App() {
     );
   };
 
+  const sessionTabStatus = (tab: SessionTab): { working: boolean; unread: boolean } => {
+    const active = project?.name === tab.projectName && session?.id === tab.sessionId;
+    const tabState = v2Snapshots[chatV2Key(tab.projectName, tab.sessionId)]?.state ?? (active ? v2SessionState : undefined);
+    const working = Boolean(tabState && (
+      tabState.status === "running" || tabState.status === "starting" || tabState.status === "waiting" ||
+      tabState.subagents?.some((subagent) => subagent.status === "running" || subagent.status === "waiting") ||
+      tabState.backgroundJobs?.some((job) => job.status === "running")
+    ));
+    const unread = unreadSessions.has(sessionReadKey(tab.projectName, tab.sessionId));
+    return { working, unread };
+  };
+
   const renderSessionTab = (tab: SessionTab, inMenu = false) => {
     const active = project?.name === tab.projectName && session?.id === tab.sessionId;
     const tabProject = state?.projects.find((item) => item.name === tab.projectName);
     const title = tabProject?.sessions.find((entry) => entry.id === tab.sessionId)?.title ?? t("sessionNotFound");
     const key = `${tab.projectName}::${tab.sessionId}`;
     const close = () => closeSessionTab(tab.projectName, tab.sessionId);
+    const { working, unread } = sessionTabStatus(tab);
+    const status = working
+      ? <span className="session-tab-status" title={t("sessionTabWorking")} aria-label={t("sessionTabWorking")}><LoaderCircle className="spin" size={11} /></span>
+      : unread
+        ? <span className="session-tab-status" title={t("unreadMessages")} aria-label={t("unreadMessages")}><span className="session-tab-unread-dot" /></span>
+        : null;
     if (inMenu) {
       return (
         <div key={key} className={`session-tab-menu-item ${active ? "active" : ""}`}>
@@ -2789,6 +2807,7 @@ export default function App() {
             <span className="session-tab-project">{tab.projectName}</span>
             <span className="session-tab-title">{title}</span>
           </button>
+          {status}
           <button type="button" className="session-tab-close" title={t("closeSessionTab")} aria-label={`${t("closeSessionTab")}: ${title}`} onClick={(event) => { event.stopPropagation(); close(); }}>
             <X size={12} />
           </button>
@@ -2812,12 +2831,18 @@ export default function App() {
           <span className="session-tab-project">{tab.projectName}</span>
           <span className="session-tab-title">{title}</span>
         </button>
+        {status}
         <button type="button" className="session-tab-close" title={t("closeSessionTab")} aria-label={`${t("closeSessionTab")}: ${title}`} onClick={(event) => { event.stopPropagation(); close(); }}>
           <X size={12} />
         </button>
       </div>
     );
   };
+  const hiddenTabWorking = hiddenSessionTabs.some((tab) => sessionTabStatus(tab).working);
+  const hiddenTabUnread = hiddenSessionTabs.some((tab) => {
+    const status = sessionTabStatus(tab);
+    return !status.working && status.unread;
+  });
 
   return (
     <div
@@ -2996,7 +3021,8 @@ export default function App() {
                   aria-expanded={tabMenuOpen}
                   onClick={() => setTabMenuOpen((open) => !open)}
                 >
-                  <MoreHorizontal size={16} />
+                  {hiddenTabWorking ? <LoaderCircle className="spin" size={13} /> : <MoreHorizontal size={16} />}
+                  {!hiddenTabWorking && hiddenTabUnread && <span className="session-tab-unread-dot" />}
                   <span>{hiddenSessionTabs.length}</span>
                 </button>
                 {tabMenuOpen && (
