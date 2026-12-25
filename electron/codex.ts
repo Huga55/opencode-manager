@@ -197,8 +197,8 @@ export function codexUsageBreakdown(raw: unknown): ChatV2Usage | undefined {
   };
 }
 
-function mapItemToolState(status: string | undefined, fallback: "completed" | "failed" | "declined" = "completed"): "running" | "completed" | "error" | "pending" {
-  if (!status) return fallback === "completed" ? "completed" : "error";
+function mapItemToolState(status: string | undefined, fallback: "completed" | "failed" | "declined" | "running" = "completed"): "running" | "completed" | "error" | "pending" {
+  if (!status) return fallback === "completed" ? "completed" : fallback === "running" ? "running" : "error";
   if (status === "inProgress" || status === "in_progress" || status === "running" || status === "pending") return status === "pending" ? "pending" : "running";
   if (status === "completed") return "completed";
   if (status === "failed" || status === "declined" || status === "interrupted") return "error";
@@ -212,6 +212,86 @@ function subagentStatusFromTurn(status: string | undefined): ChatV2SubagentStatu
   return "running";
 }
 
+function isTerminalSubagentStatus(status: ChatV2SubagentStatus | undefined): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+function normalizeEnumKey(value: string): string {
+  return value.replace(/[_\-\s]+/g, "").toLowerCase();
+}
+
+/** Map Codex `CollabAgentStatus` / tool-call states onto the app's subagent states. */
+function collabAgentStatusFromRaw(raw: unknown): ChatV2SubagentStatus | undefined {
+  const status = str(raw) ?? str(asObj(raw)?.status);
+  if (!status) return undefined;
+  switch (normalizeEnumKey(status)) {
+    case "pendinginit":
+      return "waiting";
+    case "running":
+    case "inprogress":
+      return "running";
+    case "completed":
+      return "completed";
+    case "interrupted":
+    case "cancelled":
+    case "canceled":
+    case "shutdown":
+      return "cancelled";
+    case "errored":
+    case "failed":
+    case "notfound":
+      return "failed";
+    default:
+      return undefined;
+  }
+}
+
+function collabToolCallStatusFromRaw(raw: unknown): ChatV2SubagentStatus | undefined {
+  const status = str(raw);
+  if (!status) return undefined;
+  switch (normalizeEnumKey(status)) {
+    case "inprogress":
+      return "running";
+    case "completed":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "interrupted":
+      return "cancelled";
+    default:
+      return collabAgentStatusFromRaw(status);
+  }
+}
+
+function collabToolTitle(raw: string | undefined): string {
+  switch (raw ? normalizeEnumKey(raw) : "") {
+    case "spawnagent": return "spawn agent";
+    case "sendinput": return "send input";
+    case "resumeagent": return "resume agent";
+    case "wait": return "wait for agent";
+    case "closeagent": return "close agent";
+    case "sendmessage": return "send message";
+    case "followuptask": return "follow-up task";
+    case "interruptagent": return "interrupt agent";
+    case "listagents": return "list agents";
+    default: return raw ?? "subagent";
+  }
+}
+
+/** First meaningful line of a subagent prompt, used only as a compact card title. */
+function promptSummary(raw: string | undefined): string | undefined {
+  const line = raw?.split(/\r?\n/).map((entry) => entry.replace(/\s+/g, " ").trim()).find(Boolean);
+  if (!line) return undefined;
+  return line.length > 120 ? `${line.slice(0, 117)}…` : line;
+}
+
+function agentPathLabel(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const segments = trimmed.split(/[\\/]+/).filter(Boolean);
+  return segments.at(-1) ?? trimmed;
+}
+
 function messageTime(message: ChatV2Message): number {
   return message.createdAt ?? message.updatedAt ?? 0;
 }
@@ -223,6 +303,8 @@ export class CodexManager extends EventEmitter {
   private threads = new Map<string, CodexThreadState>();
   private threadServers = new Map<string, string>();
   private threadParents = new Map<string, string>();
+  private enrichingThreads = new Set<string>();
+  private enrichAttempts = new Map<string, number>();
   private pendingRequests = new Map<string, PendingRequest>();
   private cache?: ChatV2Cache;
   private cacheTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -535,7 +617,10 @@ export class CodexManager extends EventEmitter {
     const params = asObj(msg.params) ?? {};
     const streamKey = server.key;
     const threadId = str(params.threadId) ?? str(params.thread_id) ?? server.focusThreadId ?? "";
-    const state = threadId ? this.threads.get(this.threadKey(server.projectName, threadId)) : undefined;
+    let state = threadId ? this.threads.get(this.threadKey(server.projectName, threadId)) : undefined;
+    if (!state && threadId && this.findActiveRootThread(server, threadId)) {
+      state = this.stateForThreadEvent(server, threadId);
+    }
     if (!state) {
       this.log(`server request ${method} for unknown thread ${threadId || "(none)"}; declining`);
       if (method.includes("requestApproval")) this.respond(server, rpcId, { decision: "decline" });
@@ -1417,18 +1502,30 @@ export class CodexManager extends EventEmitter {
       if (state) {
         const title = str(params.name) ?? str(params.title) ?? str(asObj(params.thread)?.name);
         if (title) state.title = title;
-        state.updatedAt = this.now();
-        this.emitSession(state);
+        const at = this.now();
+        state.updatedAt = at;
+        if (state.parentThreadId) this.publishSubagentChange(state, at);
+        else this.emitSession(state);
       }
       return;
     }
     if (method === "thread/status/changed") {
       const threadId = str(params.threadId) ?? str(params.thread_id);
-      const state = threadId ? this.threads.get(this.threadKey(server.projectName, threadId)) : undefined;
-      if (state) {
-        const status = str(asObj(params.status)?.type) ?? str(params.status);
-        if (status === "active") state.status = "running";
-        else if (status === "idle" && !state.activeTurnId) state.status = state.lastTurn?.outcome === "failed" ? "failed" : state.lastTurn?.outcome === "cancelled" ? "cancelled" : state.messages.size ? "completed" : "idle";
+      if (!threadId) return;
+      let state = this.threads.get(this.threadKey(server.projectName, threadId));
+      if (!state) {
+        const parent = this.findActiveRootThread(server, threadId);
+        if (!parent) return;
+        state = this.stateForThreadEvent(server, threadId);
+      }
+      const status = str(asObj(params.status)?.type) ?? str(params.status);
+      if (status === "active") state.status = "running";
+      else if (status === "idle" && !state.activeTurnId) state.status = state.lastTurn?.outcome === "failed" ? "failed" : state.lastTurn?.outcome === "cancelled" ? "cancelled" : state.messages.size ? "completed" : "idle";
+      const at = this.now();
+      if (state.parentThreadId) {
+        const next: ChatV2SubagentStatus = state.status === "running" ? "running" : state.status === "completed" || state.status === "failed" || state.status === "cancelled" ? state.status : (state.subagentStatus ?? "running");
+        this.setSubagentStatus(state, next, at);
+      } else {
         this.emitSession(state);
       }
       return;
@@ -1503,7 +1600,7 @@ export class CodexManager extends EventEmitter {
   }
 
   private handleTokenUsage(server: CodexServer, threadId: string, params: Json): void {
-    const state = this.ensureThreadState(server.projectName, threadId, server.cwd);
+    const state = this.stateForThreadEvent(server, threadId);
     const tokenUsage = asObj(params.tokenUsage) ?? asObj(params.token_usage) ?? asObj(params);
     const totalRaw = asObj(tokenUsage?.total) ?? asObj(tokenUsage?.totalTokenUsage);
     const lastRaw = asObj(tokenUsage?.last) ?? asObj(tokenUsage?.lastTokenUsage);
@@ -1575,6 +1672,109 @@ export class CodexManager extends EventEmitter {
     this.emitSession(child, child.updatedAt, { notify: false });
   }
 
+  private findActiveRootThread(server: CodexServer, excludeThreadId: string): CodexThreadState | undefined {
+    const active = [...this.threads.values()].filter((state) =>
+      state.projectName === server.projectName
+      && !state.parentThreadId
+      && state.threadId !== excludeThreadId
+      && (state.status === "running" || state.status === "starting" || state.status === "waiting" || state.status === "needs-input" || Boolean(state.activeTurnId)));
+    if (server.focusThreadId) {
+      const focused = active.find((state) => state.threadId === server.focusThreadId);
+      if (focused) return focused;
+    }
+    return active.sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0))[0];
+  }
+
+  /**
+   * Resolve live event state. Current Codex app-server builds can stream a spawned child's
+   * turn/item events before sending `thread/started` (and some builds never announce the child),
+   * so an unknown thread that runs while a root thread is active is attached as its subagent.
+   */
+  private stateForThreadEvent(server: CodexServer, threadId: string): CodexThreadState {
+    const key = this.threadKey(server.projectName, threadId);
+    const existing = this.threads.get(key);
+    if (existing) return existing;
+    if (!server.threads.has(threadId)) {
+      const parent = this.findActiveRootThread(server, threadId);
+      if (parent) {
+        this.ensureThreadState(server.projectName, threadId, parent.cwd || server.cwd);
+        this.threadServers.set(key, server.key);
+        server.threads.add(threadId);
+        this.registerSubagentThread(server.projectName, parent.threadId, threadId, {
+          status: "running",
+          startedAt: this.now(),
+        });
+        this.maybeEnrichSubagent(server.projectName, threadId);
+        return this.threads.get(key)!;
+      }
+    }
+    return this.ensureThreadState(server.projectName, threadId, server.cwd);
+  }
+
+  private publishSubagentChange(child: CodexThreadState, at: number): void {
+    child.updatedAt = at;
+    this.emitSession(child, at, { notify: false });
+    let current = child.parentThreadId
+      ? this.threads.get(this.threadKey(child.projectName, child.parentThreadId))
+      : undefined;
+    const visited = new Set<string>();
+    while (current && !visited.has(current.threadId)) {
+      visited.add(current.threadId);
+      current.updatedAt = at;
+      this.emitSession(current, at, { notify: false });
+      current = current.parentThreadId
+        ? this.threads.get(this.threadKey(current.projectName, current.parentThreadId))
+        : undefined;
+    }
+  }
+
+  private setSubagentStatus(child: CodexThreadState, status: ChatV2SubagentStatus, at = this.now()): boolean {
+    const terminal = isTerminalSubagentStatus(status);
+    const changed = child.subagentStatus !== status
+      || (terminal && child.subagentCompletedAt === undefined)
+      || (!terminal && child.subagentCompletedAt !== undefined);
+    child.subagentStatus = status;
+    if (terminal) child.subagentCompletedAt ??= at;
+    else child.subagentCompletedAt = undefined;
+    if (changed) this.publishSubagentChange(child, at);
+    return changed;
+  }
+
+  private maybeEnrichSubagent(projectName: string, childThreadId: string): void {
+    const key = this.threadKey(projectName, childThreadId);
+    if (this.enrichingThreads.has(key)) return;
+    const attempts = this.enrichAttempts.get(key) ?? 0;
+    if (attempts >= 2) return;
+    const server = this.servers.get(projectName);
+    if (!server) return;
+    this.enrichAttempts.set(key, attempts + 1);
+    this.enrichingThreads.add(key);
+    void this.request(server, "thread/read", { threadId: childThreadId, includeTurns: false }, 15_000).then((result) => {
+      const raw = asObj(asObj(result)?.thread) ?? asObj(result);
+      if (!raw) return;
+      const child = this.threads.get(key);
+      if (!child) return;
+      const nickname = str(raw.agentNickname) ?? str(raw.agent_nickname);
+      const role = str(raw.agentRole) ?? str(raw.agent_role);
+      const agent = [nickname, role].filter(Boolean).join(" · ");
+      if (agent) child.subagentAgent = agent;
+      const title = str(raw.name) ?? str(raw.title) ?? str(raw.preview);
+      if (title && !child.title) child.title = title;
+      const parentId = str(raw.parentThreadId) ?? str(raw.parent_thread_id);
+      if (parentId && parentId !== child.threadId && parentId !== child.parentThreadId) {
+        this.registerSubagentThread(projectName, parentId, child.threadId, {
+          status: child.subagentStatus ?? "running",
+        });
+      } else {
+        this.publishSubagentChange(child, this.now());
+      }
+    }).catch((error) => {
+      this.log(`thread/read subagent ${childThreadId} failed: ${errorMessageOf(error)}`);
+    }).finally(() => {
+      this.enrichingThreads.delete(key);
+    });
+  }
+
   private registerSubagentThread(projectName: string, parentThreadId: string, childThreadId: string, info: { agent?: string; title?: string; description?: string; status?: ChatV2SubagentStatus; startedAt?: number }): void {
     if (!parentThreadId || !childThreadId || parentThreadId === childThreadId) return;
     const parent = this.threads.get(this.threadKey(projectName, parentThreadId));
@@ -1582,14 +1782,14 @@ export class CodexManager extends EventEmitter {
     this.threadParents.set(childThreadId, parentThreadId);
     child.parentThreadId = parentThreadId;
     if (info.agent) child.subagentAgent = info.agent;
-    if (info.description) child.subagentDescription = info.description;
+    if (info.description && !child.subagentDescription) child.subagentDescription = info.description;
     if (info.title && !child.title) child.title = info.title;
-    child.subagentStatus = info.status ?? child.subagentStatus ?? "running";
+    const nextStatus = info.status ?? child.subagentStatus ?? "running";
+    child.subagentStatus = nextStatus;
     if (info.startedAt !== undefined) child.subagentStartedAt = info.startedAt;
     else child.subagentStartedAt ??= this.now();
-    if (child.subagentStatus === "completed" || child.subagentStatus === "failed" || child.subagentStatus === "cancelled") {
-      child.subagentCompletedAt ??= this.now();
-    }
+    if (isTerminalSubagentStatus(nextStatus)) child.subagentCompletedAt ??= this.now();
+    else child.subagentCompletedAt = undefined;
     let root = parent;
     let rootId = parentThreadId;
     const visited = new Set<string>();
@@ -1605,18 +1805,11 @@ export class CodexManager extends EventEmitter {
       const fallback = parentTask.ledger.currentTaskId ? parentTask.ledger.tasks.get(parentTask.ledger.currentTaskId) : undefined;
       if (fallback && !fallback.closed) fallback.subagentIds.add(childThreadId);
     }
-    if (parent) {
-      parent.updatedAt = this.now();
-      this.emitSession(parent, parent.updatedAt, { notify: false });
-      if (root && root !== parent) {
-        root.updatedAt = this.now();
-        this.emitSession(root, root.updatedAt, { notify: false });
-      }
-    }
+    this.publishSubagentChange(child, this.now());
   }
 
   private handleTurnStarted(server: CodexServer, threadId: string, params: Json): void {
-    const state = this.ensureThreadState(server.projectName, threadId, server.cwd);
+    const state = this.stateForThreadEvent(server, threadId);
     const turn = asObj(params.turn) ?? params;
     const turnId = str(turn.id) ?? str(params.turnId) ?? `turn_${randomUUID()}`;
     const startedAt = timestampMs(turn.startedAt ?? turn.started_at) ?? this.now();
@@ -1641,11 +1834,12 @@ export class CodexManager extends EventEmitter {
         state.turns.set(turnId, { turnId, taskId: created.id, startedAt });
       }
     }
-    this.emitSession(state, startedAt);
+    if (state.parentThreadId) this.publishSubagentChange(state, startedAt);
+    else this.emitSession(state, startedAt);
   }
 
   private handleTurnCompleted(server: CodexServer, threadId: string, params: Json, forcedOutcome?: ChatV2TurnOutcome): void {
-    const state = this.ensureThreadState(server.projectName, threadId, server.cwd);
+    const state = this.stateForThreadEvent(server, threadId);
     const turn = asObj(params.turn) ?? params;
     const turnId = str(turn.id) ?? str(params.turnId) ?? state.activeTurnId ?? "";
     const rawStatus = str(turn.status) ?? str(params.status);
@@ -1697,11 +1891,10 @@ export class CodexManager extends EventEmitter {
   }
 
   private handleItemEvent(server: CodexServer, threadId: string, started: boolean, item: Json, params: Json): void {
-    const state = this.ensureThreadState(server.projectName, threadId, server.cwd);
+    const state = this.stateForThreadEvent(server, threadId);
     const itemId = str(item.id) ?? `item_${randomUUID()}`;
     const turnId = str(params.turnId) ?? str(params.turn_id) ?? state.activeTurnId;
     if (turnId) state.activeTurnId ??= turnId;
-    if (str(item.type) === "collabToolCall") this.registerCollabThread(state, item);
     if (started) {
       this.applyCodexItem(state, { ...item, id: itemId }, { started: true, turnId, createdAt: timestampMs(item.startedAtMs ?? item.started_at_ms) ?? this.now() });
     } else {
@@ -1713,24 +1906,119 @@ export class CodexManager extends EventEmitter {
     }
   }
 
-  private registerCollabThread(state: CodexThreadState, item: Json): void {
-    const newThreadId = str(item.newThreadId) ?? str(item.new_thread_id) ?? str(item.receiverThreadId) ?? str(item.receiver_thread_id);
-    if (!newThreadId || newThreadId === state.threadId) return;
-    const agent = str(item.agentNickname) ?? str(item.agent_nickname) ?? str(item.agentRole) ?? str(item.agent_role) ?? str(item.tool);
-    const description = str(item.prompt);
-    const status = subagentStatusFromTurn(str(item.agentStatus) ?? str(item.agent_status));
-    this.registerSubagentThread(state.projectName, state.threadId, newThreadId, {
-      ...(agent ? { agent } : {}),
-      ...(description ? { description } : {}),
+  private collabThreadIds(item: Json): string[] {
+    const ids = new Set<string>();
+    const add = (value: unknown) => {
+      const id = str(value);
+      if (id) ids.add(id);
+    };
+    add(item.newThreadId);
+    add(item.new_thread_id);
+    add(item.receiverThreadId);
+    add(item.receiver_thread_id);
+    add(item.agentThreadId);
+    add(item.agent_thread_id);
+    for (const key of ["receiverThreadIds", "receiver_thread_ids", "threadIds", "thread_ids"]) {
+      for (const value of arr(item[key])) add(value);
+    }
+    for (const key of ["agentsStates", "agents_states"]) {
+      const states = asObj(item[key]);
+      if (states) for (const id of Object.keys(states)) add(id);
+    }
+    for (const raw of arr(item.agents)) {
+      const agent = asObj(raw);
+      if (!agent) continue;
+      add(agent.threadId);
+      add(agent.thread_id);
+      add(agent.id);
+    }
+    return [...ids];
+  }
+
+  private collabAgentStates(item: Json): Map<string, ChatV2SubagentStatus> {
+    const states = new Map<string, ChatV2SubagentStatus>();
+    for (const key of ["agentsStates", "agents_states"]) {
+      const raw = asObj(item[key]);
+      if (!raw) continue;
+      for (const [threadId, value] of Object.entries(raw)) {
+        const status = collabAgentStatusFromRaw(value);
+        if (status) states.set(threadId, status);
+      }
+    }
+    return states;
+  }
+
+  private applyCollabThreads(state: CodexThreadState, item: Json, opts: { started: boolean; history?: boolean; createdAt?: number; completedAt?: number }): string[] {
+    const projectName = state.projectName;
+    const senderId = str(item.senderThreadId) ?? str(item.sender_thread_id) ?? state.threadId;
+    const parent = this.threads.get(this.threadKey(projectName, senderId)) ?? state;
+    const childIds = this.collabThreadIds(item);
+    const states = this.collabAgentStates(item);
+    const legacyStatus = collabAgentStatusFromRaw(item.agentStatus ?? item.agent_status);
+    const callStatus = opts.started ? "running" : collabToolCallStatusFromRaw(item.status ?? "completed") ?? "running";
+    const tool = normalizeEnumKey(str(item.tool) ?? "");
+    const agent = str(item.agentNickname) ?? str(item.agent_nickname) ?? str(item.agentRole) ?? str(item.agent_role);
+    const description = promptSummary(str(item.prompt) ?? str(item.message));
+    const startedAt = timestampMs(item.startedAtMs ?? item.started_at_ms) ?? opts.createdAt ?? this.now();
+    for (const childId of childIds) {
+      if (!childId || childId === parent.threadId || childId === state.threadId) continue;
+      const existing = this.threads.get(this.threadKey(projectName, childId));
+      let status = states.get(childId) ?? legacyStatus;
+      if (!status) {
+        if (tool === "spawnagent" || tool === "resumeagent") {
+          status = callStatus === "failed" ? "failed" : callStatus === "cancelled" ? "cancelled" : "running";
+        } else if (tool === "closeagent" || tool === "interruptagent") {
+          status = callStatus === "failed" ? "failed" : "cancelled";
+        } else if (callStatus === "failed") {
+          status = "failed";
+        } else {
+          status = existing?.subagentStatus ?? "running";
+        }
+      }
+      if (existing && isTerminalSubagentStatus(existing.subagentStatus) && status === "running"
+        && tool !== "resumeagent" && tool !== "followuptask" && tool !== "followup") {
+        status = existing.subagentStatus ?? status;
+      }
+      this.registerSubagentThread(projectName, parent.threadId, childId, {
+        ...(agent ? { agent } : {}),
+        ...(description && !existing?.subagentDescription ? { description } : {}),
+        status,
+        startedAt: existing?.subagentStartedAt ?? startedAt,
+      });
+      const child = this.threads.get(this.threadKey(projectName, childId));
+      if (child && child.subagentStatus !== status) this.setSubagentStatus(child, status, opts.completedAt ?? this.now());
+      if (!opts.history) this.maybeEnrichSubagent(projectName, childId);
+    }
+    return childIds;
+  }
+
+  private applySubAgentActivity(state: CodexThreadState, item: Json, opts: { history?: boolean; createdAt?: number; completedAt?: number }): void {
+    const childId = str(item.agentThreadId) ?? str(item.agent_thread_id);
+    if (!childId || childId === state.threadId) return;
+    const kind = normalizeEnumKey(str(item.kind) ?? "");
+    const at = opts.completedAt ?? opts.createdAt ?? this.now();
+    const existing = this.threads.get(this.threadKey(state.projectName, childId));
+    const status: ChatV2SubagentStatus = kind === "completed"
+      ? "completed"
+      : kind === "interrupted"
+        ? "cancelled"
+        : kind === "started"
+          ? "running"
+          : existing?.subagentStatus ?? "running";
+    const label = agentPathLabel(str(item.agentPath) ?? str(item.agent_path));
+    this.registerSubagentThread(state.projectName, state.threadId, childId, {
+      ...(label && !existing?.title ? { title: label } : {}),
       status,
-      startedAt: timestampMs(item.startedAtMs ?? item.started_at_ms) ?? this.now(),
+      startedAt: existing?.subagentStartedAt ?? at,
     });
+    const child = this.threads.get(this.threadKey(state.projectName, childId));
+    if (child && child.subagentStatus !== status) this.setSubagentStatus(child, status, at);
+    if (!opts.history) this.maybeEnrichSubagent(state.projectName, childId);
   }
 
   private handleItemDelta(server: CodexServer, threadId: string, method: string, itemId: string, delta: string, params: Json): void {
-    const state = this.ensureThreadState(server.projectName, threadId, server.cwd);
+    const state = this.stateForThreadEvent(server, threadId);
     const reasoning = method.toLowerCase().includes("reasoning");
-    const kind: ChatV2Part["kind"] = reasoning ? "reasoning" : "text";
     let message = state.messages.get(itemId);
     if (!message) {
       message = {
@@ -1746,6 +2034,11 @@ export class CodexManager extends EventEmitter {
     }
     const partId = `${itemId}:${reasoning ? "reasoning:0" : "text:0"}`;
     const existingPart = message.parts.find((part) => part.id === partId);
+    const kind: ChatV2Part["kind"] = reasoning
+      ? "reasoning"
+      : existingPart?.kind === "status"
+        ? "status"
+        : "text";
     const nextPart: ChatV2Part = {
       ...(existingPart ?? {}),
       id: partId,
@@ -1775,6 +2068,12 @@ export class CodexManager extends EventEmitter {
     const createdAt = opts.createdAt ?? timestampMs(item.startedAtMs ?? item.started_at_ms) ?? this.now();
     const completedAt = opts.completedAt ?? timestampMs(item.completedAtMs ?? item.completed_at_ms);
     const liveStarted = opts.started === true;
+    const typeKey = normalizeEnumKey(type);
+
+    if (typeKey === "subagentactivity") {
+      this.applySubAgentActivity(state, item, { history: opts.history, createdAt, completedAt });
+      return;
+    }
 
     if (type === "userMessage") {
       const text = contentTexts(item.content);
@@ -1836,6 +2135,9 @@ export class CodexManager extends EventEmitter {
 
     if (type === "agentMessage") {
       const text = str(item.text) ?? contentTexts(item.content);
+      const phase = normalizeEnumKey(str(item.phase) ?? "");
+      const commentary = phase === "commentary";
+      const partKind: ChatV2Part["kind"] = commentary ? "status" : "text";
       let message = state.messages.get(id);
       if (!message) {
         message = {
@@ -1849,16 +2151,18 @@ export class CodexManager extends EventEmitter {
         };
         this.emitMessage(state, message);
       }
-      if (text) {
-        const partId = `${id}:text:0`;
+      const partId = `${id}:text:0`;
+      const existingPart = message.parts.find((entry) => entry.id === partId);
+      const nextText = text || (commentary ? existingPart?.text ?? "" : "");
+      if (nextText || (commentary && !existingPart)) {
         const part: ChatV2Part = {
           id: partId,
           messageId: id,
           sessionId: state.threadId,
-          kind: "text",
-          text,
+          kind: commentary ? "status" : (existingPart?.kind ?? partKind),
+          text: nextText,
           status: liveStarted ? "streaming" : "completed",
-          createdAt: message.parts.find((entry) => entry.id === partId)?.createdAt ?? createdAt,
+          createdAt: existingPart?.createdAt ?? createdAt,
           updatedAt: completedAt ?? this.now(),
         };
         this.emitPart(state, message, part);
@@ -1978,24 +2282,51 @@ export class CodexManager extends EventEmitter {
       return;
     }
 
-    if (type === "mcpToolCall" || type === "dynamicToolCall" || type === "webSearch" || type === "collabToolCall" || type === "imageView") {
+    if (typeKey === "collabtoolcall") {
+      const childIds = this.applyCollabThreads(state, item, {
+        started: liveStarted,
+        history: opts.history,
+        createdAt,
+        completedAt,
+      });
+      const toolState = mapItemToolState(str(item.status), liveStarted ? "running" : "completed");
+      const label = collabToolTitle(str(item.tool));
+      const targets = childIds
+        .map((childId) => {
+          const child = this.threads.get(this.threadKey(state.projectName, childId));
+          return child?.subagentAgent ?? child?.title ?? childId.slice(0, 8);
+        })
+        .filter(Boolean);
+      const input = targets.length ? `${label}: ${targets.join(", ")}` : label;
+      toolMessage([{
+        id: `${id}:tool`,
+        messageId: id,
+        sessionId: state.threadId,
+        kind: "tool",
+        toolName: "subagent",
+        toolState,
+        status: str(item.status) ?? (liveStarted ? "inProgress" : "completed"),
+        input,
+        ...(toolState === "error" ? { error: str(item.error) ?? `${label} failed` } : {}),
+        metadata: { type: "collabToolCall", itemId: id, tool: str(item.tool), receiverThreadIds: childIds },
+        createdAt,
+        updatedAt: completedAt ?? this.now(),
+      }]);
+      return;
+    }
+
+    if (type === "mcpToolCall" || type === "dynamicToolCall" || type === "webSearch" || type === "imageView") {
       const status = str(item.status);
       const toolState = mapItemToolState(status, "completed");
-      const toolName = type === "collabToolCall"
-        ? "subagent"
-        : type === "mcpToolCall"
-          ? [str(item.server), str(item.tool)].filter(Boolean).join(".") || "mcp"
-          : type === "webSearch"
-            ? "webSearch"
-            : type === "imageView"
-              ? "imageView"
-              : str(item.name) ?? str(item.tool) ?? type;
-      const input = type === "collabToolCall"
-        ? str(item.prompt) ?? str(item.tool) ?? ""
-        : short(item.arguments ?? item.action ?? item.query ?? item.path ?? item.tool ?? item);
-      const output = type === "collabToolCall"
-        ? (str(item.agentStatus) ?? str(item.agent_status) ?? str(item.receiverThreadId) ?? "")
-        : short(item.result ?? item.output ?? item.aggregatedOutput ?? item.content);
+      const toolName = type === "mcpToolCall"
+        ? [str(item.server), str(item.tool)].filter(Boolean).join(".") || "mcp"
+        : type === "webSearch"
+          ? "webSearch"
+          : type === "imageView"
+            ? "imageView"
+            : str(item.name) ?? str(item.tool) ?? type;
+      const input = short(item.arguments ?? item.action ?? item.query ?? item.path ?? item.tool ?? item);
+      const output = short(item.result ?? item.output ?? item.aggregatedOutput ?? item.content);
       toolMessage([{
         id: `${id}:tool`,
         messageId: id,

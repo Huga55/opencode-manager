@@ -36,6 +36,27 @@ function startTurn(prompt, threadId, turnId, turnRequestId) {
   notify("item/started", { threadId, turnId, item: { id: "item_agent_1", type: "agentMessage", text: "", startedAtMs: now } });
   notify("item/agentMessage/delta", { threadId, turnId, itemId: "item_agent_1", delta: "Hello " });
   notify("item/agentMessage/delta", { threadId, turnId, itemId: "item_agent_1", delta: "world" });
+  if (prompt.includes("fanout")) {
+    const childStart = now;
+    // Current app-server: child events can arrive before any parent-side collab item or
+    // thread/started; collab items use receiverThreadIds/agentsStates rather than newThreadId.
+    notify("turn/started", { threadId: "thr_fanout_child", turn: { id: "fanout_child_turn", status: "inProgress", startedAt: childStart } });
+    notify("item/started", { threadId: "thr_fanout_child", turnId: "fanout_child_turn", item: { id: "fanout_child_msg", type: "agentMessage", text: "Working", startedAtMs: childStart } });
+    notify("item/started", { threadId, turnId, item: { id: "item_commentary_1", type: "agentMessage", text: "", phase: "commentary", startedAtMs: now } });
+    notify("item/agentMessage/delta", { threadId, turnId, itemId: "item_commentary_1", delta: "Delegating to workers" });
+    notify("item/completed", { threadId, turnId, item: { id: "item_commentary_1", type: "agentMessage", text: "Delegating to workers", phase: "commentary", completedAtMs: now } });
+    notify("item/started", { threadId, turnId, item: { id: "item_fanout_collab", type: "collabToolCall", tool: "spawnAgent", status: "inProgress", senderThreadId: threadId, receiverThreadIds: ["thr_fanout_child"], prompt: "Secret long instructions for the worker", agentsStates: { thr_fanout_child: { status: "running", message: null } }, startedAtMs: now } });
+    notify("item/started", { threadId, turnId, item: { id: "item_activity_1", type: "subAgentActivity", kind: "started", agentThreadId: "thr_fanout_child", agentPath: "/root/auditor", startedAtMs: now } });
+    notify("thread/tokenUsage/updated", { threadId, turnId, tokenUsage: { total: usage(1000, 400, 100, 20), last: usage(1000, 400, 100, 20), modelContextWindow: 200000 } });
+    notify("thread/tokenUsage/updated", { threadId: "thr_fanout_child", turnId: "fanout_child_turn", tokenUsage: { total: usage(500, 100, 40, 10), last: usage(500, 100, 40, 10), modelContextWindow: 200000 } });
+    notify("item/completed", { threadId, turnId, item: { id: "item_fanout_collab", type: "collabToolCall", tool: "spawnAgent", status: "completed", senderThreadId: threadId, receiverThreadIds: ["thr_fanout_child"], prompt: "Secret long instructions for the worker", agentsStates: { thr_fanout_child: { status: "completed", message: "done" } }, completedAtMs: now + 10 } });
+    notify("item/completed", { threadId: "thr_fanout_child", turnId: "fanout_child_turn", item: { id: "fanout_child_msg", type: "agentMessage", text: "Working done", completedAtMs: now + 10 } });
+    notify("turn/completed", { threadId: "thr_fanout_child", turn: { id: "fanout_child_turn", status: "completed", startedAt: childStart, completedAt: now + 10, durationMs: 10 } });
+    notify("item/completed", { threadId, turnId, item: { id: "item_agent_1", type: "agentMessage", text: "Fanout done", completedAtMs: now + 20 } });
+    notify("turn/completed", { threadId, turn: { id: turnId, status: "completed", startedAt: now - 1000, completedAt: now + 20, durationMs: 1020 } });
+    active = null;
+    return;
+  }
   notify("item/started", { threadId, turnId, item: { id: "item_collab_1", type: "collabToolCall", tool: "spawn_agent", newThreadId: "thr_child", prompt: "Inspect repo", agentNickname: "explorer", agentStatus: "inProgress", startedAtMs: now } });
   notify("thread/tokenUsage/updated", {
     threadId, turnId,
@@ -208,6 +229,46 @@ test("Codex app-server streams a turn, answers approvals and attributes child us
     assert.equal(manager.cachedSession(PROJECT, "thr_test")?.messages.length, snap.messages.length);
     const firstCount = events.filter((event) => event.type === "message-upsert" && event.message.role === "user").length;
     assert.equal(firstCount >= 1, true);
+  } finally {
+    await manager.shutdown();
+    await fake.cleanup();
+  }
+});
+
+test("Codex fanout subagents use receiverThreadIds/agentsStates and keep commentary collapsed", async () => {
+  const fake = await createFakeCodex();
+  const log: string[] = [];
+  const manager = new CodexManager({ executable: fake.executable, log: (line) => log.push(line) });
+  try {
+    const cwd = process.cwd();
+    await manager.ensureThread(PROJECT, cwd, undefined, "Codex fanout", undefined);
+    const completed = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out; log=${log.join(" | ")}`)), 10_000);
+      manager.on("event", (event: ChatV2Event) => {
+        if (event.type === "session" && event.sessionId === "thr_test" && event.state.status === "completed") {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+    await manager.prompt(PROJECT, cwd, "thr_test", "fanout work");
+    await completed;
+
+    const snap = await manager.getSnapshot(PROJECT, cwd, "thr_test");
+    const subagent = snap.state.subagents?.find((item) => item.sessionId === "thr_fanout_child");
+    assert.ok(subagent, "fanout child thread is registered as a subagent");
+    assert.equal(subagent.status, "completed");
+    assert.equal(subagent.title, "auditor");
+    assert.equal(snap.state.tasks?.at(-1)?.subagents.some((item) => item.sessionId === "thr_fanout_child"), true);
+
+    const commentary = snap.messages.find((message) => message.id === "item_commentary_1");
+    assert.equal(commentary?.parts[0]?.kind, "status", "commentary agent messages collapse into technical activity");
+    const serialized = JSON.stringify(snap.messages);
+    assert.equal(serialized.includes("Secret long instructions for the worker"), false, "raw subagent prompts are not poured into chat parts");
+
+    const child = manager.cachedSession(PROJECT, "thr_fanout_child");
+    assert.equal(child?.messages.some((message) => message.parts.some((part) => part.text === "Working done")), true);
+    assert.equal(manager.isSubagentThread(PROJECT, "thr_fanout_child"), true);
   } finally {
     await manager.shutdown();
     await fake.cleanup();
