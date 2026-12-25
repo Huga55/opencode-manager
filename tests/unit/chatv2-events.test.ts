@@ -550,6 +550,13 @@ test("background subagent child stays visible on the parent after the parent tur
     events.some((event) => event.type === "session" && event.sessionId === parent && event.state.subagents?.some((item) => item.sessionId === child && item.status === "completed")),
     "the parent session receives a state update when the child finishes",
   );
+  const childCompletedUpdates = events.filter((event): event is Extract<ChatV2Event, { type: "session" }> =>
+    event.type === "session" && event.sessionId === parent
+    && Boolean(event.state.subagents?.some((item) => item.sessionId === child && item.status === "completed")));
+  const childCompletedUpdate = childCompletedUpdates[childCompletedUpdates.length - 1];
+  assert.ok(childCompletedUpdate, "the parent session receives a state update when the child finishes");
+  assert.equal(childCompletedUpdate.notify, false,
+    "subagent completion refresh must not notify as parent completion");
   assert.ok(events.some((event) => event.type === "session" && event.sessionId === child), "child events stay scoped to the child session");
 });
 
@@ -658,6 +665,9 @@ test("background job events expose hidden waiting work on the parent session", (
   assert.equal(adapter.hasActiveBackgroundJobsForSession(PROJECT, SESSION), true);
   assert.ok(events.some((event) =>
     event.type === "session" && event.sessionId === SESSION && event.state.backgroundJobs?.[0]?.id === "job_shell"));
+  assert.ok(events.filter((event) => event.type === "session" && event.state.backgroundJobs?.length)
+    .every((event) => event.type === "session" && event.notify === false),
+  "background job refresh events must not trigger completion notifications");
 
   // Jobs owned by a child subagent are part of the parent's visible waiting work too.
   adapter.handleRaw(PROJECT, {

@@ -744,11 +744,13 @@ export default function App() {
       if (!event.subagent && event.type === "message-upsert" && event.message?.role === "user") {
         if (visible) markSessionRead(event.projectName, event.sessionId);
         else markSessionUnread(event.projectName, event.sessionId);
-      } else if (!event.subagent && (
-        (event.type === "session" && ["completed", "failed", "cancelled"].includes(event.state?.status ?? "")) ||
-        event.type === "question" ||
-        event.type === "permission"
-      )) {
+      } else if (!event.subagent && event.type === "session" && event.notify !== false
+        && ["completed", "failed", "cancelled"].includes(event.state?.status ?? "")
+        && !event.state?.subagents?.some((subagent: { status: string }) => subagent.status === "running" || subagent.status === "waiting")
+        && !event.state?.backgroundJobs?.some((job: { status: string }) => job.status === "running")) {
+        if (visible) markSessionRead(event.projectName, event.sessionId);
+        else markSessionUnread(event.projectName, event.sessionId);
+      } else if (!event.subagent && (event.type === "question" || event.type === "permission")) {
         if (visible) markSessionRead(event.projectName, event.sessionId);
         else markSessionUnread(event.projectName, event.sessionId);
       }

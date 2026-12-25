@@ -395,8 +395,14 @@ app.whenReady().then(async () => {
   });
   host.on("v2-event", (event: V2Event) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("opencode:v2:event", event);
-    // Desktop notification when a run finishes while the window is hidden or unfocused.
-    if (event.type === "session" && (event.state.status === "completed" || event.state.status === "failed" || event.state.status === "cancelled")) {
+    // Desktop notification only when the main chat turn finishes. Child subagent updates and
+    // parent state refreshes caused by a child/background job must not notify, and a parent
+    // that still has active subagents or background jobs is not finished yet.
+    if (event.type === "session" && event.notify !== false && !event.subagent
+      && (event.state.status === "completed" || event.state.status === "failed" || event.state.status === "cancelled")) {
+      const activeSubagents = event.state.subagents?.some((subagent) => subagent.status === "running" || subagent.status === "waiting");
+      const activeJobs = event.state.backgroundJobs?.some((job) => job.status === "running");
+      if (activeSubagents || activeJobs) return;
       if (!mainWindow?.isFocused() && Notification.isSupported()) {
         const body = event.state.status === "completed"
           ? "Response received"

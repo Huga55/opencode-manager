@@ -429,7 +429,7 @@ export class V2EventAdapter {
     let current: string | undefined = ownerSessionId;
     while (current && !visited.has(current)) {
       visited.add(current);
-      this.emit({ type: "session", projectName, sessionId: current, state: this.stateSnapshot(projectName, current) });
+      this.emit({ type: "session", projectName, sessionId: current, state: this.stateSnapshot(projectName, current), notify: false });
       const meta = this.subagents.get(this.sessionKey(projectName, current));
       current = meta?.parentSessionId;
     }
@@ -700,6 +700,8 @@ export class V2EventAdapter {
       projectName,
       sessionId: meta.parentSessionId,
       state: this.stateSnapshot(projectName, meta.parentSessionId),
+      // This is a child-state refresh for the parent UI, not a parent turn completion notification.
+      notify: false,
     });
   }
 

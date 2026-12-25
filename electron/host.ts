@@ -735,16 +735,20 @@ export class OpenCodeHost extends EventEmitter {
       case "snapshot":
         return;
       case "session": {
-        const status = v2RunStatusToSync(effectiveV2Status(event.state));
+        const derivedUpdate = event.notify === false;
+        let status = v2RunStatusToSync(effectiveV2Status(event.state));
+        if (derivedUpdate && status !== "running") status = "running";
+        const notify = !derivedUpdate && !event.subagent;
         const message = {
           ...base,
           status,
           sessionStatus: status,
+          ...(derivedUpdate ? { notify: false } : {}),
           ...(event.state.contextUsage ? { contextUsage: event.state.contextUsage } : {}),
           ...(event.state.subagents ? { subagents: event.state.subagents } : {}),
           ...(event.state.backgroundJobs ? { backgroundJobs: event.state.backgroundJobs } : {}),
         };
-        if (status === "running") server.publish(message);
+        if (status === "running" || !notify) server.publish(message);
         else server.publishNotification(message);
         if (status !== "running") void server.publishSnapshot();
         return;
@@ -797,8 +801,9 @@ export class OpenCodeHost extends EventEmitter {
    */
   private publishUnmappedNotificationEvent(event: V2Event): void {
     const server = this.syncServer;
-    if (!server) return;
+    if (!server || event.subagent) return;
     if (event.type === "session") {
+      if (event.notify === false) return;
       const terminal = event.state.status === "completed" || event.state.status === "failed" || event.state.status === "cancelled";
       if (!terminal) return;
       const status = v2RunStatusToSync(event.state.status);

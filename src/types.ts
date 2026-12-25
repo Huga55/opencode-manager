@@ -270,7 +270,7 @@ export type OpenCodeAuthInfo = {
 
 type ChatV2EventUnion =
   | { type: "snapshot"; projectName: string; sessionId: string; source?: "cache" | "server"; snapshot: ChatV2Snapshot }
-  | { type: "session"; projectName: string; sessionId: string; state: ChatV2SessionState }
+  | { type: "session"; projectName: string; sessionId: string; state: ChatV2SessionState; notify?: boolean }
   | { type: "message-upsert"; projectName: string; sessionId: string; message: ChatV2Message }
   | { type: "message-remove"; projectName: string; sessionId: string; messageId: string }
   | { type: "part-upsert"; projectName: string; sessionId: string; messageId: string; part: ChatV2Part }
