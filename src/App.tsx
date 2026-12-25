@@ -52,7 +52,7 @@ import { mergeSessionUpdatedAt, sortSessionsByActivity } from "./sessionOrder";
 import { directoryCacheEntriesForProject, directoryCacheEntry, directoryCacheKey } from "./directoryCache";
 import { findFileSearchMatches, stepFileSearchMatch } from "./fileSearch";
 import { sortFileEntries } from "./fileSort";
-import { V2ActivityBlock, V2BackgroundJobsCard, V2FeedMessage, V2SubagentCard } from "./chatV2View";
+import { V2ActivityBlock, V2BackgroundJobsCard, V2FeedMessage, V2SubagentList } from "./chatV2View";
 import type { MarkdownLocalMedia } from "./markdownParser";
 import { ModelPicker } from "./modelPicker";
 import {
@@ -3220,18 +3220,15 @@ export default function App() {
                 ))}
                 {hasRunningBackgroundJobs && <V2BackgroundJobsCard jobs={activeBackgroundJobs} language={language} />}
                 {v2SessionState?.subagents?.length ? (
-                  <div className="v2-subagents">
-                    {v2SessionState.subagents.map((subagent) => (
-                      <V2SubagentCard
-                        key={subagent.sessionId}
-                        subagent={subagent}
-                        snapshot={project ? v2Snapshots[`${project.name}::${subagent.sessionId}`] : undefined}
-                        language={language}
-                        renderMarkdown={renderMarkdown}
-                        onOpenMedia={openLocalMediaLink}
-                      />
-                    ))}
-                  </div>
+                  <V2SubagentList
+                    key={`${project.name}::${session?.id ?? ""}`}
+                    subagents={v2SessionState.subagents}
+                    projectName={project.name}
+                    snapshots={v2Snapshots}
+                    language={language}
+                    renderMarkdown={renderMarkdown}
+                    onOpenMedia={openLocalMediaLink}
+                  />
                 ) : null}
                 {sendingBubble && (
                   <article className="message user v2-message pending">

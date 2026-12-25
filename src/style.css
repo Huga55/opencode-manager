@@ -591,6 +591,14 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .v2-session-status.failed { color:#ffb1ac; border-color:#5a2a2a; background:#1a1212; }
 .v2-session-status.completed { color:#b8d6a2; }
 .v2-subagents { display:flex; flex-direction:column; gap:8px; margin-top:12px; }
+.v2-finished-subagents { border:1px solid #2a3038; border-radius:8px; background:#101419; overflow:hidden; }
+.v2-finished-subagents-toggle { display:flex; align-items:center; gap:8px; width:100%; padding:8px 10px; border:0; color:var(--subtle); background:transparent; font-size:12px; text-align:left; cursor:pointer; }
+.v2-finished-subagents-toggle:hover { background:#141a21; color:var(--text-soft); }
+.v2-finished-subagents-chevron { flex:0 0 auto; color:var(--meta); transition:transform .15s ease; }
+.v2-finished-subagents.open .v2-finished-subagents-chevron { transform:rotate(90deg); }
+.v2-finished-subagents-title { flex:0 0 auto; color:#c3cbd5; }
+.v2-finished-subagents-counts { min-width:0; margin-left:auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--meta); font-size:var(--fs-xs); }
+.v2-finished-subagents-body { display:flex; flex-direction:column; gap:8px; padding:0 8px 8px; border-top:1px solid #232831; padding-top:8px; }
 .v2-subagent { border:1px solid #2a3038; border-radius:8px; background:#101419; overflow:hidden; }
 .v2-subagent.running, .v2-subagent.waiting { border-color:#3e4b2b; }
 .v2-subagent.failed { border-color:#5a2d2d; }

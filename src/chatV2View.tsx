@@ -125,6 +125,63 @@ function subagentStatusLabel(language: Language, status: ChatV2Subagent["status"
   return status;
 }
 
+function finishedStatusLabel(language: Language, status: ChatV2Subagent["status"]): string {
+  if (status === "completed") return language === "ru" ? "завершено" : "completed";
+  if (status === "failed") return language === "ru" ? "с ошибкой" : "failed";
+  if (status === "cancelled") return language === "ru" ? "отменено" : "cancelled";
+  return subagentStatusLabel(language, status);
+}
+
+export function V2SubagentList({ subagents, projectName, snapshots, language, renderMarkdown = true, onOpenMedia }: {
+  subagents: ChatV2Subagent[];
+  projectName: string;
+  snapshots: Record<string, ChatV2Snapshot | undefined>;
+  language: Language;
+  renderMarkdown?: boolean;
+  onOpenMedia?: (media: MarkdownLocalMedia) => void;
+}) {
+  const active = subagents.filter((subagent) => subagent.status === "running" || subagent.status === "waiting");
+  const finished = subagents.filter((subagent) => subagent.status !== "running" && subagent.status !== "waiting");
+  const [finishedOpen, setFinishedOpen] = useState(false);
+  const counts = (["completed", "failed", "cancelled"] as const)
+    .map((status) => ({ status, count: finished.filter((subagent) => subagent.status === status).length }))
+    .filter(({ count }) => count > 0)
+    .map(({ status, count }) => `${count} ${finishedStatusLabel(language, status)}`)
+    .join(" · ");
+  const card = (subagent: ChatV2Subagent) => (
+    <V2SubagentCard
+      key={subagent.sessionId}
+      subagent={subagent}
+      snapshot={snapshots[`${projectName}::${subagent.sessionId}`]}
+      language={language}
+      renderMarkdown={renderMarkdown}
+      onOpenMedia={onOpenMedia}
+    />
+  );
+  return (
+    <div className="v2-subagents">
+      {active.map(card)}
+      {finished.length > 0 && (
+        <section className={`v2-finished-subagents ${finishedOpen ? "open" : ""}`}>
+          <button
+            type="button"
+            className="v2-finished-subagents-toggle"
+            aria-expanded={finishedOpen}
+            onClick={() => setFinishedOpen((open) => !open)}
+          >
+            <ChevronRight size={12} className="v2-finished-subagents-chevron" />
+            <span className="v2-finished-subagents-title">
+              {translate(language, "finishedSubagents", { count: finished.length })}
+            </span>
+            {counts && <span className="v2-finished-subagents-counts">{counts}</span>}
+          </button>
+          {finishedOpen && <div className="v2-finished-subagents-body">{finished.map(card)}</div>}
+        </section>
+      )}
+    </div>
+  );
+}
+
 function backgroundJobKindLabel(language: Language, kind: string): string {
   if (language === "ru") {
     switch (kind) {
@@ -216,8 +273,8 @@ export function V2SubagentCard({ subagent, snapshot, language, renderMarkdown = 
   return (
     <details
       className={`v2-subagent ${subagent.status}`}
-      open={expanded}
-      onToggle={(event) => setExpanded(event.currentTarget.open)}
+      open={running || expanded}
+      onToggle={(event) => { if (!running) setExpanded(event.currentTarget.open); }}
     >
       <summary className="v2-subagent-summary">
         {running && <LoaderCircle className="spin" size={12} />}
