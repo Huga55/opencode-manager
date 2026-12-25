@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import {
   ArrowDown,
@@ -43,7 +43,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AppLogLine, AppState, ChatV2Snapshot, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, OpenCodeAuthInfo, Project, Session, TerminalOutput, V2RuntimeStatus } from "./types";
+import type { AppLogLine, AppState, ChatV2Snapshot, ChatV2TaskUsage, DroppedFile, EnvironmentCheck, FileEntry, ImportedFile, OpenCodeAuthInfo, Project, Session, TerminalOutput, V2RuntimeStatus } from "./types";
+import { hasUsage } from "./usage";
 import type { SyncStatus } from "./types";
 import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
 import { applyV2Event, contextUsageLevel, mergeV2Snapshot, sessionWeight, v2Key as chatV2Key } from "./chatV2Store";
@@ -52,7 +53,7 @@ import { mergeSessionUpdatedAt, sortSessionsByActivity } from "./sessionOrder";
 import { directoryCacheEntriesForProject, directoryCacheEntry, directoryCacheKey } from "./directoryCache";
 import { findFileSearchMatches, stepFileSearchMatch } from "./fileSearch";
 import { sortFileEntries } from "./fileSort";
-import { V2ActivityBlock, V2BackgroundJobsCard, V2FeedMessage, V2SubagentList } from "./chatV2View";
+import { V2ActivityBlock, V2BackgroundJobsCard, V2FeedMessage, V2SessionUsageBadge, V2SubagentList, V2TaskUsageSummary } from "./chatV2View";
 import type { MarkdownLocalMedia } from "./markdownParser";
 import { ModelPicker } from "./modelPicker";
 import {
@@ -391,6 +392,29 @@ export default function App() {
     ? sendingDraft.text
     : null;
   const v2Sections = useMemo(() => buildV2Sections(v2Snapshot?.messages ?? [], language), [v2Snapshot?.messages, language]);
+  const v2TaskFooters = useMemo(() => {
+    const footers = new Map<string, ChatV2TaskUsage>();
+    const tasks = (v2SessionState?.tasks ?? []).filter((task) => hasUsage(task.total));
+    if (!tasks.length) return footers;
+    const taskByUserMessage = new Map(tasks.map((task) => [task.id, task]));
+    let pendingTask: ChatV2TaskUsage | undefined;
+    let lastItemKey: string | undefined;
+    for (const section of v2Sections) {
+      for (const item of section.items) {
+        const itemKey = `${section.key}::${item.key}`;
+        if (item.kind === "message" && item.message.role === "user") {
+          const nextTask = taskByUserMessage.get(item.message.id);
+          if (pendingTask && lastItemKey) footers.set(lastItemKey, pendingTask);
+          pendingTask = nextTask;
+          lastItemKey = undefined;
+          continue;
+        }
+        if (pendingTask) lastItemKey = itemKey;
+      }
+    }
+    if (pendingTask && lastItemKey) footers.set(lastItemKey, pendingTask);
+    return footers;
+  }, [v2Sections, v2SessionState?.tasks]);
   const v2HasErrorPart = useMemo(() => (v2Snapshot?.messages ?? []).some((message) => message.parts.some((part) => part.kind === "error")), [v2Snapshot?.messages]);
   const sessionWeightInfo = useMemo(() => sessionWeight(v2Snapshot?.messages ?? []), [v2Snapshot?.messages]);
   const contextUsage = v2SessionState?.contextUsage;
@@ -3056,6 +3080,7 @@ export default function App() {
                 {t("contextBadge", { percent: contextPercent })}
               </span>
             )}
+            <V2SessionUsageBadge usage={v2SessionState?.usage} language={language} />
           </div>
           <div className="view-switch">
             <button className={view === "chat" ? "selected" : ""} onClick={() => setView("chat")}><MessageSquareText size={14} /> {t("chat")}</button>
@@ -3197,8 +3222,9 @@ export default function App() {
                 {v2Sections.map((section) => (
                   <section key={section.key} className="v2-day">
                     {section.label && <div className="v2-day-label">{section.label}</div>}
-                    {section.items.map((item) => (
-                      item.kind === "activity" ? (
+                    {section.items.map((item) => {
+                      const footer = v2TaskFooters.get(`${section.key}::${item.key}`);
+                      const rendered = item.kind === "activity" ? (
                         <div key={item.key} className="v2-activity-standalone">
                           <V2ActivityBlock
                             activity={item}
@@ -3216,8 +3242,15 @@ export default function App() {
                           onOpenMedia={openLocalMediaLink}
                           sending={v2SessionState?.status === "starting" && item.message.role === "user" && item.message.status === "pending"}
                         />
-                      )
-                    ))}
+                      );
+                      if (!footer) return rendered;
+                      return (
+                        <Fragment key={`${section.key}::${item.key}::task`}>
+                          {rendered}
+                          <V2TaskUsageSummary task={footer} language={language} />
+                        </Fragment>
+                      );
+                    })}
                   </section>
                 ))}
                 {hasRunningBackgroundJobs && <V2BackgroundJobsCard jobs={activeBackgroundJobs} language={language} />}

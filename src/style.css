@@ -227,7 +227,7 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .session-tab-menu .session-tab-menu-main { flex: 1; min-width: 0; }
 .session-tab-menu .session-tab-close { width: 28px; border-radius: 0 6px 6px 0; }
 .work-toolbar { min-height: 48px; display: flex; align-items: center; justify-content: space-between; padding: 0 18px; border-bottom: 1px solid var(--line); }
-.toolbar-context { min-width: 0; display: flex; align-items: center; gap: 8px; overflow: hidden; color: var(--muted); font-size: var(--fs-sm); white-space: nowrap; }
+.toolbar-context { min-width: 0; display: flex; align-items: center; gap: 8px; overflow: visible; color: var(--muted); font-size: var(--fs-sm); white-space: nowrap; }
 .toolbar-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-weight { flex: 0 0 auto; display: inline-flex; align-items: center; padding: 4px 7px; border: 1px solid #30353d; border-radius: 6px; color: var(--subtle); background: #15181d; font-family: var(--mono); font-size: var(--fs-micro); letter-spacing: .2px; white-space: nowrap; cursor: help; }
 .session-weight.warn { color: #ffe2a0; border-color: #7a6329; background: #3d3115; }
@@ -779,3 +779,29 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .keep-alive-link svg { flex: 0 0 auto; color: #9ea887; }
 .keep-alive-link .keep-alive-count { margin-left: auto; min-width: 18px; padding: 1px 5px; border-radius: 9px; color: var(--meta); background: #1a1d22; font-family: var(--mono); font-size: var(--fs-micro); text-align: center; }
 .keep-alive-link .keep-alive-count.active { color: #dce8c0; background: #2c3822; }
+
+/* Token/cost usage: session badge in the toolbar and per-task footer under answers. */
+.session-usage { position: relative; flex: 0 0 auto; font-family: var(--mono); font-size: var(--fs-micro); }
+.session-usage > summary { list-style: none; }
+.session-usage > summary::-webkit-details-marker { display: none; }
+.session-usage-badge { display: inline-flex; align-items: center; gap: 5px; padding: 4px 7px; border: 1px solid #31412c; border-radius: 6px; color: #c9d8b8; background: #151c14; letter-spacing: .2px; white-space: nowrap; cursor: pointer; user-select: none; }
+.session-usage-badge:hover { border-color: #4d6645; }
+.session-usage-cost { color: #8fd18a; }
+.session-usage-popover { position: absolute; top: calc(100% + 6px); left: 0; z-index: 60; min-width: 280px; max-width: 360px; padding: 10px 12px; background: #11151a; border: 1px solid #2d3640; border-radius: 9px; box-shadow: 0 12px 30px #0008; color: #cbd2da; font-family: inherit; font-size: 11px; line-height: 1.45; }
+.session-usage-heading { margin-bottom: 6px; font-weight: 600; color: #e3e5e9; }
+.v2-usage-row { padding: 3px 0; }
+.v2-usage-row.nested { margin-left: 14px; padding-left: 8px; border-left: 1px solid #2a3340; }
+.v2-usage-row.emphasis { margin-top: 4px; padding-top: 6px; border-top: 1px solid #2a3038; font-weight: 600; }
+.v2-usage-row-main { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; }
+.v2-usage-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #aeb8c4; }
+.v2-usage-value { flex: 0 0 auto; color: #d8e8c8; font-variant-numeric: tabular-nums; }
+.v2-usage-breakdown { margin-top: 1px; color: var(--meta, #7d8792); font-size: 10px; font-variant-numeric: tabular-nums; }
+.v2-task-usage { margin: 2px 4px 12px 46px; font-size: 12px; color: var(--meta, #8b949e); }
+.v2-task-usage-summary { display: inline-flex; align-items: center; gap: 5px; list-style: none; cursor: pointer; color: var(--meta, #8b949e); font-variant-numeric: tabular-nums; user-select: none; }
+.v2-task-usage-summary::-webkit-details-marker { display: none; }
+.v2-task-usage-summary:hover { color: #c3cbd5; }
+.v2-task-usage-chevron { transition: transform .15s ease; }
+.v2-task-usage[open] > .v2-task-usage-summary .v2-task-usage-chevron { transform: rotate(90deg); }
+.v2-task-usage-label { color: #8b949e; }
+.v2-task-usage-total { color: #b9caa8; }
+.v2-task-usage-body { margin-top: 6px; padding: 8px 10px; max-width: 560px; border: 1px solid #252d36; border-radius: 8px; background: #11151a; }

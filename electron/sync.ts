@@ -8,6 +8,7 @@ import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import { generate } from "selfsigned";
 import { parseByteRange, resolveProjectMedia, type MediaPreviewFactory } from "./media";
+import type { ChatV2Usage, ChatV2SessionUsage, ChatV2TaskUsage } from "../src/types";
 
 const PORT = 47621;
 const PAIRING_TTL_MS = 60_000;
@@ -94,6 +95,8 @@ export type SyncSubagent = {
   startedAt?: number;
   updatedAt?: number;
   completedAt?: number;
+  /** Direct token/cost usage of this child session. */
+  usage?: ChatV2Usage;
 };
 
 export type SyncBackgroundJob = {
@@ -143,6 +146,10 @@ export type SyncSnapshot = {
       lastTurn?: SyncLastTurn;
       /** Context-window occupancy probe for the current session. */
       contextUsage?: SyncContextUsage;
+      /** Token/cost totals for the session (including all descendant subagents). */
+      usage?: ChatV2SessionUsage;
+      /** Per-user-task usage with orchestrator and subagent breakdown. */
+      tasks?: ChatV2TaskUsage[];
       /** Background child sessions owned by this session, including who is working. */
       subagents?: SyncSubagent[];
       /** Background jobs keeping this session in hidden waiting state. */

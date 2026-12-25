@@ -12,9 +12,13 @@ import type {
   ChatV2QuestionRequest,
   ChatV2RunStatus,
   ChatV2SessionState,
+  ChatV2SessionUsage,
   ChatV2Snapshot,
   ChatV2SubagentStatus,
+  ChatV2TaskUsage,
+  ChatV2Usage,
 } from "../src/types";
+import { parseOpenCodeUsage } from "../src/usage";
 import {
   RESTORED_CONTEXT_MARKER,
   V2EventAdapter,
@@ -210,6 +214,8 @@ type ServerHandle = {
   httpBridge?: SandboxBridge;
   /** False after the server reports that the optional context usage endpoint is absent. */
   contextUsageSupported?: boolean;
+  /** True once the server emitted `session.usage.updated` (cumulative usage events supported). */
+  usageEventsSupported?: boolean;
 };
 
 type ApiResult = { res: Response; bodyText: string; json: unknown };
@@ -314,6 +320,13 @@ export class ChatV2Manager extends EventEmitter {
   private historyPaging = new Map<string, HistoryPagingState>();
   /** Deduplicate background context-usage refresh probes per server/session. */
   private contextUsageRefreshes = new Map<string, Promise<void>>();
+  /** Deduplicate Session.Info usage refresh probes (fallback for servers without usage events). */
+  private usageRefreshes = new Map<string, Promise<void>>();
+  /** Debounced usage/task cache persistence per `<project>::<session>`. */
+  private usageSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private usageLocations = new Map<string, { projectName: string; mode: "local" | "sandbox"; sessionId: string }>();
+  private usagePersistedSignatures = new Map<string, string>();
+  private cachedUsagePromises = new Map<string, Promise<{ usage?: ChatV2SessionUsage; tasks?: ChatV2TaskUsage[] } | undefined>>();
   /** Consecutive authoritative empty lists, so one transient empty response cannot hide a card. */
   private emptyFormStreak = new Map<string, number>();
   private emptyPermissionStreak = new Map<string, number>();
@@ -335,6 +348,7 @@ export class ChatV2Manager extends EventEmitter {
     this.adapter = new V2EventAdapter({
       emit: (event) => {
         this.emit("event", event);
+        this.scheduleUsageCacheSave(event);
         if (event.type === "question" || event.type === "permission") {
           this.watchPendingInteractions(event.projectName, event.sessionId);
         }
@@ -1453,6 +1467,9 @@ export class ChatV2Manager extends EventEmitter {
     for (const mapKey of [...this.contextUsageRefreshes.keys()]) {
       if (mapKey.startsWith(`${key}::`)) this.contextUsageRefreshes.delete(mapKey);
     }
+    for (const mapKey of [...this.usageRefreshes.keys()]) {
+      if (mapKey.startsWith(`${key}::`)) this.usageRefreshes.delete(mapKey);
+    }
     this.emptyFormStreak.clear();
     this.emptyPermissionStreak.clear();
     for (const timer of this.interactionRechecks.values()) clearTimeout(timer);
@@ -1755,6 +1772,7 @@ export class ChatV2Manager extends EventEmitter {
     }
 
     this.adapter.handleRaw(projectNameHint, obj);
+    if (type === "session.usage.updated") server.usageEventsSupported = true;
     // Remember child sessions on the server handle as soon as they are created, so reconnect
     // resync and idle-work checks treat them as first-class sessions without waiting for a
     // parent snapshot.
@@ -1783,6 +1801,14 @@ export class ChatV2Manager extends EventEmitter {
       || type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted"
       || type === "session.compaction.ended" || type === "session.compaction.failed")) {
       this.refreshContextUsage(server, projectNameHint, eventSessionId);
+    }
+    if (eventSessionId && (
+      type === "session.usage.recorded"
+      || type === "session.compaction.ended" || type === "session.compaction.failed"
+      || type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted"
+      || (!server.usageEventsSupported && type === "session.step.ended")
+    )) {
+      this.refreshSessionUsage(server, projectNameHint, eventSessionId);
     }
     const metadataChildId = str(asObj(payload.metadata)?.sessionID);
     if (metadataChildId && this.adapter.isSubagentSession(projectNameHint, metadataChildId)) {
@@ -2110,6 +2136,26 @@ export class ChatV2Manager extends EventEmitter {
     }
   }
 
+  /** All descendant subagent sessions (recursive) so nested child usage is included in totals. */
+  private async fetchDescendantSessions(server: ServerHandle, sessionId: string): Promise<Json[]> {
+    const result: Json[] = [];
+    const seen = new Set<string>([sessionId]);
+    const queue: Array<{ id: string; depth: number }> = [{ id: sessionId, depth: 0 }];
+    while (queue.length) {
+      const item = queue.shift()!;
+      if (item.depth >= 8) continue;
+      const children = await this.fetchChildSessions(server, item.id);
+      for (const child of children) {
+        const childId = str(child.id);
+        if (!childId || seen.has(childId)) continue;
+        seen.add(childId);
+        result.push(child);
+        queue.push({ id: childId, depth: item.depth + 1 });
+      }
+    }
+    return result;
+  }
+
   /** Session id → server `time.updated`, used to detect changes made while SSE was down. */
   private async fetchSessionList(server: ServerHandle): Promise<Map<string, number> | null> {
     try {
@@ -2190,6 +2236,43 @@ export class ChatV2Manager extends EventEmitter {
     this.contextUsageRefreshes.set(key, task);
   }
 
+  /** Read cumulative `Session.Info` usage (fallback when SSE usage events are unavailable). */
+  private async fetchSessionUsage(server: ServerHandle, sessionId: string): Promise<ChatV2Usage | undefined> {
+    try {
+      const { res, json } = await this.apiFetch(
+        server,
+        `${server.url}/api/session/${encodeURIComponent(sessionId)}`,
+        { method: "GET", headers: this.authHeaders(server) },
+        10000,
+      );
+      if (!res.ok) return undefined;
+      const info = asObj(asObj(json)?.data);
+      if (!info) return undefined;
+      return parseOpenCodeUsage(info.tokens, num(info.cost));
+    } catch (error) {
+      this.log(`usage probe failed sessionId=${sessionId}: ${this.errMsg(error)}`);
+      return undefined;
+    }
+  }
+
+  /** Refresh cumulative usage after a terminal/compaction/recorded event without blocking SSE. */
+  private refreshSessionUsage(server: ServerHandle, projectName: string, sessionId: string): void {
+    const key = `${server.key}::${sessionId}`;
+    if (this.usageRefreshes.has(key)) return;
+    const task = this.fetchSessionUsage(server, sessionId)
+      .then((usage) => {
+        if (!usage || this.servers.get(server.key) !== server) return;
+        this.adapter.noteSessionUsage(projectName, sessionId, usage, { emit: true });
+      })
+      .catch((error) => {
+        this.log(`usage refresh failed sessionId=${sessionId}: ${this.errMsg(error)}`);
+      })
+      .finally(() => {
+        if (this.usageRefreshes.get(key) === task) this.usageRefreshes.delete(key);
+      });
+    this.usageRefreshes.set(key, task);
+  }
+
   /** `/api/session/active` is the only authoritative in-flight signal OpenCode exposes. */
   private async fetchActiveSessions(server: ServerHandle): Promise<Set<string> | null> {
     try {
@@ -2229,6 +2312,89 @@ export class ChatV2Manager extends EventEmitter {
     const messages = this.adapter.sessionMessages(sessionId);
     if (!messages.length) return undefined;
     return { messages, state: this.adapter.stateSnapshot(projectName, sessionId) };
+  }
+
+  /**
+   * Usage/task summary from memory or the local cache, without starting OpenCode. Used by mobile
+   * sync for sessions whose history has not been opened on the desktop since restart.
+   */
+  async cachedUsageSummary(
+    projectName: string,
+    mode: "local" | "sandbox",
+    sessionId: string,
+  ): Promise<{ usage?: ChatV2SessionUsage; tasks?: ChatV2TaskUsage[] } | undefined> {
+    const inMemory = this.adapter.stateSnapshot(projectName, sessionId);
+    if (inMemory.usage || inMemory.tasks?.length) {
+      return { ...(inMemory.usage ? { usage: inMemory.usage } : {}), ...(inMemory.tasks?.length ? { tasks: inMemory.tasks } : {}) };
+    }
+    if (!this.cache) return undefined;
+    const key = `${mode}::${projectName}::${sessionId}`;
+    const pending = this.cachedUsagePromises.get(key);
+    if (pending) return pending;
+    const task = (async () => {
+      const entry = await this.cache?.load(chatV2CacheKey(projectName, mode, sessionId)).catch(() => undefined);
+      if (!entry || (!entry.usage && !entry.tasks?.length)) return undefined;
+      this.adapter.seedUsageFromCache(projectName, sessionId, entry.usage, entry.tasks);
+      const state = this.adapter.stateSnapshot(projectName, sessionId);
+      if (!state.usage && !state.tasks?.length) return undefined;
+      return { ...(state.usage ? { usage: state.usage } : {}), ...(state.tasks?.length ? { tasks: state.tasks } : {}) };
+    })();
+    this.cachedUsagePromises.set(key, task);
+    return task;
+  }
+
+  private scheduleUsageCacheSave(event: ChatV2Event): void {
+    if (!this.cache || event.type !== "session") return;
+    if (!event.state.usage && !event.state.tasks?.length) return;
+    if (this.adapter.isSubagentSession(event.projectName, event.sessionId)) return;
+    const locationKey = `${event.projectName}::${event.sessionId}`;
+    const location = this.usageLocations.get(locationKey);
+    if (!location) return;
+    const signature = JSON.stringify([event.state.usage, event.state.tasks]);
+    if (this.usagePersistedSignatures.get(locationKey) === signature) return;
+    const existing = this.usageSaveTimers.get(locationKey);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.usageSaveTimers.delete(locationKey);
+      void this.persistUsageCache(location);
+    }, 500);
+    timer.unref?.();
+    this.usageSaveTimers.set(locationKey, timer);
+  }
+
+  /** Persist the latest usage/tasks into the existing cache entry without dropping history. */
+  private async persistUsageCache(location: { projectName: string; mode: "local" | "sandbox"; sessionId: string }): Promise<void> {
+    if (!this.cache) return;
+    const { projectName, mode, sessionId } = location;
+    const state = this.adapter.stateSnapshot(projectName, sessionId);
+    if (!state.usage && !state.tasks?.length) return;
+    const key = chatV2CacheKey(projectName, mode, sessionId);
+    const existing = await this.cache.load(key).catch(() => undefined);
+    const messages = existing?.messages ?? this.adapter.sessionMessages(sessionId);
+    const locationKey = `${projectName}::${sessionId}`;
+    const signature = JSON.stringify([state.usage, state.tasks]);
+    if (this.usagePersistedSignatures.get(locationKey) === signature && existing?.savedAt) return;
+    try {
+      await this.cache.save({
+        projectName,
+        mode,
+        sessionId,
+        sessionUpdatedAt: existing?.sessionUpdatedAt ?? state.updatedAt,
+        title: existing?.title ?? state.title,
+        model: existing?.model ?? state.model,
+        messageCount: messages.length,
+        lastMessageId: messages.at(-1)?.id,
+        messages,
+        ...(existing?.historyComplete === false ? { historyComplete: false } : {}),
+        ...(existing?.preserveLocal ? { preserveLocal: true } : {}),
+        ...(existing?.transcript ? { transcript: existing.transcript } : {}),
+        ...(state.usage ? { usage: state.usage } : {}),
+        ...(state.tasks?.length ? { tasks: state.tasks } : {}),
+      });
+      this.usagePersistedSignatures.set(locationKey, signature);
+    } catch (error) {
+      this.log(`usage cache write failed sessionId=${sessionId}: ${this.errMsg(error)}`);
+    }
   }
 
   /** True when the OpenCode session id belongs to a subagent child session. */
@@ -2291,14 +2457,19 @@ export class ChatV2Manager extends EventEmitter {
   private async getSnapshotInner(projectName: string, cwd: string, sandboxExe: string | null, sessionId: string): Promise<ChatV2Snapshot> {
     const mode = sandboxExe ? "sandbox" : "local";
     const cacheKey = chatV2CacheKey(projectName, mode, sessionId);
+    this.usageLocations.set(`${projectName}::${sessionId}`, { projectName, mode, sessionId });
 
     // Cache-first display: show the locally cached history immediately (marked `stale`), then
     // replace it with the authoritative OpenCode snapshot below. Never wait for the server/VM to
     // start when a valid cache exists.
     if (this.cache) {
       const cached = await this.cache.load(cacheKey);
+      if (cached && (cached.usage || cached.tasks?.length)) {
+        this.adapter.seedUsageFromCache(projectName, sessionId, cached.usage, cached.tasks);
+      }
       if (cached?.messages.length) {
         this.log(`snapshot cache hit mode=${mode} sessionId=${sessionId} messages=${cached.messages.length} ageMs=${Date.now() - cached.savedAt}`);
+        const cachedUsage = this.adapter.stateSnapshot(projectName, sessionId);
         this.emit("event", {
           type: "snapshot",
           projectName,
@@ -2316,6 +2487,8 @@ export class ChatV2Manager extends EventEmitter {
               title: cached.title,
               updatedAt: cached.sessionUpdatedAt,
               ...(cached.model ? { model: cached.model } : {}),
+              ...(cachedUsage.usage ? { usage: cachedUsage.usage } : {}),
+              ...(cachedUsage.tasks?.length ? { tasks: cachedUsage.tasks } : {}),
               pendingPermissions: [],
               pendingQuestions: [],
             },
@@ -2469,7 +2642,7 @@ export class ChatV2Manager extends EventEmitter {
     // so an old completed session can keep busy > idle forever.
     const [active, childSessions, backgroundJobs] = await Promise.all([
       this.fetchActiveSessions(server),
-      this.fetchChildSessions(server, sessionId),
+      this.fetchDescendantSessions(server, sessionId),
       this.fetchBackgroundJobs(server, sessionId),
     ]);
     const now = Date.now();
@@ -2481,6 +2654,7 @@ export class ChatV2Manager extends EventEmitter {
       const outcome = str(child.outcome);
       const existingStatus = this.adapter.state(projectName, childId).status;
       const childUpdatedAt = num(childTime?.updated) ?? num(childTime?.created) ?? 0;
+      const childUsage = parseOpenCodeUsage(child.tokens, num(child.cost));
       // OpenCode's active list is authoritative; a recent child may not be listed yet for a few
       // seconds right after creation. Do not keep an old "running" status alive after a container
       // restart, or the UI shows a permanently spinning subagent.
@@ -2509,6 +2683,7 @@ export class ChatV2Manager extends EventEmitter {
         ...(num(childTime?.created) !== undefined ? { startedAt: num(childTime?.created) } : {}),
         ...(num(childTime?.updated) !== undefined ? { updatedAt: num(childTime?.updated) } : {}),
         ...(num(childTime?.idle) !== undefined ? { completedAt: num(childTime?.idle) } : {}),
+        ...(childUsage ? { usage: childUsage } : {}),
       }, false);
       // Let reconnect/mark-stale logic include active background children as well.
       server.sessions.add(childId);
@@ -2558,6 +2733,10 @@ export class ChatV2Manager extends EventEmitter {
     // live stream. Only a complete history replaces the timeline authoritatively.
     const historyAuthoritative = historyOk && historyComplete && !loadedOlder;
     const reconciled = this.adapter.seedSnapshot(projectName, sessionId, displayMessages, !historyAuthoritative);
+    this.adapter.seedUsageSnapshot(projectName, sessionId, {
+      infoUsage: parseOpenCodeUsage(asObj(sessionInfo?.tokens), num(sessionInfo?.cost)),
+      messages: reconciled,
+    });
     if (historyOk) this.historyLoaded.add(`${projectName}::${sessionId}`);
     const hasStreaming = reconciled.some((message) => message.role === "assistant" && message.status === "streaming");
     let status: ChatV2RunStatus;
@@ -2656,6 +2835,8 @@ export class ChatV2Manager extends EventEmitter {
         messageCount: cachedHistory.length,
         lastMessageId: cachedHistory.at(-1)?.id,
         messages: cachedHistory,
+        ...(nextState.usage ? { usage: nextState.usage } : {}),
+        ...(nextState.tasks?.length ? { tasks: nextState.tasks } : {}),
         ...(historyComplete ? {} : { historyComplete: false }),
         ...(preserveLocal ? { preserveLocal: true } : {}),
         ...(transcript ? { transcript } : {}),
@@ -2773,6 +2954,8 @@ export class ChatV2Manager extends EventEmitter {
         messageCount: reconciled.length,
         lastMessageId: reconciled.at(-1)?.id,
         messages: reconciled,
+        ...(state.usage ? { usage: state.usage } : {}),
+        ...(state.tasks?.length ? { tasks: state.tasks } : {}),
         ...(paging.complete ? {} : { historyComplete: false }),
         ...(previous?.preserveLocal ? { preserveLocal: true } : {}),
         ...(transcript ? { transcript } : {}),
@@ -2845,6 +3028,7 @@ export class ChatV2Manager extends EventEmitter {
     const mode = sandboxExe ? "sandbox" : "local";
     const delivery = opts?.delivery;
     messageId ??= this.beginPrompt(projectName, sessionId, text, delivery);
+    this.usageLocations.set(`${projectName}::${sessionId}`, { projectName, mode, sessionId });
     const createdAt = Date.now();
     const statusBefore = this.adapter.state(projectName, sessionId).status;
     // `sendText` lets the host attach recovered context to the prompt without changing what the
@@ -3060,6 +3244,8 @@ export class ChatV2Manager extends EventEmitter {
       messageCount: messages.length,
       lastMessageId: messages.at(-1)?.id,
       messages,
+      ...(entry.usage ? { usage: entry.usage } : {}),
+      ...(entry.tasks?.length ? { tasks: entry.tasks } : {}),
       // These rows exist only locally now: keep them as a prefix of future snapshots.
       preserveLocal: true,
     }).catch((error) => this.log(`cache migrate failed from=${fromSessionId} to=${toSessionId}: ${this.errMsg(error)}`));

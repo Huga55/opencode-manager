@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { ChatV2Manager, DEFAULT_HISTORY_INITIAL_PAGE_SIZE, DEFAULT_HISTORY_OLDER_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE, MIN_HISTORY_PAGE_SIZE, isMissingSessionMessage, isV2SessionMissingError, type V2Event, type V2RuntimeStatus } from "./chatv2";
-import type { ChatV2Delivery } from "../src/types";
+import type { ChatV2Delivery, ChatV2SessionUsage, ChatV2TaskUsage } from "../src/types";
 import { type ChatV2SessionState, type ChatV2Snapshot } from "../src/types";
 import { DesktopSyncServer, type SyncBackgroundJob, type SyncCommand, type SyncContextUsage, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus, type SyncSubagent } from "./sync";
 import type { MediaPreviewFactory } from "./media";
@@ -596,6 +596,8 @@ export class OpenCodeHost extends EventEmitter {
     lastTurn?: SyncLastTurn;
     model?: { providerID: string; id: string; variant?: string };
     contextUsage?: SyncContextUsage;
+    usage?: ChatV2SessionUsage;
+    tasks?: ChatV2TaskUsage[];
     subagents?: SyncSubagent[];
     backgroundJobs?: SyncBackgroundJob[];
     pendingQuestions?: SyncQuestion[];
@@ -620,11 +622,26 @@ export class OpenCodeHost extends EventEmitter {
         ...(cached.state.lastTurn ? { lastTurn: cached.state.lastTurn } : {}),
         ...(cached.state.model ? { model: cached.state.model } : {}),
         ...(cached.state.contextUsage ? { contextUsage: cached.state.contextUsage } : {}),
+        ...(cached.state.usage ? { usage: cached.state.usage } : {}),
+        ...(cached.state.tasks?.length ? { tasks: cached.state.tasks } : {}),
         ...(cached.state.subagents?.length ? { subagents: cached.state.subagents } : {}),
         ...(cached.state.backgroundJobs?.length ? { backgroundJobs: cached.state.backgroundJobs } : {}),
         ...(cached.state.pendingQuestions.length ? { pendingQuestions: cached.state.pendingQuestions as SyncQuestion[] } : {}),
         ...(cached.state.pendingPermissions.length ? { pendingPermissions: cached.state.pendingPermissions as SyncPermission[] } : {}),
       };
+    }
+    if (!cached) {
+      // No adapter history yet (e.g. desktop restarted while the phone opens the list): read the
+      // persisted usage/tasks summary without starting OpenCode or sending cached messages.
+      const summary = await mgr.cachedUsageSummary(projectName, sandbox ? "sandbox" : "local", ocId);
+      if (summary) {
+        return {
+          messages: [],
+          historyReady,
+          ...(summary.usage ? { usage: summary.usage } : {}),
+          ...(summary.tasks?.length ? { tasks: summary.tasks } : {}),
+        };
+      }
     }
     if (historyReady) return { messages: [], historyReady: true };
     // Do not start a server or sandbox just because the phone received the session list. The
@@ -695,6 +712,8 @@ export class OpenCodeHost extends EventEmitter {
           ...(sync.model ? { model: sync.model } : {}),
           ...(sync.lastTurn ? { lastTurn: sync.lastTurn } : {}),
           ...(sync.contextUsage ? { contextUsage: sync.contextUsage } : {}),
+          ...(sync.usage ? { usage: sync.usage } : {}),
+          ...(sync.tasks?.length ? { tasks: sync.tasks } : {}),
           ...(sync.subagents?.length ? { subagents: sync.subagents } : {}),
           ...(sync.backgroundJobs?.length ? { backgroundJobs: sync.backgroundJobs } : {}),
           ...(sync.pendingQuestions?.length ? { pendingQuestions: sync.pendingQuestions } : {}),
@@ -736,15 +755,17 @@ export class OpenCodeHost extends EventEmitter {
         return;
       case "session": {
         const derivedUpdate = event.notify === false;
-        let status = v2RunStatusToSync(effectiveV2Status(event.state));
-        if (derivedUpdate && status !== "running") status = "running";
-        const notify = !derivedUpdate && !event.subagent;
+        const usageOnly = event.usageOnly === true;
+        const status = v2RunStatusToSync(effectiveV2Status(event.state));
+        const notify = !derivedUpdate && !usageOnly && !event.subagent;
         const message = {
           ...base,
           status,
           sessionStatus: status,
           ...(derivedUpdate ? { notify: false } : {}),
           ...(event.state.contextUsage ? { contextUsage: event.state.contextUsage } : {}),
+          ...(event.state.usage ? { usage: event.state.usage } : {}),
+          ...(event.state.tasks?.length ? { tasks: event.state.tasks } : {}),
           ...(event.state.subagents ? { subagents: event.state.subagents } : {}),
           ...(event.state.backgroundJobs ? { backgroundJobs: event.state.backgroundJobs } : {}),
         };

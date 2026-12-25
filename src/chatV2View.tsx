@@ -10,7 +10,8 @@ import {
   type ChatV2FeedMessage,
 } from "./chatV2Feed";
 import { translate, type Language } from "./i18n";
-import type { ChatV2BackgroundJob, ChatV2Part, ChatV2Snapshot, ChatV2Subagent } from "./types";
+import { formatTokenCount, formatUsageBreakdown, formatUsageCost, formatUsageSummary, hasUsage, taskUsageSubagentLabel, usageTotalTokens } from "./usage";
+import type { ChatV2BackgroundJob, ChatV2Part, ChatV2SessionUsage, ChatV2Snapshot, ChatV2Subagent, ChatV2TaskUsage, ChatV2Usage } from "./types";
 import { ChatMarkdown } from "./chatMarkdown";
 import { rawMarkdownText, type MarkdownLocalMedia } from "./markdownParser";
 
@@ -368,5 +369,91 @@ export function V2FeedMessage({ item, language, sending, renderMarkdown = true, 
         </div>
       </div>
     </article>
+  );
+}
+
+function usageSummaryText(language: Language, usage: ChatV2Usage | undefined): string {
+  return formatUsageSummary(usage, (tokens) => translate(language, "usageTokens", { tokens })) ?? "";
+}
+
+function UsageRow({ label, usage, language, nested = false, emphasis = false }: {
+  label: string;
+  usage: ChatV2Usage | undefined;
+  language: Language;
+  nested?: boolean;
+  emphasis?: boolean;
+}) {
+  if (!hasUsage(usage)) return null;
+  const breakdown = formatUsageBreakdown(usage, {
+    input: translate(language, "usageInputLabel"),
+    output: translate(language, "usageOutputLabel"),
+    reasoning: translate(language, "usageReasoningLabel"),
+    cache: translate(language, "usageCacheLabel"),
+  });
+  return (
+    <div className={`v2-usage-row ${nested ? "nested" : ""} ${emphasis ? "emphasis" : ""}`}>
+      <div className="v2-usage-row-main">
+        <span className="v2-usage-label" title={label}>{label}</span>
+        <span className="v2-usage-value">{usageSummaryText(language, usage)}</span>
+      </div>
+      {breakdown && <div className="v2-usage-breakdown">{breakdown}</div>}
+    </div>
+  );
+}
+
+/** Per-task token/cost summary shown under the answer, expandable to orchestrator/subagents. */
+export function V2TaskUsageSummary({ task, language }: { task: ChatV2TaskUsage; language: Language }) {
+  if (!hasUsage(task.total)) return null;
+  const subagentIds = new Set(task.subagents.map((subagent) => subagent.sessionId));
+  return (
+    <details className="v2-task-usage">
+      <summary className="v2-task-usage-summary" title={task.prompt}>
+        <ChevronRight size={12} className="v2-task-usage-chevron" />
+        <span className="v2-task-usage-label">{translate(language, "usageTaskLabel")}:</span>
+        <span className="v2-task-usage-total">{usageSummaryText(language, task.total)}</span>
+      </summary>
+      <div className="v2-task-usage-body">
+        <UsageRow label={translate(language, "usageOrchestratorLabel")} usage={task.orchestrator} language={language} />
+        {task.subagents.map((subagent) => (
+          <UsageRow
+            key={subagent.sessionId}
+            label={taskUsageSubagentLabel(subagent)}
+            usage={subagent.usage}
+            language={language}
+            nested={Boolean(subagent.parentSessionId && subagentIds.has(subagent.parentSessionId))}
+          />
+        ))}
+        {task.subagents.length > 0 && (
+          <UsageRow label={translate(language, "usageTotalLabel")} usage={task.total} language={language} emphasis />
+        )}
+      </div>
+    </details>
+  );
+}
+
+/** Session-wide total badge in the chat toolbar with orchestrator/subagent breakdown. */
+export function V2SessionUsageBadge({ usage, language }: { usage: ChatV2SessionUsage | undefined; language: Language }) {
+  if (!usage || !hasUsage(usage.total)) return null;
+  const tokens = formatTokenCount(usageTotalTokens(usage.total));
+  const cost = formatUsageCost(usage.total.cost);
+  const hint = translate(language, "usageSessionHint", {
+    total: tokens,
+    cost: cost ?? "",
+    orchestrator: formatTokenCount(usageTotalTokens(usage.orchestrator)),
+    subagents: formatTokenCount(usageTotalTokens(usage.subagents)),
+  }).trim();
+  return (
+    <details className="session-usage">
+      <summary className="session-usage-badge" title={hint}>
+        <span>∑ {tokens}</span>
+        {cost && <span className="session-usage-cost">{cost}</span>}
+      </summary>
+      <div className="session-usage-popover">
+        <div className="session-usage-heading">{translate(language, "usageSessionTotals")}</div>
+        <UsageRow label={translate(language, "usageOrchestratorLabel")} usage={usage.orchestrator} language={language} />
+        <UsageRow label={translate(language, "usageSubagentsLabel")} usage={usage.subagents} language={language} />
+        <UsageRow label={translate(language, "usageTotalLabel")} usage={usage.total} language={language} emphasis />
+      </div>
+    </details>
   );
 }

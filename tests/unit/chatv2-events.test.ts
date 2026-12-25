@@ -757,3 +757,194 @@ test("shell events update the owning assistant message instead of creating phant
   const tool = adapter.sessionMessages(SESSION)[0].parts.find((part) => part.id === "call_shell");
   assert.equal(tool?.toolState, "completed");
 });
+
+function openCodeUsage(input: number, output: number, cost?: number) {
+  return {
+    ...(cost !== undefined ? { cost } : {}),
+    tokens: { input, output, reasoning: 0, cache: { read: 0, write: 0 } },
+  };
+}
+
+test("usage is attributed to sequential tasks with orchestrator deltas", () => {
+  const { adapter, send } = createAdapter();
+  adapter.addLocalUserMessage(PROJECT, SESSION, {
+    id: "msg_task1",
+    sessionId: SESSION,
+    role: "user",
+    status: "pending",
+    createdAt: 100,
+    parts: [{ id: "msg_task1:text:0", messageId: "msg_task1", sessionId: SESSION, kind: "text", text: "first", createdAt: 100 }],
+  });
+  send("session.execution.started", {}, "task1_start", 100);
+  send("session.usage.updated", openCodeUsage(1000, 200, 0.05), "task1_usage", 200);
+  send("session.execution.succeeded", {}, "task1_done", 300);
+
+  let state = adapter.stateSnapshot(PROJECT, SESSION);
+  assert.equal(state.tasks?.length, 1);
+  assert.equal(state.tasks?.[0]?.id, "msg_task1");
+  assert.equal(state.tasks?.[0]?.orchestrator.input, 1000);
+  assert.equal(state.tasks?.[0]?.total.cost, 0.05);
+  assert.equal(state.tasks?.[0]?.completedAt, 300);
+
+  adapter.addLocalUserMessage(PROJECT, SESSION, {
+    id: "msg_task2",
+    sessionId: SESSION,
+    role: "user",
+    status: "pending",
+    createdAt: 400,
+    parts: [{ id: "msg_task2:text:0", messageId: "msg_task2", sessionId: SESSION, kind: "text", text: "second", createdAt: 400 }],
+  });
+  send("session.execution.started", {}, "task2_start", 400);
+  // Cumulative server totals: the second task gets only the difference.
+  send("session.usage.updated", openCodeUsage(2000, 500, 0.11), "task2_usage", 500);
+  send("session.execution.succeeded", {}, "task2_done", 600);
+
+  state = adapter.stateSnapshot(PROJECT, SESSION);
+  assert.deepEqual(state.tasks?.map((task) => task.id), ["msg_task1", "msg_task2"]);
+  assert.equal(state.tasks?.[0]?.orchestrator.input, 1000);
+  assert.equal(state.tasks?.[0]?.orchestrator.output, 200);
+  assert.equal(state.tasks?.[1]?.orchestrator.input, 1000);
+  assert.equal(state.tasks?.[1]?.orchestrator.output, 300);
+  assert.equal(state.tasks?.[1]?.total.cost, 0.06);
+  assert.equal(state.usage?.orchestrator.input, 2000);
+  assert.equal(state.usage?.total.input, 2000);
+});
+
+test("nested subagent usage is attributed to the active task and stays open until children finish", () => {
+  const { adapter, events, send } = createAdapter();
+  adapter.addLocalUserMessage(PROJECT, SESSION, {
+    id: "msg_parent_task",
+    sessionId: SESSION,
+    role: "user",
+    status: "pending",
+    createdAt: 100,
+    parts: [{ id: "msg_parent_task:text:0", messageId: "msg_parent_task", sessionId: SESSION, kind: "text", text: "research", createdAt: 100 }],
+  });
+  send("session.execution.started", {}, "p_start", 100);
+  send("session.usage.updated", openCodeUsage(1000, 100, 0.04), "p_usage", 150);
+
+  const child = "ses_usage_child";
+  const grandchild = "ses_usage_grand";
+  adapter.handleRaw(PROJECT, { id: "child_created", type: "session.created", created: 200, data: { sessionID: child, parentID: SESSION, title: "Researcher", agent: "researcher" } });
+  adapter.handleRaw(PROJECT, { id: "child_usage", type: "session.usage.updated", created: 210, data: { sessionID: child, ...openCodeUsage(300, 50, 0.02) } });
+  adapter.handleRaw(PROJECT, { id: "grand_created", type: "session.created", created: 220, data: { sessionID: grandchild, parentID: child, title: "Coder", agent: "coder" } });
+  adapter.handleRaw(PROJECT, { id: "grand_usage", type: "session.usage.updated", created: 230, data: { sessionID: grandchild, ...openCodeUsage(200, 25, 0.01) } });
+
+  let state = adapter.stateSnapshot(PROJECT, SESSION);
+  assert.equal(state.usage?.orchestrator.input, 1000);
+  assert.equal(state.usage?.subagents.input, 500);
+  assert.equal(state.usage?.total.input, 1500);
+  assert.equal(state.usage?.total.output, 175);
+  const task = state.tasks?.[0];
+  assert.equal(task?.subagents.length, 2);
+  const childEntry = task?.subagents.find((item) => item.sessionId === child);
+  const grandEntry = task?.subagents.find((item) => item.sessionId === grandchild);
+  assert.equal(childEntry?.parentSessionId, SESSION);
+  assert.equal(grandEntry?.parentSessionId, child);
+  assert.equal(grandEntry?.usage.input, 200);
+  assert.equal(task?.total.input, 1500);
+  assert.equal(task?.total.cost, 0.07);
+  assert.ok(
+    events.some((event) => event.type === "session" && event.sessionId === SESSION && event.usageOnly && event.notify === false && event.state.usage?.total.input === 1500),
+    "parent gets a silent usage-only state update",
+  );
+
+  // Parent execution finished while both child sessions still run: task stays open.
+  send("session.execution.succeeded", {}, "p_done", 250);
+  state = adapter.stateSnapshot(PROJECT, SESSION);
+  assert.equal(state.tasks?.[0]?.completedAt, undefined);
+
+  adapter.handleRaw(PROJECT, { id: "child_start", type: "session.execution.started", created: 300, data: { sessionID: child } });
+  adapter.handleRaw(PROJECT, { id: "child_done", type: "session.execution.succeeded", created: 310, data: { sessionID: child } });
+  adapter.handleRaw(PROJECT, { id: "grand_start", type: "session.execution.started", created: 400, data: { sessionID: grandchild } });
+  adapter.handleRaw(PROJECT, { id: "grand_done", type: "session.execution.succeeded", created: 410, data: { sessionID: grandchild } });
+  state = adapter.stateSnapshot(PROJECT, SESSION);
+  assert.ok(state.tasks?.[0]?.completedAt, "task completes once all nested subagents finish");
+});
+
+test("a running background job keeps the task open until it finishes", () => {
+  const { adapter, send } = createAdapter();
+  adapter.addLocalUserMessage(PROJECT, SESSION, {
+    id: "msg_bg",
+    sessionId: SESSION,
+    role: "user",
+    status: "pending",
+    createdAt: 100,
+    parts: [{ id: "msg_bg:text:0", messageId: "msg_bg", sessionId: SESSION, kind: "text", text: "generate", createdAt: 100 }],
+  });
+  send("session.execution.started", {}, "bg_start", 100);
+  send("session.usage.updated", openCodeUsage(400, 40, 0.01), "bg_usage", 150);
+  adapter.handleRaw(PROJECT, {
+    id: "bg_job_start",
+    type: "experimental.job.updated",
+    data: { info: { kind: "image", id: "job_bg", sessionID: SESSION, status: "running", title: "Generate cover", time: { started: 120 } } },
+  });
+  send("session.execution.succeeded", {}, "bg_done", 200);
+  let state = adapter.stateSnapshot(PROJECT, SESSION);
+  assert.equal(state.tasks?.[0]?.completedAt, undefined);
+  adapter.handleRaw(PROJECT, {
+    id: "bg_job_done",
+    type: "experimental.job.updated",
+    data: { info: { kind: "image", id: "job_bg", sessionID: SESSION, status: "completed", title: "Generate cover", time: { started: 120, completed: 300 } } },
+  });
+  state = adapter.stateSnapshot(PROJECT, SESSION);
+  assert.equal(state.tasks?.[0]?.completedAt, 200, "task completion keeps the turn terminal timestamp");
+});
+
+test("fallback step events accumulate usage when cumulative events are absent", () => {
+  const { adapter, send } = createAdapter();
+  adapter.addLocalUserMessage(PROJECT, SESSION, {
+    id: "msg_fallback",
+    sessionId: SESSION,
+    role: "user",
+    status: "pending",
+    createdAt: 100,
+    parts: [{ id: "msg_fallback:text:0", messageId: "msg_fallback", sessionId: SESSION, kind: "text", text: "work", createdAt: 100 }],
+  });
+  send("session.execution.started", {}, "fb_start", 100);
+  send("session.step.ended", { assistantMessageID: "msg_a", ...openCodeUsage(300, 60, 0.02), finish: "stop" }, "fb_step", 200);
+  const state = adapter.stateSnapshot(PROJECT, SESSION);
+  assert.equal(state.usage?.orchestrator.input, 300);
+  assert.equal(state.tasks?.[0]?.orchestrator.input, 300);
+  assert.equal(state.usage?.total.cost, 0.02);
+});
+
+test("history snapshot seeds task usage and merges cached task attribution", () => {
+  const { adapter } = createAdapter();
+  adapter.seedUsageFromCache(PROJECT, SESSION, {
+    total: { input: 900, output: 100, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0.04 },
+    orchestrator: { input: 900, output: 100, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0.04 },
+    subagents: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+  }, [{
+    id: "msg_old",
+    startedAt: 100,
+    completedAt: 200,
+    orchestrator: { input: 900, output: 100, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0.04 },
+    subagents: [],
+    total: { input: 900, output: 100, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0.04 },
+  }]);
+  adapter.seedUsageSnapshot(PROJECT, SESSION, {
+    infoUsage: { input: 1200, output: 150, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0.055 },
+    messages: [
+      { id: "msg_old", sessionId: SESSION, role: "user", createdAt: 100, parts: [{ id: "msg_old:text", messageId: "msg_old", sessionId: SESSION, kind: "text", text: "one" }] },
+      { id: "msg_a1", sessionId: SESSION, role: "assistant", createdAt: 150, parts: [], usage: { input: 900, output: 100, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0.04 } },
+      { id: "msg_new", sessionId: SESSION, role: "user", createdAt: 500, parts: [{ id: "msg_new:text", messageId: "msg_new", sessionId: SESSION, kind: "text", text: "two" }] },
+      { id: "msg_a2", sessionId: SESSION, role: "assistant", createdAt: 550, parts: [], usage: { input: 300, output: 50, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0.015 } },
+    ],
+  });
+  const state = adapter.stateSnapshot(PROJECT, SESSION);
+  assert.deepEqual(state.tasks?.map((task) => task.id), ["msg_old", "msg_new"]);
+  assert.equal(state.tasks?.[0]?.orchestrator.input, 900, "cached task usage is preserved");
+  assert.equal(state.tasks?.[1]?.orchestrator.input, 300, "new history task gets its own delta");
+  assert.equal(state.usage?.orchestrator.input, 1200);
+});
+
+test("replayed usage events do not double count", () => {
+  const { adapter } = createAdapter();
+  const event = { id: "usage_replay", type: "session.usage.updated", data: { sessionID: SESSION, ...openCodeUsage(100, 10, 0.01) } };
+  adapter.handleRaw(PROJECT, event);
+  adapter.handleRaw(PROJECT, event);
+  const state = adapter.stateSnapshot(PROJECT, SESSION);
+  assert.equal(state.usage?.orchestrator.input, 100);
+  assert.equal(state.usage?.total.cost, 0.01);
+});

@@ -476,3 +476,38 @@ test("merging a cache snapshot keeps live context usage and background jobs unti
   assert.equal(merged.state.backgroundJobs?.[0]?.id, "job_1");
   assert.equal(merged.state.status, "waiting", "a running background job keeps hidden waiting visible");
 });
+
+test("a cache snapshot cannot erase live or persisted usage and tasks", () => {
+  const usage = { input: 1000, output: 100, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0.05 };
+  const task = {
+    id: "msg_u6",
+    startedAt: 100,
+    orchestrator: usage,
+    subagents: [],
+    total: usage,
+  };
+  const live = apply([
+    { type: "message-upsert", projectName: PROJECT, sessionId: SESSION, message: userMessage("msg_u6", "hi", 100) },
+    { type: "session", projectName: PROJECT, sessionId: SESSION, state: { ...emptySessionState(SESSION), status: "completed", usage: { total: usage, orchestrator: usage, subagents: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } }, tasks: [task] } },
+  ]);
+  const cacheSnapshot: ChatV2Snapshot = {
+    projectName: PROJECT,
+    sessionId: SESSION,
+    state: { ...emptySessionState(SESSION), status: "stale" },
+    messages: [userMessage("msg_u6", "hi", 100)],
+  };
+  const merged = mergeV2Snapshot(live, cacheSnapshot);
+  assert.equal(merged.state.usage?.total.input, 1000);
+  assert.equal(merged.state.tasks?.[0]?.total.cost, 0.05);
+
+  // A usage-only session event updates totals without touching messages.
+  const updated = applyV2Event(merged, {
+    type: "session",
+    projectName: PROJECT,
+    sessionId: SESSION,
+    state: { ...emptySessionState(SESSION), status: "running", usage: { total: { ...usage, input: 1500 }, orchestrator: { ...usage, input: 1500 }, subagents: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } }, tasks: [{ ...task, total: { ...usage, input: 1500 }, orchestrator: { ...usage, input: 1500 } }] },
+    usageOnly: true,
+    notify: false,
+  });
+  assert.equal(updated.state.usage?.total.input, 1500);
+});

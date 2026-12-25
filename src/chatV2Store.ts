@@ -4,10 +4,12 @@ import type {
   ChatV2Message,
   ChatV2Part,
   ChatV2SessionState,
+  ChatV2SessionUsage,
   ChatV2Snapshot,
   ChatV2Subagent,
 } from "./types";
 import { mergeMessageParts, preferredMessageStatus } from "./partMerge";
+import { mergeTaskUsageLists, usageTotalTokens } from "./usage";
 
 /**
  * Chat v2 renderer store.
@@ -254,6 +256,13 @@ export function mergeV2Snapshot(current: ChatV2Snapshot | undefined, snapshot: C
   if (backgroundJobs?.some((job) => job.status === "running") && status !== "running" && status !== "starting" && status !== "needs-input") {
     status = "waiting";
   }
+  const pickUsage = (left?: ChatV2SessionUsage, right?: ChatV2SessionUsage): ChatV2SessionUsage | undefined => {
+    if (!left) return right;
+    if (!right) return left;
+    return usageTotalTokens(right.total) >= usageTotalTokens(left.total) ? right : left;
+  };
+  const usage = pickUsage(snapshot.state.usage, current.state.usage);
+  const tasks = mergeTaskUsageLists(current.state.tasks, snapshot.state.tasks);
   return {
     ...snapshot,
     messages: sortMessages(messages),
@@ -263,6 +272,8 @@ export function mergeV2Snapshot(current: ChatV2Snapshot | undefined, snapshot: C
       error: statusFromCurrent ? (current.state.error ?? snapshot.state.error) : (snapshot.state.error ?? current.state.error),
       subagents: mergeSubagents(current.state.subagents, snapshot.state.subagents),
       backgroundJobs,
+      ...(usage ? { usage } : {}),
+      ...(tasks?.length ? { tasks } : {}),
       pendingPermissions: current.state.pendingPermissions.length ? current.state.pendingPermissions : snapshot.state.pendingPermissions,
       pendingQuestions: current.state.pendingQuestions.length ? current.state.pendingQuestions : snapshot.state.pendingQuestions,
       model: current.state.model ?? snapshot.state.model,

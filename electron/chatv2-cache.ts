@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { ChatV2Message, ChatV2ModelRef } from "../src/types";
+import type { ChatV2Message, ChatV2ModelRef, ChatV2SessionUsage, ChatV2TaskUsage } from "../src/types";
 
 /**
  * Disk cache for Chat v2 history.
@@ -41,6 +41,9 @@ export type ChatV2CacheEntry = {
   lastMessageId?: string;
   messages: ChatV2Message[];
   transcript?: ChatV2Transcript;
+  /** Token/cost totals and per-task breakdown persisted so attribution survives restarts. */
+  usage?: ChatV2SessionUsage;
+  tasks?: ChatV2TaskUsage[];
   /** False when only a recent window of a larger history has been loaded/cached. */
   historyComplete?: boolean;
   /**
@@ -133,6 +136,8 @@ export class ChatV2Cache {
         lastMessageId: messages.at(-1)?.id,
         messages,
         ...(transcript ? { transcript } : {}),
+        ...(parsed.usage && typeof parsed.usage === "object" ? { usage: parsed.usage as ChatV2SessionUsage } : {}),
+        ...(Array.isArray(parsed.tasks) ? { tasks: parsed.tasks as ChatV2TaskUsage[] } : {}),
         ...(parsed.historyComplete === false ? { historyComplete: false } : {}),
         ...(parsed.preserveLocal === true ? { preserveLocal: true } : {}),
       };

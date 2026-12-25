@@ -157,3 +157,33 @@ test("cache load re-stamps rows to the keyed session id", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("cache round-trips persisted session usage and task breakdown", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "chatv2-cache-"));
+  try {
+    const cache = new ChatV2Cache(dir);
+    const usage = { input: 1000, output: 200, reasoning: 10, cacheRead: 50, cacheWrite: 0, cost: 0.05 };
+    const task = {
+      id: "msg_task1",
+      prompt: "hello",
+      startedAt: 100,
+      completedAt: 200,
+      orchestrator: usage,
+      subagents: [],
+      total: usage,
+    };
+    await cache.save({
+      ...entry("demo", [message("m1", "hello")]),
+      usage: { total: usage, orchestrator: usage, subagents: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } },
+      tasks: [task],
+    });
+    const loaded = await cache.load(chatV2CacheKey("demo", "local", "ses_cache"));
+    assert.equal(loaded?.usage?.total.input, 1000);
+    assert.equal(loaded?.usage?.total.cost, 0.05);
+    assert.equal(loaded?.tasks?.length, 1);
+    assert.equal(loaded?.tasks?.[0]?.id, "msg_task1");
+    assert.equal(loaded?.tasks?.[0]?.orchestrator.output, 200);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

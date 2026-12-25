@@ -120,6 +120,43 @@ export type ChatV2Message = {
   updatedAt?: number;
   parts: ChatV2Part[];
   source?: string;
+  /** Model token usage attached to this assistant/compaction message, when reported by OpenCode. */
+  usage?: ChatV2Usage;
+};
+
+export type ChatV2Usage = {
+  input: number;
+  output: number;
+  reasoning: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cost?: number;
+};
+
+export type ChatV2SessionUsage = {
+  total: ChatV2Usage;
+  orchestrator: ChatV2Usage;
+  subagents: ChatV2Usage;
+};
+
+export type ChatV2UsageSubagent = {
+  sessionId: string;
+  parentSessionId?: string;
+  agent?: string;
+  title?: string;
+  description?: string;
+  status?: string;
+  usage: ChatV2Usage;
+};
+
+export type ChatV2TaskUsage = {
+  id: string;
+  prompt?: string;
+  startedAt?: number;
+  completedAt?: number;
+  orchestrator: ChatV2Usage;
+  subagents: ChatV2UsageSubagent[];
+  total: ChatV2Usage;
 };
 
 export type ChatV2PermissionRequest = {
@@ -163,6 +200,8 @@ export type ChatV2Subagent = {
   startedAt?: number;
   updatedAt?: number;
   completedAt?: number;
+  /** Token usage accumulated by this child session, when known. */
+  usage?: ChatV2Usage;
 };
 
 export type ChatV2BackgroundJobStatus = "running" | "completed" | "error" | "cancelled";
@@ -219,6 +258,10 @@ export type ChatV2SessionState = {
   subagents?: ChatV2Subagent[];
   /** Active/unconsumed OpenCode background jobs (including jobs owned by child subagents). */
   backgroundJobs?: ChatV2BackgroundJob[];
+  /** Token/cost totals for this session (orchestrator + all descendant subagents). */
+  usage?: ChatV2SessionUsage;
+  /** Per-user-task usage ledger with orchestrator and subagent breakdown. */
+  tasks?: ChatV2TaskUsage[];
   pendingPermissions: ChatV2PermissionRequest[];
   pendingQuestions: ChatV2QuestionRequest[];
 };
@@ -270,7 +313,7 @@ export type OpenCodeAuthInfo = {
 
 type ChatV2EventUnion =
   | { type: "snapshot"; projectName: string; sessionId: string; source?: "cache" | "server"; snapshot: ChatV2Snapshot }
-  | { type: "session"; projectName: string; sessionId: string; state: ChatV2SessionState; notify?: boolean }
+  | { type: "session"; projectName: string; sessionId: string; state: ChatV2SessionState; notify?: boolean; usageOnly?: boolean }
   | { type: "message-upsert"; projectName: string; sessionId: string; message: ChatV2Message }
   | { type: "message-remove"; projectName: string; sessionId: string; messageId: string }
   | { type: "part-upsert"; projectName: string; sessionId: string; messageId: string; part: ChatV2Part }

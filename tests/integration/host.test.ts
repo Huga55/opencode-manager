@@ -251,6 +251,7 @@ test("mobile sync snapshot shares session groups, context usage, subagents and S
         addLocalUserMessage(projectName: string, sessionId: string, message: unknown): void;
         setContextUsage(projectName: string, sessionId: string, usage: { used: number; limit: number }, emit: boolean): void;
         registerSubagent(projectName: string, parentSessionId: string, childSessionId: string, info: Record<string, unknown>, notify: boolean): void;
+        noteSessionUsage(projectName: string, sessionId: string, usage: Record<string, unknown>, opts?: { emit?: boolean }): boolean;
       } };
       buildSyncSnapshot(): Promise<{ projects: Array<Record<string, any>> }>;
     };
@@ -270,7 +271,9 @@ test("mobile sync snapshot shares session groups, context usage, subagents and S
       description: "Find relevant files",
       status: "running",
       startedAt: 10,
+      usage: { input: 200, output: 20, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0.01 },
     }, false);
+    adapter.noteSessionUsage("demo", "oc1", { input: 1000, output: 100, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0.05 }, { emit: false });
 
     const snapshot = await internals.buildSyncSnapshot();
     const project = snapshot.projects.find((item) => item.name === "demo");
@@ -284,6 +287,12 @@ test("mobile sync snapshot shares session groups, context usage, subagents and S
     assert.equal(grouped.subagents?.[0]?.agent, "explore");
     assert.equal(grouped.subagents?.[0]?.description, "Find relevant files");
     assert.equal(grouped.subagents?.[0]?.status, "running");
+    assert.equal(grouped.subagents?.[0]?.usage?.input, 200);
+    assert.equal(grouped.usage?.orchestrator.input, 1000, "orchestrator usage reaches the phone snapshot");
+    assert.equal(grouped.usage?.subagents.input, 200, "subagent usage reaches the phone snapshot");
+    assert.equal(grouped.usage?.total.input, 1200);
+    assert.equal(grouped.tasks?.[0]?.id, "m1");
+    assert.equal(grouped.tasks?.[0]?.subagents?.[0]?.sessionId, "child1");
     assert.equal(project.sessions.find((session: any) => session.id === "s2").group, undefined);
 
     const defaults = snapshot.projects.find((item) => item.name === "defaults");

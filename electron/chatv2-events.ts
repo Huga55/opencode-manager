@@ -12,11 +12,27 @@ import type {
   ChatV2QuestionRequest,
   ChatV2RunStatus,
   ChatV2SessionState,
+  ChatV2SessionUsage,
   ChatV2Subagent,
   ChatV2SubagentStatus,
+  ChatV2TaskUsage,
   ChatV2TurnOutcome,
+  ChatV2Usage,
+  ChatV2UsageSubagent,
 } from "../src/types";
 import { mergePart } from "../src/partMerge";
+import {
+  addUsage,
+  cloneUsage,
+  emptyUsage,
+  hasUsage,
+  maxUsage,
+  parseOpenCodeUsage,
+  subtractUsage,
+  sumUsage,
+  usageEqual,
+  usageTotalTokens,
+} from "../src/usage";
 
 /**
  * Chat v2 event adapter.
@@ -219,8 +235,18 @@ export function mapMessageInfo(
   const status: ChatV2MessageStatus = role === "assistant"
     ? (completedAt ? "completed" : "streaming")
     : type === "compaction" && str(info.status) === "failed" ? "error" : "completed";
+  const messageUsage = parseOpenCodeUsage(info.tokens, num(info.cost));
 
-  return { id, sessionId, role, status, createdAt, updatedAt: completedAt ?? num(asObj(info.time)?.streamed) ?? createdAt, parts };
+  return {
+    id,
+    sessionId,
+    role,
+    status,
+    createdAt,
+    updatedAt: completedAt ?? num(asObj(info.time)?.streamed) ?? createdAt,
+    parts,
+    ...(messageUsage ? { usage: messageUsage } : {}),
+  };
 }
 
 export type AdapterOptions = {
@@ -267,6 +293,42 @@ type SubagentMeta = {
   completedAt?: number;
 };
 
+type TaskRecord = {
+  id: string;
+  prompt?: string;
+  startedAt?: number;
+  completedAt?: number;
+  order: number;
+  /** Cumulative session baseline captured when the task became active. */
+  base?: ChatV2Usage;
+  /** Incremental usage accumulated from fallback events (or history) before/without a baseline. */
+  incremental: ChatV2Usage;
+  /** Frozen orchestrator usage once a newer task takes over. */
+  finalOrchestrator?: ChatV2Usage;
+  /** True once a newer task froze this record. */
+  closed?: boolean;
+  /** True once the orchestrator execution for this task reached a terminal state. */
+  rootDone?: boolean;
+  rootDoneAt?: number;
+  /** Queued user message that has not started executing yet. */
+  pending?: boolean;
+  /** Descendant subagent sessions attributed to this task. */
+  subagentIds: Set<string>;
+};
+
+type SessionUsageLedger = {
+  /** Authoritative cumulative usage for this session's own calls. */
+  cumulative: ChatV2Usage;
+  /** True once `Session.Info` or `session.usage.updated` supplied a cumulative snapshot. */
+  known: boolean;
+  /** Fallback accumulation from step/compaction/recorded events when cumulative is unavailable. */
+  eventAccumulated: ChatV2Usage;
+  /** Tasks keyed by user message id (in insertion order via `taskOrder`). */
+  tasks: Map<string, TaskRecord>;
+  taskOrder: string[];
+  currentTaskId?: string;
+};
+
 function subagentStatusFromRun(status: ChatV2RunStatus): ChatV2SubagentStatus {
   if (status === "completed") return "completed";
   if (status === "failed") return "failed";
@@ -298,6 +360,11 @@ export class V2EventAdapter {
   private seenEvents = new Set<string>();
   private unhandled = new Set<string>();
   private shells = new Map<string, ShellRef>();
+  /** Per-session token/cost ledgers keyed by `<project>::<session>`. */
+  private usageLedgers = new Map<string, SessionUsageLedger>();
+  /** Subagent session key -> owning root session + task id. */
+  private subagentAttribution = new Map<string, { rootKey: string; taskId: string }>();
+  private taskSeq = 0;
 
   constructor(private opts: AdapterOptions) {}
 
@@ -343,13 +410,611 @@ export class V2EventAdapter {
 
   stateSnapshot(projectName: string, sessionId: string): ChatV2SessionState {
     const state = this.state(projectName, sessionId);
-    return {
+    const usageState = this.sessionUsageState(projectName, sessionId);
+    const snapshot: ChatV2SessionState = {
       ...state,
       subagents: this.subagentsFor(projectName, sessionId),
       backgroundJobs: this.backgroundJobsFor(projectName, sessionId),
       pendingPermissions: [...state.pendingPermissions],
       pendingQuestions: [...state.pendingQuestions],
     };
+    if (usageState.usage) snapshot.usage = usageState.usage;
+    else delete snapshot.usage;
+    if (usageState.tasks?.length) snapshot.tasks = usageState.tasks;
+    else delete snapshot.tasks;
+    return snapshot;
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Token / cost usage ledger
+  // ---------------------------------------------------------------------------------------
+
+  private ensureUsageLedger(projectName: string, sessionId: string): SessionUsageLedger {
+    const key = this.sessionKey(projectName, sessionId);
+    let ledger = this.usageLedgers.get(key);
+    if (!ledger) {
+      ledger = {
+        cumulative: emptyUsage(),
+        known: false,
+        eventAccumulated: emptyUsage(),
+        tasks: new Map(),
+        taskOrder: [],
+      };
+      this.usageLedgers.set(key, ledger);
+    }
+    return ledger;
+  }
+
+  /** Walk the subagent parent chain to the root (user-facing) session id. */
+  private rootSessionId(projectName: string, sessionId: string): string {
+    let current = sessionId;
+    const visited = new Set<string>();
+    while (!visited.has(current)) {
+      visited.add(current);
+      const meta = this.subagents.get(this.sessionKey(projectName, current));
+      if (!meta?.parentSessionId) return current;
+      current = meta.parentSessionId;
+    }
+    return current;
+  }
+
+  private sortedTaskRecords(ledger: SessionUsageLedger): TaskRecord[] {
+    return ledger.taskOrder
+      .map((id) => ledger.tasks.get(id))
+      .filter((task): task is TaskRecord => Boolean(task))
+      .sort((left, right) => (left.startedAt ?? Number.MAX_SAFE_INTEGER) - (right.startedAt ?? Number.MAX_SAFE_INTEGER)
+        || left.order - right.order
+        || left.id.localeCompare(right.id));
+  }
+
+  private ownUsageFor(projectName: string, sessionId: string): ChatV2Usage {
+    const ledger = this.usageLedgers.get(this.sessionKey(projectName, sessionId));
+    if (!ledger) return emptyUsage();
+    return cloneUsage(ledger.known ? ledger.cumulative : ledger.eventAccumulated);
+  }
+
+  private taskOrchestratorUsage(ledger: SessionUsageLedger, task: TaskRecord): ChatV2Usage {
+    if (task.finalOrchestrator) return cloneUsage(task.finalOrchestrator);
+    if (task.base && ledger.known) return subtractUsage(ledger.cumulative, task.base);
+    return cloneUsage(task.incremental);
+  }
+
+  private usageSubagentEntry(projectName: string, childSessionId: string): ChatV2UsageSubagent | undefined {
+    const meta = this.subagents.get(this.sessionKey(projectName, childSessionId));
+    if (!meta) return undefined;
+    return {
+      sessionId: childSessionId,
+      parentSessionId: meta.parentSessionId,
+      ...(meta.agent ? { agent: meta.agent } : {}),
+      ...(meta.title ? { title: meta.title } : {}),
+      ...(meta.description ? { description: meta.description } : {}),
+      status: meta.status,
+      usage: this.ownUsageFor(projectName, childSessionId),
+    };
+  }
+
+  /** Current session totals + task breakdown, computed from the usage ledgers. */
+  private sessionUsageState(projectName: string, sessionId: string): { usage?: ChatV2SessionUsage; tasks?: ChatV2TaskUsage[] } {
+    const key = this.sessionKey(projectName, sessionId);
+    const ledger = this.usageLedgers.get(key);
+    const orchestrator = this.ownUsageFor(projectName, sessionId);
+    const descendants = this.descendantSessionIds(projectName, sessionId);
+    descendants.delete(sessionId);
+    const subagentsTotal = sumUsage([...descendants].map((childId) => this.ownUsageFor(projectName, childId)));
+    const total = addUsage(orchestrator, subagentsTotal);
+    if (!hasUsage(total) && !ledger?.known && !hasUsage(ledger?.eventAccumulated)) return {};
+    const usage: ChatV2SessionUsage = { total, orchestrator, subagents: subagentsTotal };
+    if (!ledger || this.subagents.has(key)) return { usage };
+    const tasks: ChatV2TaskUsage[] = [];
+    for (const task of this.sortedTaskRecords(ledger)) {
+      const taskOrchestrator = this.taskOrchestratorUsage(ledger, task);
+      const subagents: ChatV2UsageSubagent[] = [];
+      for (const childId of [...task.subagentIds].sort((left, right) => {
+        const leftMeta = this.subagents.get(this.sessionKey(projectName, left));
+        const rightMeta = this.subagents.get(this.sessionKey(projectName, right));
+        return (leftMeta?.startedAt ?? 0) - (rightMeta?.startedAt ?? 0) || left.localeCompare(right);
+      })) {
+        const entry = this.usageSubagentEntry(projectName, childId);
+        if (entry) subagents.push(entry);
+      }
+      const taskTotal = addUsage(taskOrchestrator, sumUsage(subagents.map((subagent) => subagent.usage)));
+      tasks.push({
+        id: task.id,
+        ...(task.prompt ? { prompt: task.prompt } : {}),
+        ...(task.startedAt !== undefined ? { startedAt: task.startedAt } : {}),
+        ...(task.completedAt !== undefined ? { completedAt: task.completedAt } : {}),
+        orchestrator: taskOrchestrator,
+        subagents,
+        total: taskTotal,
+      });
+    }
+    return { usage, ...(tasks.length ? { tasks } : {}) };
+  }
+
+  private userMessagePrompt(message: ChatV2Message): string | undefined {
+    const text = message.parts.find((part) => part.kind === "text")?.text?.trim();
+    if (!text) return undefined;
+    return text.length > 500 ? `${text.slice(0, 500)}…` : text;
+  }
+
+  private createTask(
+    projectName: string,
+    sessionId: string,
+    opts: { id?: string; prompt?: string; startedAt?: number; activate?: boolean; pending?: boolean },
+  ): TaskRecord {
+    const ledger = this.ensureUsageLedger(projectName, sessionId);
+    let task = opts.id ? ledger.tasks.get(opts.id) : undefined;
+    if (task) {
+      if (opts.prompt && !task.prompt) task.prompt = opts.prompt;
+      if (task.startedAt === undefined && opts.startedAt !== undefined) task.startedAt = opts.startedAt;
+      if (opts.activate && !task.closed && ledger.currentTaskId !== task.id) {
+        this.activateTask(projectName, sessionId, task.id, opts.startedAt);
+      }
+      return task;
+    }
+    const id = opts.id ?? `task_${sessionId}_${this.now()}_${++this.taskSeq}`;
+    task = {
+      id,
+      ...(opts.prompt ? { prompt: opts.prompt } : {}),
+      ...(opts.startedAt !== undefined ? { startedAt: opts.startedAt } : {}),
+      order: ledger.taskOrder.length,
+      incremental: emptyUsage(),
+      subagentIds: new Set<string>(),
+      ...(opts.pending ? { pending: true } : {}),
+    };
+    ledger.tasks.set(id, task);
+    ledger.taskOrder.push(id);
+    if (opts.activate) this.activateTask(projectName, sessionId, id, opts.startedAt);
+    return task;
+  }
+
+  private activateTask(projectName: string, sessionId: string, taskId: string, at?: number): void {
+    const ledger = this.ensureUsageLedger(projectName, sessionId);
+    const task = ledger.tasks.get(taskId);
+    if (!task || task.closed) return;
+    const previousId = ledger.currentTaskId;
+    if (previousId && previousId !== taskId) {
+      const previous = ledger.tasks.get(previousId);
+      if (previous && !previous.closed) {
+        previous.finalOrchestrator = this.taskOrchestratorUsage(ledger, previous);
+        previous.closed = true;
+        if (previous.completedAt === undefined) previous.completedAt = at ?? task.startedAt ?? this.now();
+      }
+    }
+    ledger.currentTaskId = taskId;
+    task.pending = false;
+    task.finalOrchestrator = undefined;
+    if (ledger.known) {
+      if (task.base === undefined) task.base = subtractUsage(ledger.cumulative, task.incremental);
+    } else {
+      task.base = undefined;
+    }
+  }
+
+  /** Register/activate a user request as a task. Called by prompt echo, inbox and history seeding. */
+  noteUserTask(
+    projectName: string,
+    sessionId: string,
+    opts: { id?: string; prompt?: string; startedAt?: number; activate?: boolean; pending?: boolean },
+  ): ChatV2TaskUsage | undefined {
+    const task = this.createTask(projectName, sessionId, opts);
+    return this.stateSnapshot(projectName, sessionId).tasks?.find((item) => item.id === task.id);
+  }
+
+  private ensureTaskForExecution(projectName: string, sessionId: string, at?: number): void {
+    if (this.subagents.has(this.sessionKey(projectName, sessionId))) return;
+    const ledger = this.ensureUsageLedger(projectName, sessionId);
+    const pending = this.sortedTaskRecords(ledger).find((task) => task.pending && !task.closed);
+    if (pending) {
+      if (ledger.currentTaskId === pending.id) {
+        pending.pending = false;
+      } else {
+        const current = ledger.currentTaskId ? ledger.tasks.get(ledger.currentTaskId) : undefined;
+        if (!current || current.closed || current.rootDone) {
+          this.activateTask(projectName, sessionId, pending.id, at ?? pending.startedAt);
+        }
+      }
+    }
+    if (!ledger.currentTaskId) {
+      const task = this.createTask(projectName, sessionId, { startedAt: at ?? this.now(), activate: true });
+      ledger.currentTaskId = task.id;
+    }
+    const current = ledger.currentTaskId ? ledger.tasks.get(ledger.currentTaskId) : undefined;
+    if (current && !current.closed) {
+      current.rootDone = false;
+      delete current.rootDoneAt;
+      if (ledger.known) {
+        // Resuming the same task after a hidden background wait must not lose the earlier base,
+        // but a synthetic task created here may have been activated before cumulative was known.
+        if (current.base === undefined) current.base = subtractUsage(ledger.cumulative, current.incremental);
+      }
+    }
+  }
+
+  private markTaskTurnFinished(projectName: string, sessionId: string, at?: number): void {
+    if (this.subagents.has(this.sessionKey(projectName, sessionId))) return;
+    const ledger = this.usageLedgers.get(this.sessionKey(projectName, sessionId));
+    if (!ledger?.currentTaskId) return;
+    const task = ledger.tasks.get(ledger.currentTaskId);
+    if (!task || task.closed) return;
+    task.rootDone = true;
+    task.rootDoneAt = at ?? this.now();
+    this.tryCompleteTask(projectName, sessionId, task.rootDoneAt);
+  }
+
+  private hasActiveSubagentsInSubtree(projectName: string, rootSessionId: string): boolean {
+    const descendants = this.descendantSessionIds(projectName, rootSessionId);
+    descendants.delete(rootSessionId);
+    for (const childId of descendants) {
+      const meta = this.subagents.get(this.sessionKey(projectName, childId));
+      if (meta?.status === "running" || meta?.status === "waiting") return true;
+    }
+    return false;
+  }
+
+  private tryCompleteTask(projectName: string, rootSessionId: string, at?: number): void {
+    const key = this.sessionKey(projectName, rootSessionId);
+    if (this.subagents.has(key)) return;
+    const ledger = this.usageLedgers.get(key);
+    if (!ledger?.currentTaskId) return;
+    const task = ledger.tasks.get(ledger.currentTaskId);
+    if (!task || task.closed || !task.rootDone) return;
+    if (this.hasActiveSubagentsInSubtree(projectName, rootSessionId)) return;
+    if (this.hasActiveBackgroundJobsForSession(projectName, rootSessionId)) return;
+    if (task.completedAt === undefined) task.completedAt = task.rootDoneAt ?? at ?? this.now();
+  }
+
+  /**
+   * Reconcile authoritative cumulative usage (`Session.Info` / `session.usage.updated`). Higher
+   * values win over a stale snapshot, and tasks with no baseline yet adopt this cumulative value
+   * while keeping their already accumulated fallback delta.
+   */
+  noteSessionUsage(projectName: string, sessionId: string, usage: ChatV2Usage | undefined, opts?: { emit?: boolean }): boolean {
+    if (!usage) return false;
+    const ledger = this.ensureUsageLedger(projectName, sessionId);
+    const had = ledger.known;
+    const next = had ? maxUsage(usage, ledger.cumulative) : cloneUsage(usage);
+    const changed = !had || !usageEqual(next, ledger.cumulative);
+    ledger.known = true;
+    ledger.cumulative = next;
+    if (ledger.currentTaskId) {
+      const task = ledger.tasks.get(ledger.currentTaskId);
+      if (task && !task.closed && !task.base) {
+        const hasPriorTasks = ledger.taskOrder.some((id) => id !== task.id);
+        task.base = hasPriorTasks ? subtractUsage(next, task.incremental) : emptyUsage();
+      }
+    }
+    if (changed && opts?.emit !== false) this.emitUsageUpdate(projectName, sessionId);
+    return changed;
+  }
+
+  /** Fallback incremental usage (step/compaction/recorded) for servers without cumulative events. */
+  noteIncrementalUsage(projectName: string, sessionId: string, delta: ChatV2Usage | undefined, opts?: { emit?: boolean }): boolean {
+    if (!delta || !hasUsage(delta)) return false;
+    const ledger = this.ensureUsageLedger(projectName, sessionId);
+    ledger.eventAccumulated = addUsage(ledger.eventAccumulated, delta);
+    let changed = false;
+    if (!ledger.known) {
+      const task = ledger.currentTaskId ? ledger.tasks.get(ledger.currentTaskId) : undefined;
+      if (task && !task.closed) task.incremental = addUsage(task.incremental, delta);
+      changed = true;
+    }
+    if (changed && opts?.emit !== false) this.emitUsageUpdate(projectName, sessionId);
+    return changed;
+  }
+
+  private emitUsageUpdate(projectName: string, sessionId: string): void {
+    const rootId = this.rootSessionId(projectName, sessionId);
+    if (rootId !== sessionId) {
+      const rootKey = this.sessionKey(projectName, rootId);
+      if (this.states.has(rootKey)) {
+        this.emit({
+          type: "session",
+          projectName,
+          sessionId: rootId,
+          state: this.stateSnapshot(projectName, rootId),
+          notify: false,
+          usageOnly: true,
+        });
+      } else {
+        this.notifySubagentParent(projectName, sessionId);
+      }
+      return;
+    }
+    this.emit({
+      type: "session",
+      projectName,
+      sessionId,
+      state: this.stateSnapshot(projectName, sessionId),
+      notify: false,
+      usageOnly: true,
+    });
+  }
+
+  private findTaskIdForTimestamp(ledger: SessionUsageLedger | undefined, at?: number): string | undefined {
+    if (!ledger?.tasks.size) return undefined;
+    const tasks = this.sortedTaskRecords(ledger);
+    if (!tasks.length) return undefined;
+    if (at === undefined) return ledger.currentTaskId ?? tasks[tasks.length - 1]?.id;
+    let chosen = tasks[0];
+    for (const task of tasks) {
+      if ((task.startedAt ?? 0) <= at) chosen = task;
+      else break;
+    }
+    return chosen?.id;
+  }
+
+  private propagateSubagentAttribution(projectName: string, sessionId: string, rootKey: string, taskId: string): void {
+    const rootLedger = this.usageLedgers.get(rootKey);
+    const task = rootLedger?.tasks.get(taskId);
+    if (!task) return;
+    const key = this.sessionKey(projectName, sessionId);
+    const existing = this.subagentAttribution.get(key);
+    if (existing && (existing.rootKey !== rootKey || existing.taskId !== taskId)) {
+      this.usageLedgers.get(existing.rootKey)?.tasks.get(existing.taskId)?.subagentIds.delete(sessionId);
+    }
+    task.subagentIds.add(sessionId);
+    this.subagentAttribution.set(key, { rootKey, taskId });
+    for (const grandchild of this.subagentChildren.get(key) ?? []) {
+      this.propagateSubagentAttribution(projectName, grandchild, rootKey, taskId);
+    }
+  }
+
+  private attributeSubagent(projectName: string, childSessionId: string, startedAt?: number): void {
+    const childKey = this.sessionKey(projectName, childSessionId);
+    const meta = this.subagents.get(childKey);
+    if (!meta) return;
+    const parentKey = this.sessionKey(projectName, meta.parentSessionId);
+    const existing = this.subagentAttribution.get(childKey);
+    if (existing && this.usageLedgers.get(existing.rootKey)?.tasks.has(existing.taskId)) {
+      this.propagateSubagentAttribution(projectName, childSessionId, existing.rootKey, existing.taskId);
+      return;
+    }
+    const parentAttr = this.subagentAttribution.get(parentKey);
+    let rootKey: string;
+    let taskId: string | undefined;
+    if (parentAttr) {
+      rootKey = parentAttr.rootKey;
+      taskId = parentAttr.taskId;
+    } else {
+      const rootId = this.rootSessionId(projectName, meta.parentSessionId);
+      rootKey = this.sessionKey(projectName, rootId);
+      const rootLedger = this.usageLedgers.get(rootKey);
+      taskId = this.findTaskIdForTimestamp(rootLedger, startedAt ?? meta.startedAt)
+        ?? this.findTaskIdForTimestamp(rootLedger);
+    }
+    if (!taskId) return;
+    const rootLedger = this.usageLedgers.get(rootKey);
+    if (!rootLedger?.tasks.has(taskId)) return;
+    this.propagateSubagentAttribution(projectName, childSessionId, rootKey, taskId);
+  }
+
+  private reattributeSubagents(projectName: string, rootSessionId: string): void {
+    const prefix = `${projectName}::`;
+    const rootKey = this.sessionKey(projectName, rootSessionId);
+    for (const [childKey, meta] of [...this.subagents]) {
+      if (!childKey.startsWith(prefix)) continue;
+      const childId = childKey.slice(prefix.length);
+      if (this.rootSessionId(projectName, childId) !== rootSessionId) continue;
+      const existing = this.subagentAttribution.get(childKey);
+      if (existing && existing.rootKey === rootKey && this.usageLedgers.get(rootKey)?.tasks.has(existing.taskId)) {
+        this.usageLedgers.get(rootKey)?.tasks.get(existing.taskId)?.subagentIds.add(childId);
+        continue;
+      }
+      this.attributeSubagent(projectName, childId, meta.startedAt);
+    }
+  }
+
+  private dropEmptyTask(projectName: string, sessionId: string, taskId: string): void {
+    const ledger = this.usageLedgers.get(this.sessionKey(projectName, sessionId));
+    const task = ledger?.tasks.get(taskId);
+    if (!ledger || !task || task.closed || task.completedAt !== undefined) return;
+    if (hasUsage(this.taskOrchestratorUsage(ledger, task)) || task.subagentIds.size > 0) return;
+    ledger.tasks.delete(taskId);
+    ledger.taskOrder = ledger.taskOrder.filter((id) => id !== taskId);
+    if (ledger.currentTaskId === taskId) ledger.currentTaskId = undefined;
+  }
+
+  /** Restore persisted usage/tasks from the local cache before the server snapshot arrives. */
+  seedUsageFromCache(projectName: string, sessionId: string, usage?: ChatV2SessionUsage, tasks?: ChatV2TaskUsage[]): void {
+    if (!usage && !tasks?.length) return;
+    const ledger = this.ensureUsageLedger(projectName, sessionId);
+    if (usage) {
+      const incoming = cloneUsage(usage.orchestrator);
+      if (hasUsage(incoming) || usage.total || usage.subagents) {
+        ledger.cumulative = ledger.known ? maxUsage(incoming, ledger.cumulative) : incoming;
+        ledger.known = true;
+      }
+    }
+    if (!tasks?.length) return;
+    const sortedInput = [...tasks].sort((left, right) => (left.startedAt ?? 0) - (right.startedAt ?? 0) || left.id.localeCompare(right.id));
+    const lastInput = sortedInput[sortedInput.length - 1];
+    const rootKey = this.sessionKey(projectName, sessionId);
+    for (const item of sortedInput) {
+      let record = ledger.tasks.get(item.id);
+      if (!record) {
+        record = {
+          id: item.id,
+          ...(item.prompt ? { prompt: item.prompt } : {}),
+          ...(item.startedAt !== undefined ? { startedAt: item.startedAt } : {}),
+          ...(item.completedAt !== undefined ? { completedAt: item.completedAt } : {}),
+          order: ledger.taskOrder.length,
+          incremental: emptyUsage(),
+          finalOrchestrator: cloneUsage(item.orchestrator),
+          closed: true,
+          subagentIds: new Set<string>(),
+        };
+        ledger.tasks.set(item.id, record);
+        ledger.taskOrder.push(item.id);
+      }
+      for (const subagent of item.subagents) {
+        const childLedger = this.ensureUsageLedger(projectName, subagent.sessionId);
+        const incomingChild = cloneUsage(subagent.usage);
+        if (!childLedger.known) {
+          childLedger.cumulative = incomingChild;
+          childLedger.known = hasUsage(incomingChild);
+        } else if (hasUsage(incomingChild)) {
+          childLedger.cumulative = maxUsage(incomingChild, childLedger.cumulative);
+        }
+        record.subagentIds.add(subagent.sessionId);
+        const childKey = this.sessionKey(projectName, subagent.sessionId);
+        this.subagentAttribution.set(childKey, { rootKey, taskId: item.id });
+        if (!this.subagents.has(childKey)) {
+          const parentId = subagent.parentSessionId ?? sessionId;
+          const status: ChatV2SubagentStatus = subagent.status === "completed" || subagent.status === "failed" || subagent.status === "cancelled" || subagent.status === "waiting" || subagent.status === "running"
+            ? subagent.status
+            : "completed";
+          this.subagents.set(childKey, {
+            parentSessionId: parentId,
+            ...(subagent.agent ? { agent: subagent.agent } : {}),
+            ...(subagent.description ? { description: subagent.description } : {}),
+            ...(subagent.title ? { title: subagent.title } : {}),
+            status,
+            ...(item.startedAt !== undefined ? { startedAt: item.startedAt } : {}),
+            ...(item.completedAt !== undefined ? { completedAt: item.completedAt } : {}),
+          });
+          const parentKey = this.sessionKey(projectName, parentId);
+          let children = this.subagentChildren.get(parentKey);
+          if (!children) {
+            children = new Set<string>();
+            this.subagentChildren.set(parentKey, children);
+          }
+          children.add(subagent.sessionId);
+        }
+      }
+    }
+    if (!ledger.currentTaskId && lastInput) {
+      const lastRecord = ledger.tasks.get(lastInput.id);
+      if (lastRecord) {
+        for (const [id, record] of ledger.tasks) {
+          if (id !== lastRecord.id && !record.closed) {
+            record.closed = true;
+            if (!record.finalOrchestrator) record.finalOrchestrator = this.taskOrchestratorUsage(ledger, record);
+          }
+        }
+        lastRecord.closed = false;
+        lastRecord.finalOrchestrator = undefined;
+        const display = cloneUsage(lastInput.orchestrator);
+        if (ledger.known) {
+          lastRecord.base = subtractUsage(ledger.cumulative, display);
+          lastRecord.incremental = emptyUsage();
+        } else {
+          lastRecord.base = undefined;
+          lastRecord.incremental = display;
+        }
+        ledger.currentTaskId = lastRecord.id;
+      }
+    }
+    this.reattributeSubagents(projectName, sessionId);
+  }
+
+  /** Reconcile tasks from an authoritative history snapshot (session messages carry tokens/cost). */
+  seedUsageSnapshot(projectName: string, sessionId: string, opts: { infoUsage?: ChatV2Usage; messages: ChatV2Message[] }): void {
+    const key = this.sessionKey(projectName, sessionId);
+    const ledger = this.ensureUsageLedger(projectName, sessionId);
+    if (this.subagents.has(key)) {
+      if (opts.infoUsage) this.noteSessionUsage(projectName, sessionId, opts.infoUsage, { emit: false });
+      return;
+    }
+    const users = opts.messages
+      .filter((message) => message.role === "user" && Boolean(message.id))
+      .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0) || left.id.localeCompare(right.id));
+    if (!users.length) {
+      if (opts.infoUsage) this.noteSessionUsage(projectName, sessionId, opts.infoUsage, { emit: false });
+      this.reattributeSubagents(projectName, sessionId);
+      return;
+    }
+    const userTasks = users.map((message) => ({
+      id: message.id,
+      prompt: this.userMessagePrompt(message),
+      startedAt: message.createdAt,
+    }));
+    const usageMessages = opts.messages.filter((message) => message.usage && hasUsage(message.usage));
+    const historySums = new Map<string, ChatV2Usage>();
+    for (let index = 0; index < userTasks.length; index++) {
+      const start = userTasks[index].startedAt ?? 0;
+      const end = userTasks[index + 1]?.startedAt;
+      let sum = emptyUsage();
+      let any = false;
+      for (const message of usageMessages) {
+        const at = message.createdAt ?? 0;
+        if (at < start) continue;
+        if (end !== undefined && at >= end) continue;
+        if (message.usage && hasUsage(message.usage)) {
+          sum = addUsage(sum, message.usage);
+          any = true;
+        }
+      }
+      if (any) historySums.set(userTasks[index].id, sum);
+    }
+    const latestId = userTasks[userTasks.length - 1].id;
+    for (const event of userTasks) {
+      let record = ledger.tasks.get(event.id);
+      if (!record) {
+        record = {
+          id: event.id,
+          ...(event.prompt ? { prompt: event.prompt } : {}),
+          ...(event.startedAt !== undefined ? { startedAt: event.startedAt } : {}),
+          order: ledger.taskOrder.length,
+          incremental: emptyUsage(),
+          closed: event.id !== latestId,
+          subagentIds: new Set<string>(),
+        };
+        ledger.tasks.set(event.id, record);
+        ledger.taskOrder.push(event.id);
+      } else {
+        if (!record.prompt && event.prompt) record.prompt = event.prompt;
+        if (record.startedAt === undefined && event.startedAt !== undefined) record.startedAt = event.startedAt;
+      }
+    }
+    for (const event of userTasks) {
+      const record = ledger.tasks.get(event.id);
+      const sum = historySums.get(event.id);
+      if (!record || !sum) continue;
+      if (ledger.currentTaskId === event.id) {
+        if (!hasUsage(this.taskOrchestratorUsage(ledger, record))) {
+          if (ledger.known) {
+            record.base = subtractUsage(ledger.cumulative, sum);
+            record.incremental = emptyUsage();
+          } else {
+            record.incremental = cloneUsage(sum);
+          }
+        }
+      } else if (record.finalOrchestrator === undefined && !hasUsage(this.taskOrchestratorUsage(ledger, record))) {
+        record.finalOrchestrator = cloneUsage(sum);
+      }
+    }
+    if (!ledger.currentTaskId) {
+      const lastRecord = ledger.tasks.get(latestId);
+      if (lastRecord) {
+        for (const [id, record] of ledger.tasks) {
+          if (id === latestId) continue;
+          if (!record.closed) {
+            record.closed = true;
+            if (!record.finalOrchestrator) record.finalOrchestrator = this.taskOrchestratorUsage(ledger, record);
+          }
+          if (record.completedAt === undefined && lastRecord.startedAt !== undefined) record.completedAt = lastRecord.startedAt;
+        }
+        const lastSum = historySums.get(latestId);
+        lastRecord.closed = false;
+        lastRecord.finalOrchestrator = undefined;
+        if (ledger.known) {
+          const display = lastRecord.base !== undefined
+            ? this.taskOrchestratorUsage(ledger, lastRecord)
+            : (lastSum ?? emptyUsage());
+          lastRecord.base = subtractUsage(ledger.cumulative, display);
+          lastRecord.incremental = emptyUsage();
+        } else if (lastSum) {
+          lastRecord.incremental = cloneUsage(lastSum);
+        }
+        ledger.currentTaskId = latestId;
+      }
+    } else if (ledger.currentTaskId !== latestId) {
+      const latest = ledger.tasks.get(latestId);
+      if (latest && !latest.closed) this.activateTask(projectName, sessionId, latestId, latest.startedAt);
+    }
+    if (opts.infoUsage) this.noteSessionUsage(projectName, sessionId, opts.infoUsage, { emit: false });
+    this.reattributeSubagents(projectName, sessionId);
   }
 
   private jobKey(projectName: string, id: string): string {
@@ -462,6 +1127,13 @@ export class V2EventAdapter {
     };
     if (completedAt === undefined) delete next.completedAt;
     this.backgroundJobs.set(key, next);
+    const rootId = this.rootSessionId(projectName, next.sessionId);
+    const rootLedger = this.usageLedgers.get(this.sessionKey(projectName, rootId));
+    const currentTask = rootLedger?.currentTaskId ? rootLedger.tasks.get(rootLedger.currentTaskId) : undefined;
+    if (next.status === "running" && currentTask && !currentTask.closed && currentTask.completedAt !== undefined) {
+      delete currentTask.completedAt;
+    }
+    if (next.status !== "running") this.tryCompleteTask(projectName, rootId, next.completedAt ?? now);
     if (notify) this.notifyBackgroundJobChange(projectName, next.sessionId);
     return next;
   }
@@ -477,6 +1149,7 @@ export class V2EventAdapter {
       const info = asObj(raw);
       if (info) this.upsertBackgroundJob(projectName, info, false);
     }
+    this.tryCompleteTask(projectName, sessionId);
   }
 
   /** True while an active background job belongs to any of the given sessions (or the project). */
@@ -504,13 +1177,16 @@ export class V2EventAdapter {
     const prefix = `${projectName}::`;
     const now = this.now();
     const owners = new Set<string>();
+    const roots = new Set<string>();
     for (const [key, job] of [...this.backgroundJobs]) {
       if (!key.startsWith(prefix) || job.status !== "running") continue;
       if (sessionIds && !sessionIds.has(job.sessionId)) continue;
       this.backgroundJobs.set(key, { ...job, status: "cancelled", completedAt: now, updatedAt: now });
       owners.add(job.sessionId);
+      roots.add(this.rootSessionId(projectName, job.sessionId));
     }
     for (const owner of owners) this.notifyBackgroundJobChange(projectName, owner);
+    for (const root of roots) this.tryCompleteTask(projectName, root, now);
   }
 
   // ---------------------------------------------------------------------------------------
@@ -537,6 +1213,7 @@ export class V2EventAdapter {
       startedAt?: number;
       updatedAt?: number;
       completedAt?: number;
+      usage?: ChatV2Usage;
     },
     notify = true,
   ): void {
@@ -570,6 +1247,8 @@ export class V2EventAdapter {
     if (info?.title) childState.title = info.title;
     if (info?.updatedAt) childState.updatedAt = Math.max(childState.updatedAt ?? 0, info.updatedAt);
     if (info?.status) childState.status = info.status === "completed" ? "completed" : info.status === "failed" ? "failed" : info.status === "cancelled" ? "cancelled" : info.status === "waiting" ? "needs-input" : "running";
+    if (info?.usage) this.noteSessionUsage(projectName, childSessionId, info.usage, { emit: false });
+    this.attributeSubagent(projectName, childSessionId, info?.startedAt ?? meta.startedAt);
 
     if (notify) this.notifySubagentParent(projectName, childSessionId);
   }
@@ -609,6 +1288,7 @@ export class V2EventAdapter {
   markSubagentsStopped(projectName: string, sessionIds?: Set<string>): void {
     const prefix = `${projectName}::`;
     const now = this.now();
+    const roots = new Set<string>();
     for (const [key, meta] of this.subagents) {
       if (!key.startsWith(prefix)) continue;
       const childId = key.slice(prefix.length);
@@ -620,7 +1300,9 @@ export class V2EventAdapter {
       const childState = this.states.get(key);
       if (childState) childState.status = "cancelled";
       this.notifySubagentParent(projectName, childId);
+      roots.add(this.rootSessionId(projectName, childId));
     }
+    for (const root of roots) this.tryCompleteTask(projectName, root, now);
   }
 
   /**
@@ -659,6 +1341,7 @@ export class V2EventAdapter {
       const meta = this.subagents.get(key);
       if (!meta) continue;
       const childState = this.states.get(key);
+      const usage = this.ownUsageFor(projectName, sessionId);
       list.push({
         sessionId,
         parentSessionId: meta.parentSessionId,
@@ -671,6 +1354,7 @@ export class V2EventAdapter {
           ? { updatedAt: Math.max(meta.updatedAt ?? 0, childState?.updatedAt ?? 0) }
           : {}),
         ...(meta.completedAt !== undefined ? { completedAt: meta.completedAt } : {}),
+        ...(hasUsage(usage) ? { usage } : {}),
       });
     }
     return list.sort((left, right) => (left.startedAt ?? 0) - (right.startedAt ?? 0) || left.sessionId.localeCompare(right.sessionId));
@@ -688,6 +1372,7 @@ export class V2EventAdapter {
       else delete meta.completedAt;
     }
     meta.updatedAt = this.now();
+    if (isTerminalSubagentStatus(next)) this.tryCompleteTask(projectName, this.rootSessionId(projectName, sessionId));
     this.notifySubagentParent(projectName, sessionId);
   }
 
@@ -803,6 +1488,7 @@ export class V2EventAdapter {
     const key = this.sessionKey(projectName, sessionId);
     const startedAt = this.turnStarts.get(key);
     this.turnStarts.delete(key);
+    this.markTaskTurnFinished(projectName, sessionId, at);
     if (startedAt === undefined) return;
     const endedAt = at ?? this.now();
     this.state(projectName, sessionId).lastTurn = {
@@ -981,6 +1667,12 @@ export class V2EventAdapter {
   addLocalUserMessage(projectName: string, sessionId: string, message: ChatV2Message) {
     this.messages.set(message.id, message);
     this.localEcho.set(message.id, message);
+    this.noteUserTask(projectName, sessionId, {
+      id: message.id,
+      prompt: this.userMessagePrompt(message),
+      startedAt: message.createdAt,
+      activate: true,
+    });
     this.emit({ type: "message-upsert", projectName, sessionId, message });
   }
 
@@ -996,10 +1688,32 @@ export class V2EventAdapter {
     this.updateMessage(projectName, { ...merged, sessionId, status: preferredStatus(existing?.status, status) });
     // The server's message timestamp is the real start of the user task.
     this.noteTurnStart(projectName, sessionId, merged.createdAt);
+    if (merged.role === "user") {
+      const ledger = this.ensureUsageLedger(projectName, sessionId);
+      const task = ledger.tasks.get(messageId);
+      if (task) {
+        if (!task.prompt) task.prompt = this.userMessagePrompt(merged);
+        if (task.startedAt === undefined) task.startedAt = merged.createdAt;
+        if (task.pending && !task.closed) {
+          const current = ledger.currentTaskId ? ledger.tasks.get(ledger.currentTaskId) : undefined;
+          if (!current || current.closed || current.rootDone || current.id === task.id) {
+            this.activateTask(projectName, sessionId, task.id, merged.createdAt);
+          }
+        }
+      } else {
+        this.noteUserTask(projectName, sessionId, {
+          id: messageId,
+          prompt: this.userMessagePrompt(merged),
+          startedAt: merged.createdAt,
+          activate: true,
+        });
+      }
+    }
   }
 
   dropLocalUserMessage(projectName: string, sessionId: string, messageId: string) {
     this.localEcho.delete(messageId);
+    this.dropEmptyTask(projectName, sessionId, messageId);
     if (this.messages.delete(messageId)) {
       this.emit({ type: "message-remove", projectName, sessionId, messageId });
     }
@@ -1187,6 +1901,8 @@ export class V2EventAdapter {
       const title = str(payload.title) ?? str(info?.title);
       const updatedAt = num(payload.time) ?? num(asObj(info?.time)?.updated);
       this.setTitle(projectName, sessionId, title, updatedAt);
+      const infoUsage = parseOpenCodeUsage(info?.tokens ?? payload.tokens, num(info?.cost) ?? num(payload.cost));
+      if (infoUsage) this.noteSessionUsage(projectName, sessionId, infoUsage, { emit: false });
       this.setModel(projectName, sessionId, mapModelRef(info?.model) ?? mapModelRef(payload.model), false);
       this.emit({ type: "session", projectName, sessionId, state: this.stateSnapshot(projectName, sessionId) });
       const parentID = str(payload.parentID) ?? str(info?.parentID);
@@ -1194,11 +1910,22 @@ export class V2EventAdapter {
         this.registerSubagent(projectName, parentID, sessionId, {
           ...(str(payload.agent) || str(info?.agent) ? { agent: str(payload.agent) ?? str(info?.agent) } : {}),
           ...(title ? { title } : {}),
+          ...(infoUsage ? { usage: infoUsage } : {}),
           status: "running",
           startedAt: num(obj.created),
           updatedAt,
         });
       }
+      return;
+    }
+    if (type === "session.usage.updated") {
+      const usage = parseOpenCodeUsage(payload.tokens, num(payload.cost));
+      if (usage) this.noteSessionUsage(projectName, sessionId, usage);
+      return;
+    }
+    if (type === "session.usage.recorded") {
+      const usage = parseOpenCodeUsage(payload.tokens, num(payload.cost));
+      if (usage) this.noteIncrementalUsage(projectName, sessionId, usage);
       return;
     }
     // The TUI also switches the model per session; mirror it so the UI never shows a stale one.
@@ -1211,6 +1938,7 @@ export class V2EventAdapter {
     if (type === "session.execution.started") {
       this.executing.add(this.sessionKey(projectName, sessionId));
       this.noteTurnStart(projectName, sessionId, num(obj.created));
+      this.ensureTaskForExecution(projectName, sessionId, num(obj.created));
       this.setStatus(projectName, sessionId, "running");
       return;
     }
@@ -1279,6 +2007,20 @@ export class V2EventAdapter {
           parts: [{ id: `${inboxId}:text:0`, messageId: inboxId, sessionId, kind: "text", text, createdAt }],
         };
         this.updateMessage(projectName, message);
+        if (text.trim()) {
+          const ledger = this.ensureUsageLedger(projectName, sessionId);
+          const current = ledger.currentTaskId ? ledger.tasks.get(ledger.currentTaskId) : undefined;
+          if (!ledger.tasks.has(inboxId)) {
+            this.noteUserTask(projectName, sessionId, {
+              id: inboxId,
+              prompt: text.trim().slice(0, 500),
+              startedAt: createdAt,
+              // Queue behind a running task; activate when the inbox item is delivered.
+              activate: !current || current.closed || current.completedAt !== undefined || current.rootDone === true,
+              pending: Boolean(current && !current.closed && current.completedAt === undefined && !current.rootDone),
+            });
+          }
+        }
       }
       return;
     }
@@ -1497,6 +2239,8 @@ export class V2EventAdapter {
       // several steps. Files touched by the step are surfaced as patch parts (paths only —
       // OpenCode does not provide a diff here, so none is invented).
       if (type === "session.step.ended") {
+        const stepUsage = parseOpenCodeUsage(payload.tokens, num(payload.cost));
+        if (stepUsage) this.noteIncrementalUsage(projectName, sessionId, stepUsage);
         for (const file of arr(payload.files)) {
           const filePath = typeof file === "string" ? file : str(asObj(file)?.path);
           if (!filePath) continue;
@@ -1588,6 +2332,10 @@ export class V2EventAdapter {
     // ---- Compaction -----------------------------------------------------------------------
     if (type === "session.compaction.started" || type === "session.compaction.ended" || type === "session.compaction.failed") {
       const messageId = str(payload.inputID) ?? str(payload.assistantMessageID);
+      if (type === "session.compaction.ended" || type === "session.compaction.failed") {
+        const compactionUsage = parseOpenCodeUsage(payload.tokens, num(payload.cost));
+        if (compactionUsage) this.noteIncrementalUsage(projectName, sessionId, compactionUsage);
+      }
       if (!messageId) return;
       this.ensureMessage(projectName, sessionId, messageId, "assistant");
       const text = type === "session.compaction.started" ? "Compacting conversation…"
@@ -1604,12 +2352,12 @@ export class V2EventAdapter {
     if (type === "session.compaction.delta") return;
 
     // Event types that are deliberately not mirrored into the timeline (control plane only).
-    if (type === "session.instructions.updated" || type === "session.usage.updated" || type === "session.viewed"
+    if (type === "session.instructions.updated" || type === "session.viewed"
       || type === "session.synthetic" || type === "session.skill.activated" || type === "session.deleted"
       || type === "session.forked" || type === "session.archived" || type === "session.unarchived"
       || type === "session.moved" || type === "session.agent.selected"
       || type === "session.metadata.updated" || type === "session.permissions" || type === "session.revert.staged"
-      || type === "session.revert.cleared" || type === "session.revert.committed" || type === "session.usage.recorded"
+      || type === "session.revert.cleared" || type === "session.revert.committed"
       || type === "session.inbox.delivery.changed") {
       return;
     }
@@ -1680,6 +2428,15 @@ export class V2EventAdapter {
     }
     this.executing.delete(sessionKey);
     this.turnStarts.delete(sessionKey);
+    for (const ownedId of ownedSessions) {
+      const ownedKey = this.sessionKey(projectName, ownedId);
+      this.usageLedgers.delete(ownedKey);
+      const attribution = this.subagentAttribution.get(ownedKey);
+      if (attribution) {
+        this.usageLedgers.get(attribution.rootKey)?.tasks.get(attribution.taskId)?.subagentIds.delete(ownedId);
+        this.subagentAttribution.delete(ownedKey);
+      }
+    }
     this.states.delete(sessionKey);
   }
 }
