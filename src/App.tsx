@@ -1348,7 +1348,7 @@ export default function App() {
   const newSession = async () => {
     if (!project) return;
     await runAction(async () => {
-      const created = await window.opencode.createSession(project.name, project.backend === "codex" ? "codex" : "opencode");
+      const created = await window.opencode.createSession(project.name, activeBackend);
       await refresh();
       setState((current) => current ? {
         ...current,
@@ -3145,7 +3145,7 @@ export default function App() {
               ><FileText size={13} /> MD</button>
               <select
                 className="backend-select"
-                value={project.backend === "codex" ? "codex" : "opencode"}
+                value={activeBackend}
                 title={t("backendHint")}
                 onChange={(event) => void setProjectBackend(event.target.value === "codex" ? "codex" : "opencode")}
               >
