@@ -845,3 +845,8 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .environment-pill.codex.bad { color: #e7a198; }
 .environment-pill.checking { color: var(--muted); }
 .composer { position: relative; }
+
+/* Keep the composer resize grip on the top edge; locked backend badge lives in the footer. */
+.composer-resize { position: absolute; top: -5px; right: 12px; z-index: 6; width: 24px; height: 9px; margin: 0; }
+.composer-backend-locked.in-footer { margin-right: 6px; padding: 1px 6px; text-transform: none; letter-spacing: .2px; }
+.composer-hints { min-width: 0; }

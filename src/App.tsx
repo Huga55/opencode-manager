@@ -3853,14 +3853,8 @@ export default function App() {
                 ))}
               </div>
             )}
-            <div className="composer-backend-bar">
-              {backendLocked ? (
-                <span className={`composer-backend-locked ${activeBackend}`} title={t("backendLockedHint")}>
-                  <Lock size={11} />
-                  <span>{activeBackend === "codex" ? "Codex" : "OpenCode"}</span>
-                  <em>{t("backendLocked")}</em>
-                </span>
-              ) : (
+            {!backendLocked && (
+              <div className="composer-backend-bar">
                 <div className="composer-backend-switch" role="group" aria-label={t("agentBackend")}>
                   <span className="composer-backend-label">{t("agentBackend")}</span>
                   <button
@@ -3875,8 +3869,8 @@ export default function App() {
                   >Codex</button>
                   <span className="composer-backend-new">{t("backendChooseForNew")}</span>
                 </div>
-              )}
-            </div>
+              </div>
+            )}
             <textarea
               ref={textarea}
               value={draft}
@@ -3938,6 +3932,13 @@ export default function App() {
             />
             <div className="composer-footer">
               <div className="composer-hints">
+                {backendLocked && (
+                  <span className={`composer-backend-locked in-footer ${activeBackend}`} title={t("backendLockedHint")}>
+                    <Lock size={11} />
+                    <span>{activeBackend === "codex" ? "Codex" : "OpenCode"}</span>
+                    <em>{t("backendLocked")}</em>
+                  </span>
+                )}
                 <span>Shift</span><span>+</span><kbd>Enter</kbd><span>{t("forNewLine")}</span><kbd>Enter</kbd><span>{t("toSend")}</span>
                 <span className="composer-command-hint">{t("chatCommandsHint")}</span>
               </div>
