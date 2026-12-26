@@ -36,6 +36,27 @@ function startTurn(prompt, threadId, turnId, turnRequestId) {
   notify("item/started", { threadId, turnId, item: { id: "item_agent_1", type: "agentMessage", text: "", startedAtMs: now } });
   notify("item/agentMessage/delta", { threadId, turnId, itemId: "item_agent_1", delta: "Hello " });
   notify("item/agentMessage/delta", { threadId, turnId, itemId: "item_agent_1", delta: "world" });
+  if (prompt.includes("earlydone")) {
+    const at = now;
+    notify("turn/started", { threadId: "thr_early_child", turn: { id: "early_child_turn", status: "inProgress", startedAt: at } });
+    notify("item/started", { threadId: "thr_early_child", turnId: "early_child_turn", item: { id: "early_msg", type: "agentMessage", text: "Done early", startedAtMs: at } });
+    notify("turn/completed", { threadId: "thr_early_child", turn: { id: "early_child_turn", status: "completed", startedAt: at, completedAt: at, durationMs: 0 } });
+    // Even if a later collab snapshot still says running, the completed child must stay completed.
+    notify("item/completed", { threadId, turnId, item: { id: "item_early_collab", type: "collabToolCall", tool: "spawnAgent", status: "completed", senderThreadId: threadId, receiverThreadIds: ["thr_early_child"], agentsStates: { thr_early_child: { status: "running", message: null } }, completedAtMs: at } });
+    notify("item/completed", { threadId, turnId, item: { id: "item_agent_1", type: "agentMessage", text: "Early done root", completedAtMs: at } });
+    notify("turn/completed", { threadId, turn: { id: turnId, status: "completed", startedAt: now - 1000, completedAt: at, durationMs: 1000 } });
+    active = null;
+    return;
+  }
+  if (prompt.includes("stuck")) {
+    // Collab spawn reports a running agent, but no child events ever arrive; ending the root
+    // turn must not leave a permanent running subagent in the UI.
+    notify("item/started", { threadId, turnId, item: { id: "item_stuck_collab", type: "collabToolCall", tool: "spawnAgent", status: "inProgress", senderThreadId: threadId, receiverThreadIds: ["thr_stuck_child"], agentsStates: { thr_stuck_child: { status: "running", message: null } }, startedAtMs: now } });
+    notify("item/completed", { threadId, turnId, item: { id: "item_agent_1", type: "agentMessage", text: "Stopped all workers", completedAtMs: now } });
+    notify("turn/completed", { threadId, turn: { id: turnId, status: "completed", startedAt: now - 1000, completedAt: now, durationMs: 1000 } });
+    active = null;
+    return;
+  }
   if (prompt.includes("fanout")) {
     const childStart = now;
     // Current app-server: child events can arrive before any parent-side collab item or
@@ -55,6 +76,10 @@ function startTurn(prompt, threadId, turnId, turnRequestId) {
     notify("item/completed", { threadId, turnId, item: { id: "item_agent_1", type: "agentMessage", text: "Fanout done", completedAtMs: now + 20 } });
     notify("turn/completed", { threadId, turn: { id: turnId, status: "completed", startedAt: now - 1000, completedAt: now + 20, durationMs: 1020 } });
     active = null;
+    return;
+  }
+  if (prompt.includes("cyrillic")) {
+    finishTurn(active, "declined");
     return;
   }
   notify("item/started", { threadId, turnId, item: { id: "item_collab_1", type: "collabToolCall", tool: "spawn_agent", newThreadId: "thr_child", prompt: "Inspect repo", agentNickname: "explorer", agentStatus: "inProgress", startedAtMs: now } });
@@ -85,6 +110,21 @@ function startTurn(prompt, threadId, turnId, turnRequestId) {
 }
 function finishTurn(turn, decision) {
   const now = Date.now();
+  if (turn.prompt.includes("cyrillic")) {
+    const line = Buffer.from(JSON.stringify({
+      method: "item/completed",
+      params: { threadId: turn.threadId, turnId: turn.turnId, item: { id: "item_agent_1", type: "agentMessage", text: "Привет, мир! Проверка кириллицы.", completedAtMs: now } },
+    }) + "\\n", "utf8");
+    const cyrillicStart = line.indexOf(Buffer.from("Привет", "utf8"));
+    const cut = cyrillicStart + 1;
+    process.stdout.write(line.subarray(0, cut));
+    setTimeout(() => {
+      process.stdout.write(line.subarray(cut));
+      notify("turn/completed", { threadId: turn.threadId, turn: { id: turn.turnId, status: "completed", startedAt: now - 1000, completedAt: now, durationMs: 1000 } });
+      active = null;
+    }, 25);
+    return;
+  }
   const suffix = decision === "accept" || decision === "acceptForSession" ? " accepted" : "";
   notify("item/completed", { threadId: turn.threadId, turnId: turn.turnId, item: { id: "item_agent_1", type: "agentMessage", text: "Hello world" + suffix, completedAtMs: now } });
   notify("item/completed", { threadId: turn.threadId, turnId: turn.turnId, item: { id: "item_collab_1", type: "collabToolCall", tool: "spawn_agent", newThreadId: "thr_child", prompt: "Inspect repo", agentNickname: "explorer", agentStatus: "completed", completedAtMs: now } });
@@ -269,6 +309,73 @@ test("Codex fanout subagents use receiverThreadIds/agentsStates and keep comment
     const child = manager.cachedSession(PROJECT, "thr_fanout_child");
     assert.equal(child?.messages.some((message) => message.parts.some((part) => part.text === "Working done")), true);
     assert.equal(manager.isSubagentThread(PROJECT, "thr_fanout_child"), true);
+  } finally {
+    await manager.shutdown();
+    await fake.cleanup();
+  }
+});
+
+test("Codex does not keep finished, stale or stopped subagents running forever", async () => {
+  const runPrompt = async (prompt: string) => {
+    const fake = await createFakeCodex();
+    const log: string[] = [];
+    const manager = new CodexManager({ executable: fake.executable, log: (line) => log.push(line) });
+    try {
+      const cwd = process.cwd();
+      await manager.ensureThread(PROJECT, cwd, undefined, "Codex subagents", undefined);
+      const done = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`timed out; log=${log.join(" | ")}`)), 10_000);
+        const onEvent = (event: ChatV2Event) => {
+          if (event.type === "session" && event.sessionId === "thr_test" && event.state.status === "completed") {
+            clearTimeout(timer);
+            manager.off("event", onEvent);
+            resolve();
+          }
+        };
+        manager.on("event", onEvent);
+      });
+      await manager.prompt(PROJECT, cwd, "thr_test", prompt);
+      await done;
+      return await manager.getSnapshot(PROJECT, cwd, "thr_test");
+    } finally {
+      await manager.shutdown();
+      await fake.cleanup();
+    }
+  };
+
+  const early = await runPrompt("earlydone");
+  assert.equal(early.state.subagents?.find((item) => item.sessionId === "thr_early_child")?.status, "completed");
+
+  const stuckSnapshot = await runPrompt("stuck");
+  const stuck = stuckSnapshot.state.subagents?.find((item) => item.sessionId === "thr_stuck_child");
+  assert.ok(stuck);
+  assert.equal(stuck.status, "cancelled");
+  assert.equal(stuckSnapshot.state.subagents?.some((item) => item.status === "running" || item.status === "waiting"), false);
+});
+
+test("Codex stdout decoding preserves Cyrillic split across pipe chunks", async () => {
+  const fake = await createFakeCodex();
+  const log: string[] = [];
+  const manager = new CodexManager({ executable: fake.executable, log: (line) => log.push(line) });
+  try {
+    const cwd = process.cwd();
+    await manager.ensureThread(PROJECT, cwd, undefined, "Codex encoding", undefined);
+    const completed = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out; log=${log.join(" | ")}`)), 10_000);
+      manager.on("event", (event: ChatV2Event) => {
+        if (event.type === "session" && event.sessionId === "thr_test" && event.state.status === "completed") {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+    await manager.prompt(PROJECT, cwd, "thr_test", "cyrillic");
+    await completed;
+    const snap = await manager.getSnapshot(PROJECT, cwd, "thr_test");
+    const assistant = snap.messages.find((message) => message.id === "item_agent_1");
+    const text = assistant?.parts.find((part) => part.kind === "text")?.text;
+    assert.equal(text, "Привет, мир! Проверка кириллицы.");
+    assert.equal(text?.includes("\uFFFD"), false);
   } finally {
     await manager.shutdown();
     await fake.cleanup();

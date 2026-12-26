@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { StringDecoder } from "node:string_decoder";
 import type {
   ChatV2ContextUsage,
   ChatV2Event,
@@ -448,19 +449,25 @@ export class CodexManager extends EventEmitter {
     };
     this.servers.set(projectName, server);
     let stderr = "";
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     child.stderr.on("data", (chunk: Buffer) => {
-      const text = chunk.toString();
+      const text = stderrDecoder.write(chunk);
       stderr = `${stderr}${text}`.slice(-2000);
       for (const line of text.split(/\r?\n/)) {
         if (line.trim()) this.log(`stderr: ${line.slice(0, 500)}`);
       }
     });
-    child.stdout.on("data", (chunk: Buffer) => this.handleStdout(server, chunk.toString()));
+    child.stdout.on("data", (chunk: Buffer) => this.handleStdout(server, stdoutDecoder.write(chunk)));
     child.on("error", (error) => {
       this.log(`process error: ${errorMessageOf(error)}`);
       this.failServer(server, `Codex process error: ${errorMessageOf(error)}`);
     });
     child.on("close", (code, signal) => {
+      const stdoutTail = stdoutDecoder.end();
+      if (stdoutTail) this.handleStdout(server, stdoutTail);
+      const stderrTail = stderrDecoder.end();
+      if (stderrTail) stderr = `${stderr}${stderrTail}`.slice(-2000);
       if (server.closing) return;
       const reason = stderr.trim().split(/\r?\n/).slice(-2).join(" | ");
       this.failServer(server, `Codex app-server exited (code ${code ?? "null"}${signal ? `, ${signal}` : ""})${reason ? `: ${reason}` : ""}`);
@@ -937,6 +944,20 @@ export class CodexManager extends EventEmitter {
     return { usage, ...(tasks.length ? { tasks } : {}) };
   }
 
+  private terminalStatusFromThreadState(state: CodexThreadState): ChatV2SubagentStatus | undefined {
+    if (state.activeTurnId || state.status === "running" || state.status === "starting" || state.status === "waiting" || state.status === "needs-input") return undefined;
+    const outcome = state.lastTurn?.outcome;
+    if (outcome === "failed" || outcome === "cancelled" || outcome === "completed") return outcome;
+    if (state.status === "failed" || state.status === "cancelled" || state.status === "completed") return state.status;
+    return undefined;
+  }
+
+  private effectiveSubagentStatus(child: CodexThreadState): ChatV2SubagentStatus {
+    if (isTerminalSubagentStatus(child.subagentStatus)) return child.subagentStatus!;
+    const derived = this.terminalStatusFromThreadState(child);
+    return derived ?? child.subagentStatus ?? "running";
+  }
+
   private subagentUsage(projectName: string, childThreadId: string): ChatV2TaskUsage["subagents"][number] | undefined {
     const child = this.threads.get(this.threadKey(projectName, childThreadId));
     if (!child) return undefined;
@@ -946,7 +967,7 @@ export class CodexManager extends EventEmitter {
       ...(child.subagentAgent ? { agent: child.subagentAgent } : {}),
       ...(child.title ? { title: child.title } : {}),
       ...(child.subagentDescription ? { description: child.subagentDescription } : {}),
-      status: child.subagentStatus ?? (child.parentThreadId ? "running" : undefined),
+      status: child.parentThreadId ? this.effectiveSubagentStatus(child) : child.subagentStatus,
       usage: this.threadOwnUsage(child),
     };
   }
@@ -961,7 +982,7 @@ export class CodexManager extends EventEmitter {
         ...(child.subagentAgent ? { agent: child.subagentAgent } : {}),
         ...(child.subagentDescription ? { description: child.subagentDescription } : {}),
         ...(child.title ? { title: child.title } : {}),
-        status: child.subagentStatus ?? (child.status === "failed" ? "failed" : child.status === "cancelled" ? "cancelled" : child.status === "completed" ? "completed" : "running"),
+        status: this.effectiveSubagentStatus(child),
         ...(child.subagentStartedAt !== undefined ? { startedAt: child.subagentStartedAt } : {}),
         ...(child.updatedAt !== undefined ? { updatedAt: child.updatedAt } : {}),
         ...(child.subagentCompletedAt !== undefined ? { completedAt: child.subagentCompletedAt } : {}),
@@ -1261,13 +1282,23 @@ export class CodexManager extends EventEmitter {
       for (const subagent of cachedTask.subagents) {
         const parentId = subagent.parentSessionId ?? state.threadId;
         if (subagent.sessionId !== state.threadId) {
+          const existing = this.threads.get(this.threadKey(state.projectName, subagent.sessionId));
+          const knownTerminal = existing
+            ? (isTerminalSubagentStatus(existing.subagentStatus) ? existing.subagentStatus! : this.terminalStatusFromThreadState(existing))
+            : undefined;
+          let status: ChatV2SubagentStatus = subagent.status === "failed" || subagent.status === "cancelled" || subagent.status === "completed" || subagent.status === "waiting" || subagent.status === "running"
+            ? subagent.status
+            : "completed";
+          const parentActive = state.status === "running" || state.status === "starting" || state.status === "waiting" || state.status === "needs-input" || Boolean(state.activeTurnId);
+          // A cached "running"/"waiting" child from the previous process has no live event source
+          // anymore; do not resurrect a permanent spinner when the thread is loaded later.
+          if ((status === "running" || status === "waiting") && !parentActive) status = "completed";
+          if (knownTerminal && (status === "running" || status === "waiting")) status = knownTerminal;
           this.registerSubagentThread(state.projectName, parentId, subagent.sessionId, {
             ...(subagent.agent ? { agent: subagent.agent } : {}),
             ...(subagent.title ? { title: subagent.title } : {}),
             ...(subagent.description ? { description: subagent.description } : {}),
-            status: subagent.status === "failed" || subagent.status === "cancelled" || subagent.status === "completed" || subagent.status === "waiting" || subagent.status === "running"
-              ? subagent.status
-              : "completed",
+            status,
           });
           const child = this.ensureThreadState(state.projectName, subagent.sessionId, state.cwd);
           const usage = cloneUsage(subagent.usage);
@@ -1519,14 +1550,49 @@ export class CodexManager extends EventEmitter {
         state = this.stateForThreadEvent(server, threadId);
       }
       const status = str(asObj(params.status)?.type) ?? str(params.status);
-      if (status === "active") state.status = "running";
-      else if (status === "idle" && !state.activeTurnId) state.status = state.lastTurn?.outcome === "failed" ? "failed" : state.lastTurn?.outcome === "cancelled" ? "cancelled" : state.messages.size ? "completed" : "idle";
+      const statusKey = status ? normalizeEnumKey(status) : "";
+      if (statusKey === "active") {
+        state.status = "running";
+      } else if (statusKey === "idle") {
+        // Trust the thread-level idle state even if turn/completed was missed; otherwise a
+        // stale activeTurnId keeps a subagent (and the composer spinner) alive forever.
+        state.activeTurnId = undefined;
+        state.status = state.lastTurn?.outcome === "failed"
+          ? "failed"
+          : state.lastTurn?.outcome === "cancelled"
+            ? "cancelled"
+            : state.messages.size
+              ? "completed"
+              : "idle";
+      } else if (statusKey === "systemerror") {
+        state.activeTurnId = undefined;
+        state.status = "failed";
+        state.error ??= str(params.error) ?? "Codex thread entered a system error state";
+      }
       const at = this.now();
       if (state.parentThreadId) {
-        const next: ChatV2SubagentStatus = state.status === "running" ? "running" : state.status === "completed" || state.status === "failed" || state.status === "cancelled" ? state.status : (state.subagentStatus ?? "running");
+        let next: ChatV2SubagentStatus;
+        if (state.status === "running") next = "running";
+        else if (state.status === "failed") next = "failed";
+        else if (state.status === "cancelled") next = "cancelled";
+        else if (state.status === "completed") next = "completed";
+        else next = state.subagentStatus === "waiting" ? "waiting" : (state.subagentStatus ?? "running");
+        if (state.status === "idle" && !state.messages.size) next = "cancelled";
         this.setSubagentStatus(state, next, at);
       } else {
-        this.emitSession(state);
+        if (state.status === "completed" || state.status === "failed" || state.status === "cancelled") {
+          this.finalizeLingeringSubagents(state, state.status, at);
+        }
+        this.emitSession(state, at);
+      }
+      return;
+    }
+    if (method === "thread/closed" || method === "thread/archived" || method === "thread/deleted") {
+      const threadId = str(params.threadId) ?? str(params.thread_id) ?? str(asObj(params.thread)?.id);
+      const state = threadId ? this.threads.get(this.threadKey(server.projectName, threadId)) : undefined;
+      if (state?.parentThreadId && !isTerminalSubagentStatus(state.subagentStatus)) {
+        const derived = this.terminalStatusFromThreadState(state);
+        this.setSubagentStatus(state, derived ?? "cancelled", this.now());
       }
       return;
     }
@@ -1877,6 +1943,7 @@ export class CodexManager extends EventEmitter {
       this.propagateChildUsage(state);
       return;
     }
+    this.finalizeLingeringSubagents(state, outcome, completedAt);
     for (const request of state.pendingPermissions) {
       this.emit("event", { type: "permission-resolved", projectName: state.projectName, sessionId: threadId, requestId: request.id });
     }
@@ -1888,6 +1955,20 @@ export class CodexManager extends EventEmitter {
     state.pendingRequests.clear();
     this.emitSession(state, completedAt);
     void this.saveCache(state).catch((error) => this.log(`cache save failed thread=${threadId}: ${errorMessageOf(error)}`));
+  }
+
+  private finalizeLingeringSubagents(root: CodexThreadState, outcome: ChatV2TurnOutcome, at: number): void {
+    for (const childId of this.childThreadIds(root.projectName, root.threadId)) {
+      const child = this.threads.get(this.threadKey(root.projectName, childId));
+      if (!child || isTerminalSubagentStatus(child.subagentStatus)) continue;
+      const derived = this.terminalStatusFromThreadState(child);
+      const next: ChatV2SubagentStatus = derived ?? (outcome === "failed" ? "failed" : "cancelled");
+      child.subagentStatus = next;
+      child.subagentCompletedAt ??= at;
+      child.activeTurnId = undefined;
+      child.status = next;
+      child.updatedAt = at;
+    }
   }
 
   private handleItemEvent(server: CodexServer, threadId: string, started: boolean, item: Json, params: Json): void {
@@ -1975,9 +2056,12 @@ export class CodexManager extends EventEmitter {
           status = existing?.subagentStatus ?? "running";
         }
       }
-      if (existing && isTerminalSubagentStatus(existing.subagentStatus) && status === "running"
+      const knownTerminal = existing
+        ? (isTerminalSubagentStatus(existing.subagentStatus) ? existing.subagentStatus! : this.terminalStatusFromThreadState(existing))
+        : undefined;
+      if (knownTerminal && status === "running"
         && tool !== "resumeagent" && tool !== "followuptask" && tool !== "followup") {
-        status = existing.subagentStatus ?? status;
+        status = knownTerminal;
       }
       this.registerSubagentThread(projectName, parent.threadId, childId, {
         ...(agent ? { agent } : {}),
