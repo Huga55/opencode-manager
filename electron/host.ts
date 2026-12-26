@@ -214,6 +214,8 @@ export class OpenCodeHost extends EventEmitter {
   private codexForwardQueue: Promise<void> = Promise.resolve();
   /** Internal OpenCode sessions created only for Codex dynamic-tool delegation; hidden from UI/sync. */
   private delegatedOpenCodeSessions = new Set<string>();
+  /** Kept hidden OpenCode conversations for `context: "continue"` delegations, keyed by project + Codex thread. */
+  private delegatedOpenCodePersistent = new Map<string, { projectName: string; sessionId: string; rootThreadId: string; callerThreadId: string }>();
   private delegationChain: Promise<void> = Promise.resolve();
   /** One writing agent per project+backend; prevents Codex and OpenCode editing simultaneously. */
   private projectRunLocks = new Map<string, { backend: AgentBackend; sessions: Set<string> }>();
@@ -403,6 +405,10 @@ export class OpenCodeHost extends EventEmitter {
     const session = project.sessions[sessionIndex];
     if (sessionBackend(session) === "codex") {
       if (session.codexThreadId) await this.getCodex().deleteSession(projectName, session.codexThreadId).catch((error) => this.logLine(`[codex] delete failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`));
+      if (session.codexThreadId) {
+        await this.releaseDelegatedPersistent((entry) => entry.projectName === projectName && entry.rootThreadId === session.codexThreadId)
+          .catch((error: unknown) => this.logLine(`[codex] persistent cleanup failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`));
+      }
       this.codexLocalIds.delete(session.codexThreadId ?? "");
       this.releaseProjectRunLock(projectName, sessionId);
     } else {
@@ -1671,13 +1677,55 @@ export class OpenCodeHost extends EventEmitter {
         : undefined;
       const model = (contractor && codexSession?.codexContractorModel) || project.model || DEFAULT_MODEL;
       const mgr = this.getChatV2();
-      const ensured = await mgr.ensureSession(project.name, cwd, sbx, undefined, "Codex delegation", model);
-      const sessionId = ensured.id;
-      this.delegatedOpenCodeSessions.add(sessionId);
+      const persistentKey = `${project.name}::${request.threadId}`;
+      let sessionId: string | undefined;
+      let reusedPersistent = false;
+      if (request.context === "continue") {
+        const existing = this.delegatedOpenCodePersistent.get(persistentKey);
+        if (existing) {
+          try {
+            const ensured = await mgr.ensureSession(project.name, cwd, sbx, existing.sessionId, "Codex delegation", model);
+            sessionId = ensured.id || existing.sessionId;
+            reusedPersistent = true;
+          } catch (error) {
+            this.logLine(`[codex] delegate resume failed project=${project.name} session=${existing.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+            this.delegatedOpenCodePersistent.delete(persistentKey);
+            await mgr.deleteSession(project.name, cwd, sbx, existing.sessionId).catch((cleanupError: unknown) => {
+              this.logLine(`[codex] delegate stale cleanup failed session=${existing.sessionId}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
+            });
+            this.delegatedOpenCodeSessions.delete(existing.sessionId);
+          }
+        }
+      } else {
+        // A fresh delegation starts with empty context and resets any kept conversation for this caller.
+        const previous = this.delegatedOpenCodePersistent.get(persistentKey);
+        if (previous) {
+          this.delegatedOpenCodePersistent.delete(persistentKey);
+          await mgr.deleteSession(project.name, cwd, sbx, previous.sessionId).catch((error: unknown) => {
+            this.logLine(`[codex] delegate reset cleanup failed session=${previous.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+          });
+          this.delegatedOpenCodeSessions.delete(previous.sessionId);
+        }
+      }
+      if (!sessionId) {
+        const ensured = await mgr.ensureSession(project.name, cwd, sbx, undefined, "Codex delegation", model);
+        sessionId = ensured.id;
+      }
+      const activeSessionId = sessionId;
+      this.delegatedOpenCodeSessions.add(activeSessionId);
+      if (request.context === "continue") {
+        this.delegatedOpenCodePersistent.set(persistentKey, {
+          projectName: project.name,
+          sessionId: activeSessionId,
+          rootThreadId,
+          callerThreadId: request.threadId,
+        });
+      }
       let listener: ((event: V2Event) => void) | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let keepPersistent = false;
       try {
-        this.logLine(`[codex] delegate opencode start project=${project.name} thread=${request.threadId} call=${request.callId} model=${model}${contractor ? ` contractor=${contractor.id}` : ""} chars=${request.prompt.length}`);
+        this.logLine(`[codex] delegate opencode start project=${project.name} thread=${request.threadId} call=${request.callId} model=${model} context=${request.context}${reusedPersistent ? " reused=1" : ""}${contractor ? ` contractor=${contractor.id}` : ""} chars=${request.prompt.length}`);
         let resolveDone: (() => void) | undefined;
         let rejectDone: ((error: Error) => void) | undefined;
         const completion = new Promise<void>((resolve, reject) => {
@@ -1689,7 +1737,7 @@ export class OpenCodeHost extends EventEmitter {
         void completion.catch(() => undefined);
         listener = (event: V2Event) => {
           if (event.projectName !== project.name) return;
-          const delegatedEvent = event.sessionId === sessionId || this.isDelegatedOpenCodeEvent(event.projectName, event.sessionId);
+          const delegatedEvent = event.sessionId === activeSessionId || this.isDelegatedOpenCodeEvent(event.projectName, event.sessionId);
           if (event.type === "permission" && delegatedEvent) {
             void mgr.replyPermission(project.name, cwd, sbx, event.sessionId, event.request.id, "always").catch((error: unknown) => {
               this.logLine(`[codex] delegate permission auto-reply failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1700,7 +1748,7 @@ export class OpenCodeHost extends EventEmitter {
             rejectDone?.(new Error("OpenCode asked for user input during a delegated task."));
             return;
           }
-          if (event.type !== "session" || event.sessionId !== sessionId) return;
+          if (event.type !== "session" || event.sessionId !== activeSessionId) return;
           const sessionState = event.state;
           const runningSubagent = Boolean(sessionState.subagents?.some((item) => item.status === "running" || item.status === "waiting"));
           const runningJob = Boolean(sessionState.backgroundJobs?.some((item) => item.status === "running"));
@@ -1712,9 +1760,9 @@ export class OpenCodeHost extends EventEmitter {
         mgr.on("event", listener);
         timer = setTimeout(() => rejectDone?.(new Error("OpenCode delegation timed out after 15 minutes.")), 15 * 60 * 1000);
         timer.unref?.();
-        await mgr.prompt(project.name, cwd, sbx, sessionId, request.prompt, undefined, model);
+        await mgr.prompt(project.name, cwd, sbx, activeSessionId, request.prompt, undefined, model);
         await completion;
-        const snap = await mgr.getSnapshot(project.name, cwd, sbx, sessionId);
+        const snap = await mgr.getSnapshot(project.name, cwd, sbx, activeSessionId);
         const assistant = [...snap.messages].reverse().find((message) =>
           message.role === "assistant" && message.parts.some((part) => part.kind === "text" && part.text?.trim()));
         const text = assistant?.parts
@@ -1724,25 +1772,53 @@ export class OpenCodeHost extends EventEmitter {
           .trim() ?? "";
         if (!text) throw new Error("OpenCode finished without a text response.");
         const result = text.length > 16_000 ? `${text.slice(0, 16_000)}\n…(truncated; ask for a narrower summary if needed)` : text;
-        this.logLine(`[codex] delegate opencode done project=${project.name} call=${request.callId} chars=${result.length}`);
+        if (request.context === "continue") keepPersistent = true;
+        this.logLine(`[codex] delegate opencode done project=${project.name} call=${request.callId} context=${request.context}${keepPersistent ? " kept=1" : ""} chars=${result.length}`);
         return result;
       } catch (error) {
-        await mgr.interrupt(project.name, cwd, sbx, sessionId).catch((interruptError: unknown) => {
+        await mgr.interrupt(project.name, cwd, sbx, activeSessionId).catch((interruptError: unknown) => {
           this.logLine(`[codex] delegate interrupt failed: ${interruptError instanceof Error ? interruptError.message : String(interruptError)}`);
         });
         throw error;
       } finally {
         if (listener) mgr.off("event", listener);
         if (timer) clearTimeout(timer);
-        await mgr.deleteSession(project.name, cwd, sbx, sessionId).catch((error: unknown) => {
-          this.logLine(`[codex] delegate cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
-        });
-        this.delegatedOpenCodeSessions.delete(sessionId);
+        if (!keepPersistent) {
+          await mgr.deleteSession(project.name, cwd, sbx, activeSessionId).catch((error: unknown) => {
+            this.logLine(`[codex] delegate cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+          });
+          this.delegatedOpenCodeSessions.delete(activeSessionId);
+          const kept = this.delegatedOpenCodePersistent.get(persistentKey);
+          if (kept?.sessionId === activeSessionId) this.delegatedOpenCodePersistent.delete(persistentKey);
+        }
       }
     };
     const result = this.delegationChain.then(run, run);
     this.delegationChain = result.then(() => undefined, () => undefined);
     return result;
+  }
+
+  /** Best-effort cleanup of kept hidden OpenCode conversations for deleted Codex sessions or shutdown. */
+  private async releaseDelegatedPersistent(filter: (entry: { projectName: string; sessionId: string; rootThreadId: string; callerThreadId: string }) => boolean): Promise<void> {
+    const entries = [...this.delegatedOpenCodePersistent.entries()].filter(([, entry]) => filter(entry));
+    if (!entries.length) return;
+    for (const [key] of entries) this.delegatedOpenCodePersistent.delete(key);
+    const mgr = this.chatV2;
+    if (!mgr) {
+      for (const [, entry] of entries) this.delegatedOpenCodeSessions.delete(entry.sessionId);
+      return;
+    }
+    const state = await this.loadState().catch(() => undefined);
+    for (const [, entry] of entries) {
+      if (state?.workspacePath) {
+        const cwd = projectPath(state.workspacePath, entry.projectName);
+        const sbx = state.sandbox ? sandboxExecutable(state) : null;
+        await mgr.deleteSession(entry.projectName, cwd, sbx, entry.sessionId).catch((error: unknown) => {
+          this.logLine(`[codex] persistent delegation cleanup failed session=${entry.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      }
+      this.delegatedOpenCodeSessions.delete(entry.sessionId);
+    }
   }
 
   async promptV2(projectName: string, sessionId: string, prompt: string, sandbox: boolean, enforceIdle = false, delivery?: ChatV2Delivery): Promise<{ opencodeSessionId: string; userMessageId: string }> {
@@ -2071,6 +2147,17 @@ export class OpenCodeHost extends EventEmitter {
       await this.syncServer?.stop();
     } catch (error) {
       this.logLine(`[host] sync shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (this.delegatedOpenCodePersistent.size) {
+      await Promise.race([
+        this.releaseDelegatedPersistent(() => true).catch((error: unknown) => {
+          this.logLine(`[host] persistent delegation shutdown cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+        }),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 1500);
+          timer.unref?.();
+        }),
+      ]);
     }
     try {
       this.chatV2?.shutdown();

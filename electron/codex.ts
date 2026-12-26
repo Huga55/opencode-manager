@@ -42,6 +42,8 @@ export type CodexDelegationRequest = {
   callId: string;
   turnId?: string;
   prompt: string;
+  /** `fresh` discards the temporary OpenCode session; `continue` keeps/reuses it per Codex thread. */
+  context: "fresh" | "continue";
 };
 
 export type CodexManagerOptions = {
@@ -61,7 +63,9 @@ const OPENCODE_DELEGATE_TOOL = {
     "Delegate a self-contained subtask to the OpenCode agent running on the same project.",
     "OpenCode uses the user's OpenCode model and quota, works on the same files, and returns its final answer to you.",
     "Use it to save Codex quota on mechanical edits, documentation, test runs, repository searches/summaries, or independent verification.",
-    "Every call starts a fresh OpenCode conversation with no memory of previous delegated tasks or of other Codex subagents, so include all relevant paths, requirements, constraints and acceptance criteria in the prompt.",
+    "Each call starts with empty OpenCode context by default (context: \"fresh\") and discards its temporary session afterwards.",
+    "Use context: \"continue\" when a follow-up task should reuse the same hidden OpenCode conversation from earlier calls by this same Codex thread/subagent; the first \"continue\" call starts that conversation and later ones keep its context. A \"fresh\" call resets any kept conversation for this caller.",
+    "Different Codex subagents have separate OpenCode conversations.",
     "Only one delegated task runs at a time; wait for the result and verify the changes before finishing the user's task.",
   ].join(" "),
   inputSchema: {
@@ -70,6 +74,11 @@ const OPENCODE_DELEGATE_TOOL = {
       prompt: {
         type: "string",
         description: "Complete, self-contained instructions and context for the OpenCode agent.",
+      },
+      context: {
+        type: "string",
+        enum: ["fresh", "continue"],
+        description: "Use fresh (default) for an independent task with empty context. Use continue to keep/reuse this caller's hidden OpenCode conversation across follow-up tasks; a fresh call resets it.",
       },
     },
     required: ["prompt"],
@@ -701,11 +710,17 @@ export class CodexManager extends EventEmitter {
       }
       const callId = str(params.callId) ?? str(params.call_id) ?? String(rpcId);
       const turnId = str(params.turnId) ?? str(params.turn_id);
-      this.log(`delegate start thread=${threadId} call=${callId} chars=${prompt.length}`);
-      void delegate({ projectName: server.projectName, threadId, callId, ...(turnId ? { turnId } : {}), prompt: prompt.trim() })
+      const rawContext = (str(args.context) ?? str(args.contextMode) ?? "fresh").trim().toLowerCase();
+      if (rawContext !== "fresh" && rawContext !== "continue") {
+        this.respond(server, rpcId, { success: false, errorMessage: 'The context argument must be "fresh" or "continue".' });
+        return;
+      }
+      const context = rawContext;
+      this.log(`delegate start thread=${threadId} call=${callId} context=${context} chars=${prompt.length}`);
+      void delegate({ projectName: server.projectName, threadId, callId, ...(turnId ? { turnId } : {}), prompt: prompt.trim(), context })
         .then((text) => {
           this.respond(server, rpcId, { success: true, contentItems: [{ type: "inputText", text }] });
-          this.log(`delegate ok thread=${threadId} call=${callId} chars=${text.length}`);
+          this.log(`delegate ok thread=${threadId} call=${callId} context=${context} chars=${text.length}`);
         })
         .catch((error: unknown) => {
           const message = errorMessageOf(error);
@@ -2593,6 +2608,9 @@ export class CodexManager extends EventEmitter {
       const delegate = tool === "opencode_delegate";
       const existingPart = state.messages.get(id)?.parts.find((part) => part.id === `${id}:tool`);
       const existingPrompt = str(existingPart?.metadata?.prompt);
+      const contextMode = (str(args?.context) ?? str(existingPart?.metadata?.context) ?? "fresh").trim().toLowerCase() === "continue"
+        ? "continue"
+        : "fresh";
       const rawPrompt = delegate
         ? (str(args?.prompt) ?? str(args?.task) ?? str(args?.message) ?? existingPrompt ?? existingPart?.input ?? "")
         : "";
@@ -2620,6 +2638,7 @@ export class CodexManager extends EventEmitter {
           type: "dynamicToolCall",
           itemId: id,
           tool,
+          ...(delegate ? { context: contextMode } : {}),
           ...(delegate && rawPrompt ? { prompt: short(rawPrompt, 12_000) } : {}),
         },
         createdAt,

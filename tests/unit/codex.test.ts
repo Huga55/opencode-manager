@@ -48,9 +48,12 @@ function startTurn(prompt, threadId, turnId, turnRequestId) {
     return;
   }
   if (prompt.includes("delegate")) {
-    notify("item/started", { threadId, turnId, item: { id: "item_delegate_1", type: "dynamicToolCall", tool: "opencode_delegate", arguments: { prompt: "Do delegated work" }, status: "inProgress", startedAtMs: now } });
+    const delegateArgs = prompt.includes("continue")
+      ? { prompt: "Do delegated work", context: "continue" }
+      : { prompt: "Do delegated work" };
+    notify("item/started", { threadId, turnId, item: { id: "item_delegate_1", type: "dynamicToolCall", tool: "opencode_delegate", arguments: delegateArgs, status: "inProgress", startedAtMs: now } });
     pendingDelegation = active;
-    send({ id: 7001, method: "item/tool/call", params: { threadId, turnId, callId: "item_delegate_1", tool: "opencode_delegate", arguments: { prompt: "Do delegated work" } } });
+    send({ id: 7001, method: "item/tool/call", params: { threadId, turnId, callId: "item_delegate_1", tool: "opencode_delegate", arguments: delegateArgs } });
     return;
   }
   if (prompt.includes("earlydone")) {
@@ -493,12 +496,12 @@ test("Codex reports the effective model and follows per-turn overrides and rerou
 test("Codex dynamic tool delegates a task to OpenCode and returns its answer", async () => {
   const fake = await createFakeCodex();
   const log: string[] = [];
-  const requests: Array<{ projectName: string; threadId: string; prompt: string }> = [];
+  const requests: Array<{ projectName: string; threadId: string; prompt: string; context: string }> = [];
   const manager = new CodexManager({
     executable: fake.executable,
     log: (line) => log.push(line),
     delegateToOpenCode: async (request) => {
-      requests.push({ projectName: request.projectName, threadId: request.threadId, prompt: request.prompt });
+      requests.push({ projectName: request.projectName, threadId: request.threadId, prompt: request.prompt, context: request.context });
       return "OpenCode result 42";
     },
   });
@@ -520,12 +523,50 @@ test("Codex dynamic tool delegates a task to OpenCode and returns its answer", a
     assert.equal(requests[0]?.projectName, PROJECT);
     assert.equal(requests[0]?.threadId, "thr_test");
     assert.equal(requests[0]?.prompt, "Do delegated work");
+    assert.equal(requests[0]?.context, "fresh");
     const snap = await manager.getSnapshot(PROJECT, cwd, "thr_test");
     const assistant = snap.messages.find((message) => message.id === "item_agent_1");
     assert.equal(assistant?.parts.find((part) => part.kind === "text")?.text, "Delegated: OpenCode result 42");
     const tool = snap.messages.find((message) => message.id === "item_delegate_1");
     assert.equal(tool?.parts[0]?.toolName, "opencode");
     assert.equal(tool?.parts[0]?.metadata?.prompt, "Do delegated work");
+    assert.equal(tool?.parts[0]?.metadata?.context, "fresh");
+  } finally {
+    await manager.shutdown();
+    await fake.cleanup();
+  }
+});
+
+test("Codex dynamic tool forwards the continue context mode to OpenCode", async () => {
+  const fake = await createFakeCodex();
+  const log: string[] = [];
+  const requests: Array<{ context: string }> = [];
+  const manager = new CodexManager({
+    executable: fake.executable,
+    log: (line) => log.push(line),
+    delegateToOpenCode: async (request) => {
+      requests.push({ context: request.context });
+      return "continued result";
+    },
+  });
+  try {
+    const cwd = process.cwd();
+    await manager.ensureThread(PROJECT, cwd, undefined, "Delegate continue", undefined);
+    const completed = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out; log=${log.join(" | ")}`)), 10_000);
+      manager.on("event", (event: ChatV2Event) => {
+        if (event.type === "session" && event.sessionId === "thr_test" && event.state.status === "completed") {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+    await manager.prompt(PROJECT, cwd, "thr_test", "please delegate continue");
+    await completed;
+    assert.deepEqual(requests, [{ context: "continue" }]);
+    const snap = await manager.getSnapshot(PROJECT, cwd, "thr_test");
+    const tool = snap.messages.find((message) => message.id === "item_delegate_1");
+    assert.equal(tool?.parts[0]?.metadata?.context, "continue");
   } finally {
     await manager.shutdown();
     await fake.cleanup();

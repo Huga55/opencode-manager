@@ -329,6 +329,7 @@ export function V2DelegationCard({ item, language }: {
   useEffect(() => { if (running) setExpanded(true); }, [running]);
   const prompt = typeof part.metadata?.prompt === "string" ? part.metadata.prompt : (part.input ?? "");
   const summary = part.input ?? prompt.split(/\r?\n/).find((line) => line.trim()) ?? "";
+  const contextMode = part.metadata?.context === "continue" ? "continue" : "fresh";
   const time = formatMessageTime(language, part.createdAt);
   return (
     <details
@@ -340,6 +341,12 @@ export function V2DelegationCard({ item, language }: {
         {running && <LoaderCircle className="spin" size={12} />}
         <span className="v2-subagent-title">OpenCode</span>
         <span className="v2-subagent-agent">{translate(language, "delegationBadge")}</span>
+        <span
+          className={`v2-delegation-context ${contextMode}`}
+          title={translate(language, contextMode === "continue" ? "delegationContinueHint" : "delegationFreshHint")}
+        >
+          {translate(language, contextMode === "continue" ? "delegationContinue" : "delegationFresh")}
+        </span>
         <span className={`v2-subagent-status ${status}`}>{subagentStatusLabel(language, status)}</span>
         {summary && <span className="v2-subagent-last" title={summary}>{summary}</span>}
         {time && <span className="v2-subagent-time">{time}</span>}
