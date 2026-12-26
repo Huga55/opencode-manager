@@ -2,7 +2,20 @@ export type FileEntry = { name: string; path: string; directory: boolean };
 export type DroppedFile = { file: File; relativePath: string };
 export type ImportedFile = { sourcePath: string; relativePath: string };
 export type AgentBackend = "opencode" | "codex";
-export type Session = { id: string; title: string; updatedAt: number; seenAt?: number; createdAt?: number; group?: string; backend?: AgentBackend; messages?: ChatMessage[] };
+export type Session = {
+  id: string;
+  title: string;
+  updatedAt: number;
+  seenAt?: number;
+  createdAt?: number;
+  group?: string;
+  backend?: AgentBackend;
+  /** Codex session whose delegated tasks use a reserved OpenCode contractor session. */
+  codexContractorSessionId?: string;
+  /** OpenCode model/variant pinned when the contractor was bound. */
+  codexContractorModel?: string;
+  messages?: ChatMessage[];
+};
 export type Project = {
   name: string;
   model: string;
@@ -358,6 +371,7 @@ export type OpenCodeBridge = {
   openProject: (name: string) => Promise<Project>;
   setProjectBackend: (project: string, backend: "opencode" | "codex") => Promise<void>;
   setSessionBackend: (project: string, sessionId: string, backend: "opencode" | "codex") => Promise<Session>;
+  setCodexContractor: (project: string, codexSessionId: string, contractorSessionId: string) => Promise<void>;
   compactSession: (project: string, sessionId: string, sandbox: boolean) => Promise<void>;
   getProjectDiff: (project: string) => Promise<string>;
   createSession: (project: string, backend?: "opencode" | "codex") => Promise<Session>;

@@ -1287,6 +1287,8 @@ ipcMain.handle("project:set-backend", async (_event, projectName: string, backen
   getHost().setProjectBackend(projectName, backend));
 ipcMain.handle("session:set-backend", async (_event, projectName: string, sessionId: string, backend: "opencode" | "codex") =>
   getHost().setSessionBackend(projectName, sessionId, backend));
+ipcMain.handle("session:set-codex-contractor", async (_event, projectName: string, codexSessionId: string, contractorSessionId: string) =>
+  getHost().setCodexContractor(projectName, codexSessionId, contractorSessionId));
 ipcMain.handle("session:compact", async (_event, projectName: string, sessionId: string, sandbox: boolean) =>
   getHost().compactSession(projectName, sessionId, sandbox));
 ipcMain.handle("project:git-diff", async (_event, projectName: string) =>

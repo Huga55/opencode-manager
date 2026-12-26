@@ -45,6 +45,10 @@ export type StoredSession = {
   titleLocked?: boolean;
   /** Visual sidebar grouping for one large task split across sessions. */
   group?: string;
+  /** Codex session whose delegated tasks use a reserved OpenCode contractor session. */
+  codexContractorSessionId?: string;
+  /** OpenCode model/variant pinned when the contractor was bound. */
+  codexContractorModel?: string;
   createdAt?: number;
   updatedAt: number;
   /** Shared read marker: both desktop and phone use the same value. */
@@ -135,6 +139,12 @@ export function sessionBackend(session: StoredSession): AgentBackend {
 
 export function projectBackend(project: StoredProject): AgentBackend {
   return project.backend === "codex" ? "codex" : "opencode";
+}
+
+/** Codex session that reserved this OpenCode session as its contractor, if any. */
+export function contractorOwner(project: StoredProject, opencodeSessionId: string): StoredSession | undefined {
+  return project.sessions.find((session) =>
+    sessionBackend(session) === "codex" && session.codexContractorSessionId === opencodeSessionId);
 }
 
 export function sessionV2Id(session: StoredSession, sandbox: boolean): string | undefined {
@@ -396,6 +406,11 @@ export class OpenCodeHost extends EventEmitter {
       this.codexLocalIds.delete(session.codexThreadId ?? "");
       this.releaseProjectRunLock(projectName, sessionId);
     } else {
+      for (const codexSession of project.sessions) {
+        if (codexSession.codexContractorSessionId !== sessionId) continue;
+        delete codexSession.codexContractorSessionId;
+        delete codexSession.codexContractorModel;
+      }
       await this.deleteV2Session(projectName, sessionId, state.sandbox);
     }
     project.sessions.splice(sessionIndex, 1);
@@ -594,15 +609,50 @@ export class OpenCodeHost extends EventEmitter {
     return session;
   }
 
+  /**
+   * Bind a Codex session to a reserved OpenCode contractor session (pass an empty id to unbind).
+   * The contractor's current OpenCode model is pinned so Codex delegations do not change when the
+   * project-wide OpenCode model changes elsewhere. The OpenCode session remains hidden from chat
+   * prompts while reserved.
+   */
+  async setCodexContractor(projectName: string, codexSessionId: string, contractorSessionId: string): Promise<void> {
+    const state = await this.loadState();
+    const { project, session: codexSession } = requireProjectSession(state, projectName, codexSessionId);
+    if (sessionBackend(codexSession) !== "codex") throw new Error("Only a Codex session can have an OpenCode contractor.");
+    const id = contractorSessionId.trim();
+    if (!id) {
+      delete codexSession.codexContractorSessionId;
+      delete codexSession.codexContractorModel;
+    } else {
+      if (id === codexSessionId) throw new Error("Choose a separate OpenCode session as the contractor.");
+      const contractor = project.sessions.find((session) => session.id === id);
+      if (!contractor) throw new Error("OpenCode contractor session not found.");
+      if (sessionBackend(contractor) !== "opencode") throw new Error("Choose an OpenCode session as the contractor.");
+      const owner = project.sessions.find((session) => session.id !== codexSessionId && session.codexContractorSessionId === id);
+      if (owner) throw new Error(`This OpenCode session is already reserved by Codex session “${owner.title}”.`);
+      const unchanged = codexSession.codexContractorSessionId === id;
+      codexSession.codexContractorSessionId = id;
+      codexSession.codexContractorModel = unchanged && codexSession.codexContractorModel
+        ? codexSession.codexContractorModel
+        : (project.model || DEFAULT_MODEL);
+      if (project.activeSessionId === id) project.activeSessionId = codexSession.id;
+    }
+    await this.saveState(state);
+    void this.publishSyncSnapshot();
+  }
+
   /** Queue compaction for the current backend session. */
   async compactSession(projectName: string, sessionId: string, sandbox: boolean): Promise<void> {
     const state = await this.loadState();
-    const { session, cwd } = requireProjectSession(state, projectName, sessionId);
+    const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
     if (sessionBackend(session) === "codex") {
       const threadId = session.codexThreadId;
       if (!threadId) throw new Error("Send a message first before compacting this Codex session.");
       await this.getCodex().compact(projectName, threadId);
       return;
+    }
+    if (contractorOwner(project, sessionId)) {
+      throw new Error("This OpenCode session is reserved as a Codex contractor and cannot be used as a chat.");
     }
     const ocId = sessionV2Id(session, sandbox);
     if (!ocId) throw new Error("Send a message first before compacting this session.");
@@ -1053,8 +1103,13 @@ export class OpenCodeHost extends EventEmitter {
     const state = await this.loadState();
     const projects: SyncSnapshot["projects"] = [];
     for (const project of state.projects) {
+      const contractorIds = new Set(project.sessions
+        .map((session) => session.codexContractorSessionId)
+        .filter((id): id is string => Boolean(id)));
       const sessions: SyncSnapshot["projects"][number]["sessions"] = [];
       for (const session of project.sessions) {
+        // Reserved OpenCode contractors are internal Codex helpers, not phone chats.
+        if (sessionBackend(session) !== "codex" && contractorIds.has(session.id)) continue;
         const sync = await this.v2SyncSession(project.name, session, state);
         sessions.push({
           id: session.id,
@@ -1604,14 +1659,23 @@ export class OpenCodeHost extends EventEmitter {
       if (!state.workspacePath) throw new Error("Choose a projects folder first.");
       const cwd = projectPath(state.workspacePath, project.name);
       const sbx = state.sandbox ? sandboxExecutable(state) : null;
+      const rootThreadId = this.getCodex().rootThreadId(project.name, request.threadId);
+      const codexSession = project.sessions.find((session) =>
+        sessionBackend(session) === "codex" && session.codexThreadId
+        && (session.codexThreadId === rootThreadId || session.codexThreadId === request.threadId));
+      const contractor = codexSession?.codexContractorSessionId
+        ? project.sessions.find((session) =>
+          session.id === codexSession.codexContractorSessionId && sessionBackend(session) === "opencode")
+        : undefined;
+      const model = (contractor && codexSession?.codexContractorModel) || project.model || DEFAULT_MODEL;
       const mgr = this.getChatV2();
-      const ensured = await mgr.ensureSession(project.name, cwd, sbx, undefined, "Codex delegation", project.model);
+      const ensured = await mgr.ensureSession(project.name, cwd, sbx, undefined, "Codex delegation", model);
       const sessionId = ensured.id;
       this.delegatedOpenCodeSessions.add(sessionId);
       let listener: ((event: V2Event) => void) | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        this.logLine(`[codex] delegate opencode start project=${project.name} thread=${request.threadId} call=${request.callId} chars=${request.prompt.length}`);
+        this.logLine(`[codex] delegate opencode start project=${project.name} thread=${request.threadId} call=${request.callId} model=${model}${contractor ? ` contractor=${contractor.id}` : ""} chars=${request.prompt.length}`);
         let resolveDone: (() => void) | undefined;
         let rejectDone: ((error: Error) => void) | undefined;
         const completion = new Promise<void>((resolve, reject) => {
@@ -1646,7 +1710,7 @@ export class OpenCodeHost extends EventEmitter {
         mgr.on("event", listener);
         timer = setTimeout(() => rejectDone?.(new Error("OpenCode delegation timed out after 15 minutes.")), 15 * 60 * 1000);
         timer.unref?.();
-        await mgr.prompt(project.name, cwd, sbx, sessionId, request.prompt, undefined, project.model);
+        await mgr.prompt(project.name, cwd, sbx, sessionId, request.prompt, undefined, model);
         await completion;
         const snap = await mgr.getSnapshot(project.name, cwd, sbx, sessionId);
         const assistant = [...snap.messages].reverse().find((message) =>
@@ -1682,8 +1746,11 @@ export class OpenCodeHost extends EventEmitter {
   async promptV2(projectName: string, sessionId: string, prompt: string, sandbox: boolean, enforceIdle = false, delivery?: ChatV2Delivery): Promise<{ opencodeSessionId: string; userMessageId: string }> {
     {
       const initial = await this.loadState();
-      const { session } = requireProjectSession(initial, projectName, sessionId);
-      if (sessionBackend(session) === "codex") return this.promptCodex(projectName, sessionId, prompt, enforceIdle);
+      const { project: initialProject, session: initialSession } = requireProjectSession(initial, projectName, sessionId);
+      if (sessionBackend(initialSession) === "codex") return this.promptCodex(projectName, sessionId, prompt, enforceIdle);
+      if (contractorOwner(initialProject, sessionId)) {
+        throw new Error("This OpenCode session is reserved as a Codex contractor and cannot be used as a chat.");
+      }
     }
     const lockKey = `${sandbox ? "sandbox" : "local"}::${projectName}::${sessionId}`;
     if (this.pendingPrompts.has(lockKey)) {

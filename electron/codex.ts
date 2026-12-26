@@ -61,7 +61,7 @@ const OPENCODE_DELEGATE_TOOL = {
     "Delegate a self-contained subtask to the OpenCode agent running on the same project.",
     "OpenCode uses the user's OpenCode model and quota, works on the same files, and returns its final answer to you.",
     "Use it to save Codex quota on mechanical edits, documentation, test runs, repository searches/summaries, or independent verification.",
-    "OpenCode starts with a fresh conversation context, so include all relevant paths, requirements, constraints and acceptance criteria in the prompt.",
+    "Every call starts a fresh OpenCode conversation with no memory of previous delegated tasks or of other Codex subagents, so include all relevant paths, requirements, constraints and acceptance criteria in the prompt.",
     "Only one delegated task runs at a time; wait for the result and verify the changes before finishing the user's task.",
   ].join(" "),
   inputSchema: {
@@ -395,6 +395,20 @@ export class CodexManager extends EventEmitter {
   isSubagentThread(projectName: string, threadId: string): boolean {
     const state = this.threads.get(this.threadKey(projectName, threadId));
     return Boolean(state?.parentThreadId);
+  }
+
+  /** Walk Codex subagent parent links to the root user-facing thread id. */
+  rootThreadId(projectName: string, threadId: string): string {
+    let current = threadId;
+    const visited = new Set<string>();
+    while (!visited.has(current)) {
+      visited.add(current);
+      const state = this.threads.get(this.threadKey(projectName, current));
+      const parent = state?.parentThreadId ?? this.threadParents.get(current);
+      if (!parent) return current;
+      current = parent;
+    }
+    return current;
   }
 
   hasActiveRun(projectName: string): boolean {

@@ -340,6 +340,59 @@ test("mobile sync snapshot shares session groups, context usage, subagents and S
   }
 });
 
+test("a Codex session can reserve an OpenCode contractor with a pinned model", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "opencode-host-"));
+  const host = new OpenCodeHost({ userDataPath: dir });
+  try {
+    await host.saveState({
+      workspacePath: "/tmp/workspace",
+      projects: [{
+        name: "demo",
+        model: "opencode/big-pickle#high",
+        activeSessionId: "oc1",
+        sessions: [
+          { id: "cx1", backend: "codex", title: "Codex main", updatedAt: 3000, messages: [] },
+          { id: "cx2", backend: "codex", title: "Codex second", updatedAt: 2900, messages: [] },
+          { id: "oc1", title: "OpenCode worker", updatedAt: 2800, messages: [] },
+        ],
+      }],
+      workspaceProjects: {},
+      sandbox: false,
+      sandboxPath: "",
+      syncEnabled: false,
+    });
+
+    await host.setCodexContractor("demo", "cx1", "oc1");
+    let state = await host.loadState();
+    let project = state.projects[0];
+    assert.equal(project.sessions.find((session) => session.id === "cx1")?.codexContractorSessionId, "oc1");
+    assert.equal(project.sessions.find((session) => session.id === "cx1")?.codexContractorModel, "opencode/big-pickle#high");
+    assert.equal(project.activeSessionId, "cx1", "binding moves the active selection off the reserved OpenCode chat");
+
+    await host.setProjectModel("demo", "opencode/other");
+    assert.equal((await host.loadState()).projects[0].sessions.find((session) => session.id === "cx1")?.codexContractorModel, "opencode/big-pickle#high", "the contractor model stays pinned");
+    await assert.rejects(() => host.promptV2("demo", "oc1", "use as chat", false), /reserved as a Codex contractor/);
+    await assert.rejects(() => host.setCodexContractor("demo", "cx2", "oc1"), /already reserved/);
+    await assert.rejects(() => host.setCodexContractor("demo", "oc1", "cx1"), /Only a Codex session/);
+
+    await host.setCodexContractor("demo", "cx1", "");
+    state = await host.loadState();
+    project = state.projects[0];
+    assert.equal(project.sessions.find((session) => session.id === "cx1")?.codexContractorSessionId, undefined);
+    assert.equal(project.sessions.find((session) => session.id === "cx1")?.codexContractorModel, undefined);
+
+    await host.setCodexContractor("demo", "cx1", "oc1");
+    await host.deleteSession("demo", "oc1");
+    state = await host.loadState();
+    project = state.projects[0];
+    assert.equal(project.sessions.some((session) => session.id === "oc1"), false);
+    assert.equal(project.sessions.find((session) => session.id === "cx1")?.codexContractorSessionId, undefined, "deleting the contractor clears the Codex binding");
+  } finally {
+    await host.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("sessions can be grouped, moved out of a group and a group renamed", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "opencode-host-"));
   const host = new OpenCodeHost({ userDataPath: dir });

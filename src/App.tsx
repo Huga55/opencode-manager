@@ -293,6 +293,7 @@ export default function App() {
     | null
   >(null);
   const [renameDialog, setRenameDialog] = useState<{ sessionId: string; name: string } | null>(null);
+  const [contractorDialog, setContractorDialog] = useState<{ codexSessionId: string; title: string; selectedId: string } | null>(null);
   const readStateInitialized = useRef(false);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateReady, setUpdateReady] = useState(false);
@@ -1460,6 +1461,7 @@ export default function App() {
 
   const selectSession = async (id: string) => {
     if (!project) return;
+    if (project.sessions.some((item) => item.codexContractorSessionId === id)) return;
     await runAction(async () => {
       await window.opencode.selectSession(project.name, id);
       markSessionRead(project.name, id);
@@ -1476,6 +1478,10 @@ export default function App() {
     const targetProject = state?.projects.find((item) => item.name === tab.projectName);
     const targetSession = targetProject?.sessions.find((item) => item.id === tab.sessionId);
     if (!targetProject || !targetSession) {
+      closeSessionTab(tab.projectName, tab.sessionId);
+      return;
+    }
+    if (targetProject.sessions.some((item) => item.codexContractorSessionId === targetSession.id)) {
       closeSessionTab(tab.projectName, tab.sessionId);
       return;
     }
@@ -1594,7 +1600,7 @@ export default function App() {
     }
     const rect = event.currentTarget.getBoundingClientRect();
     const menuWidth = 210;
-    const menuHeight = target.kind === "session" ? 215 : 115;
+    const menuHeight = target.kind === "session" ? 260 : 115;
     const x = Math.max(8, Math.min(window.innerWidth - menuWidth - 8, rect.right - menuWidth));
     const y = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - menuHeight));
     if (target.kind === "session") setSessionMenu({ kind: "session", sessionId: target.sessionId, x, y });
@@ -1642,6 +1648,23 @@ export default function App() {
       setModelsRefresh((value) => value + 1);
       setSessionCreateDialog(null);
     });
+  };
+
+  const submitContractorDialog = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!project || !contractorDialog) return;
+    const projectName = project.name;
+    const { codexSessionId, selectedId } = contractorDialog;
+    let saved = false;
+    await runAction(async () => {
+      await window.opencode.setCodexContractor(projectName, codexSessionId, selectedId);
+      if (selectedId) closeSessionTab(projectName, selectedId);
+      await window.opencode.selectSession(projectName, codexSessionId);
+      markSessionRead(projectName, codexSessionId);
+      await refresh();
+      saved = true;
+    });
+    if (saved) setContractorDialog(null);
   };
 
   const toggleSessionGroupCollapsed = (key: string) => {
@@ -2819,6 +2842,47 @@ export default function App() {
       </form>
     </div>
   );
+  const contractorDialogCandidates = contractorDialog && project
+    ? project.sessions.filter((item) => item.backend !== "codex"
+      && !project.sessions.some((codex) => codex.id !== contractorDialog.codexSessionId && codex.codexContractorSessionId === item.id))
+    : [];
+  const contractorDialogContent = contractorDialog && project && (
+    <div
+      className="name-dialog-backdrop"
+      onMouseDown={(event) => { if (event.target === event.currentTarget) setContractorDialog(null); }}
+    >
+      <form
+        className="name-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="contractor-dialog-title"
+        onSubmit={(event) => void submitContractorDialog(event)}
+      >
+        <div className="name-dialog-icon"><Lock size={19} /></div>
+        <h2 id="contractor-dialog-title">{t("codexContractorTitle")}</h2>
+        <p>{t("codexContractorDescription", { title: contractorDialog.title })}</p>
+        <label htmlFor="contractor-select">{t("codexContractorTitle")}</label>
+        <select
+          id="contractor-select"
+          value={contractorDialog.selectedId}
+          autoFocus
+          onChange={(event) => setContractorDialog({ ...contractorDialog, selectedId: event.target.value })}
+        >
+          <option value="">{t("codexContractorNone", { model: project.model })}</option>
+          {contractorDialogCandidates.map((item) => (
+            <option key={item.id} value={item.id}>{item.title}</option>
+          ))}
+        </select>
+        {contractorDialogCandidates.length === 0 && <p className="name-dialog-hint">{t("codexContractorNoSessions")}</p>}
+        <p className="name-dialog-hint">{t("codexContractorModelHint", { model: project.model })}</p>
+        <p className="name-dialog-hint">{t("codexContractorHint")}</p>
+        <div className="name-dialog-actions">
+          <button type="button" className="secondary-button" onClick={() => setContractorDialog(null)}>{t("cancel")}</button>
+          <button type="submit" className="primary-button"><Save size={13} /> {t("save")}</button>
+        </div>
+      </form>
+    </div>
+  );
   const pairingSeconds = syncInfo?.pairingExpiresAt
     ? Math.max(0, Math.ceil((syncInfo.pairingExpiresAt - syncClock) / 1000))
     : 0;
@@ -3371,6 +3435,7 @@ export default function App() {
         {renameDialogContent}
         {sessionGroupDialogContent}
         {sessionCreateDialogContent}
+        {contractorDialogContent}
         {syncDialogContent}
         {authDialogContent}
         {error && <div className="toast error-toast">{error}<button onClick={() => setError("")}><X size={14} /></button></div>}
@@ -3386,19 +3451,31 @@ export default function App() {
     const selected = item.id === session?.id;
     const menuOpen = sessionMenu?.kind === "session" && sessionMenu.sessionId === item.id;
     const backend = item.backend === "codex" ? "codex" : "opencode";
+    const contractorOwner = project.sessions.find((entry) => entry.codexContractorSessionId === item.id);
+    const codexContractor = item.codexContractorSessionId
+      ? project.sessions.find((entry) => entry.id === item.codexContractorSessionId)
+      : undefined;
     return (
-      <div key={item.id} className={`session-row-item${deleting ? " deleting" : ""}${selected ? " selected" : ""}${menuOpen ? " menu-open" : ""}`} aria-busy={deleting || undefined}>
+      <div key={item.id} className={`session-row-item${deleting ? " deleting" : ""}${selected ? " selected" : ""}${menuOpen ? " menu-open" : ""}${contractorOwner ? " contractor" : ""}`} aria-busy={deleting || undefined}>
         <button
-          className={`session-row ${selected ? "selected" : ""} ${unread ? "unread" : ""}`}
-          disabled={deleting}
+          className={`session-row ${selected ? "selected" : ""} ${unread ? "unread" : ""}${contractorOwner ? " contractor" : ""}`}
+          disabled={deleting || Boolean(contractorOwner)}
+          title={contractorOwner ? t("codexContractorLockedHint", { title: contractorOwner.title }) : undefined}
           onClick={() => void selectSession(item.id)}
         >
           {deleting
             ? <LoaderCircle className="spin" size={15} />
             : backend === "codex"
               ? <span className="session-backend-icon codex" title="Codex" aria-label="Codex">C</span>
-              : <span className="session-backend-icon opencode" title="OpenCode" aria-label="OpenCode"><Terminal size={11} /></span>}
+              : contractorOwner
+                ? <span className="session-backend-icon opencode contractor" title={t("codexContractorLockedHint", { title: contractorOwner.title })} aria-label="OpenCode contractor"><Lock size={11} /></span>
+                : <span className="session-backend-icon opencode" title="OpenCode" aria-label="OpenCode"><Terminal size={11} /></span>}
           <span className="session-row-title">{item.title}</span>
+          {codexContractor && (
+            <span className="session-contractor-mark" title={`${t("codexContractorFooter", { title: codexContractor.title, model: item.codexContractorModel ?? project.model })}`}>
+              <Lock size={10} />
+            </span>
+          )}
           {unread && <span className="unread-indicator" title={t("unreadMessages")} />}
         </button>
         {!deleting && <button
@@ -3467,6 +3544,9 @@ export default function App() {
   const menuSession = sessionMenu?.kind === "session" && project
     ? project.sessions.find((entry) => entry.id === sessionMenu.sessionId)
     : undefined;
+  const menuContractorOwner = menuSession && project
+    ? project.sessions.find((entry) => entry.codexContractorSessionId === menuSession.id)
+    : undefined;
   const activeModelValue = activeBackend === "codex" ? (project.codexModel ?? "") : project.model;
   const activeModelParts = splitModelVariant(activeModelValue);
   const codexEffectiveModel = project.codexModel || v2SessionState?.model?.id || "";
@@ -3480,6 +3560,12 @@ export default function App() {
     || (codexDefaultEffort && activeModelVariants.includes(codexDefaultEffort) ? codexDefaultEffort : "")
     || activeModelVariants[0]
     || "";
+  const activeContractor = activeBackend === "codex" && session?.codexContractorSessionId
+    ? project.sessions.find((entry) => entry.id === session.codexContractorSessionId)
+    : undefined;
+  const codexDelegateModel = activeContractor && session?.codexContractorModel
+    ? session.codexContractorModel
+    : project.model;
   const footerModelLabel = activeBackend === "codex"
     ? `${codexEffectiveModel || t("defaultCodexModel")}${codexCurrentEffort ? ` · ${codexCurrentEffort}` : ""}`
     : (activeModelParts.model
@@ -3768,6 +3854,23 @@ export default function App() {
                   defaultMarker={t("codexEffortDefault")}
                   onChange={(effort) => void setCodexEffort(effort)}
                 />
+              )}
+              {activeBackend === "codex" && session && (
+                <button
+                  type="button"
+                  className={`contractor-button${activeContractor ? " bound" : ""}`}
+                  title={activeContractor
+                    ? t("codexContractorFooter", { title: activeContractor.title, model: codexDelegateModel })
+                    : t("codexContractor")}
+                  onClick={() => setContractorDialog({
+                    codexSessionId: session.id,
+                    title: session.title,
+                    selectedId: session.codexContractorSessionId ?? "",
+                  })}
+                >
+                  <Lock size={13} />
+                  <span>{activeContractor ? activeContractor.title : t("codexContractorShort")}</span>
+                </button>
               )}
               <button className="icon-button" title={t("newSession")} onClick={newSession}><MessageSquarePlus size={16} /></button>
               <button
@@ -4363,6 +4466,13 @@ export default function App() {
                   {backendLocked && <em>{t("backendLocked")}</em>}
                 </span>
                 <span className="composer-model-hint" title={footerModelLabel}>{footerModelLabel}</span>
+                {activeBackend === "codex" && codexDelegateModel && (
+                  <span className="composer-model-hint composer-contractor-hint" title={t("codexContractorHint")}>
+                    {activeContractor
+                      ? t("codexContractorFooter", { title: activeContractor.title, model: codexDelegateModel })
+                      : t("codexContractorFooterFallback", { model: codexDelegateModel })}
+                  </span>
+                )}
                 <span>Shift</span><span>+</span><kbd>Enter</kbd><span>{t("forNewLine")}</span><kbd>Enter</kbd><span>{t("toSend")}</span>
                 <span className="composer-command-hint">{t("chatCommandsHint")}</span>
               </div>
@@ -4731,6 +4841,7 @@ export default function App() {
       {renameDialogContent}
       {sessionGroupDialogContent}
       {sessionCreateDialogContent}
+      {contractorDialogContent}
       {syncDialogContent}
       {authDialogContent}
       {deleteDialogContent}
@@ -4743,19 +4854,35 @@ export default function App() {
           onMouseDown={(event) => event.stopPropagation()}
         >
           {sessionMenu.kind === "session" ? (menuSession && <>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => { setSessionMenu(null); openSessionGroupDialog(menuSession); }}
-            ><FolderInput size={14} /><span>{t("moveSessionToGroup")}</span></button>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setSessionMenu(null);
-                setSessionCreateDialog({ kind: "continue", source: menuSession, name: menuSession.title });
-              }}
-            ><MessageSquarePlus size={14} /><span>{t("continueSession")}</span></button>
+            {!menuContractorOwner && <>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => { setSessionMenu(null); openSessionGroupDialog(menuSession); }}
+              ><FolderInput size={14} /><span>{t("moveSessionToGroup")}</span></button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setSessionMenu(null);
+                  setSessionCreateDialog({ kind: "continue", source: menuSession, name: menuSession.title });
+                }}
+              ><MessageSquarePlus size={14} /><span>{t("continueSession")}</span></button>
+            </>}
+            {!menuContractorOwner && menuSession.backend === "codex" && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setSessionMenu(null);
+                  setContractorDialog({
+                    codexSessionId: menuSession.id,
+                    title: menuSession.title,
+                    selectedId: menuSession.codexContractorSessionId ?? "",
+                  });
+                }}
+              ><Lock size={14} /><span>{t("codexContractor")}</span></button>
+            )}
             <button
               type="button"
               role="menuitem"
