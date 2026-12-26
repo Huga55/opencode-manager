@@ -1367,6 +1367,30 @@ export class CodexManager extends EventEmitter {
     return snapshot;
   }
 
+  /** Attach the hidden OpenCode worker's live transcript to its Codex delegation card. */
+  updateDelegationProgress(projectName: string, threadId: string, callId: string, messages: ChatV2Message[]): void {
+    const state = this.threads.get(this.threadKey(projectName, threadId));
+    if (!state) return;
+    let message = state.messages.get(callId);
+    let part = message?.parts.find((item) => item.id === `${callId}:tool`);
+    if (!message || !part) {
+      for (const candidate of [...state.messages.values()].reverse()) {
+        const found = candidate.parts.find((item) => item.kind === "tool" && item.toolName === "opencode");
+        if (!found) continue;
+        message = candidate;
+        part = found;
+        break;
+      }
+    }
+    if (!message || !part) return;
+    const metadata = asObj(part.metadata) ?? {};
+    this.emitPart(state, message, {
+      ...part,
+      metadata: { ...metadata, delegationMessages: messages },
+      updatedAt: this.now(),
+    });
+  }
+
   private seedCachedUsage(state: CodexThreadState, entry: ChatV2CacheEntry): void {
     if (entry.usage) {
       const own = cloneUsage(entry.usage.orchestrator);
@@ -2336,9 +2360,7 @@ export class CodexManager extends EventEmitter {
     const existingPart = message.parts.find((part) => part.id === partId);
     const kind: ChatV2Part["kind"] = reasoning
       ? "reasoning"
-      : existingPart?.kind === "status"
-        ? "status"
-        : "text";
+      : existingPart?.kind ?? "text";
     const nextPart: ChatV2Part = {
       ...(existingPart ?? {}),
       id: partId,
@@ -2437,7 +2459,6 @@ export class CodexManager extends EventEmitter {
       const text = str(item.text) ?? contentTexts(item.content);
       const phase = normalizeEnumKey(str(item.phase) ?? "");
       const commentary = phase === "commentary";
-      const partKind: ChatV2Part["kind"] = commentary ? "status" : "text";
       let message = state.messages.get(id);
       if (!message) {
         message = {
@@ -2453,14 +2474,15 @@ export class CodexManager extends EventEmitter {
       }
       const partId = `${id}:text:0`;
       const existingPart = message.parts.find((entry) => entry.id === partId);
-      const nextText = text || (commentary ? existingPart?.text ?? "" : "");
-      if (nextText || (commentary && !existingPart)) {
+      const nextText = text || "";
+      if (nextText) {
         const part: ChatV2Part = {
           id: partId,
           messageId: id,
           sessionId: state.threadId,
-          kind: commentary ? "status" : (existingPart?.kind ?? partKind),
+          kind: existingPart?.kind ?? "text",
           text: nextText,
+          ...(commentary ? { metadata: { ...(existingPart?.metadata ?? {}), commentary: true } } : existingPart?.metadata ? { metadata: existingPart.metadata } : {}),
           status: liveStarted ? "streaming" : "completed",
           createdAt: existingPart?.createdAt ?? createdAt,
           updatedAt: completedAt ?? this.now(),

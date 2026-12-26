@@ -4105,7 +4105,13 @@ export default function App() {
                           />
                         </div>
                       ) : item.kind === "delegation" ? (
-                        <V2DelegationCard key={item.key} item={item} language={language} />
+                        <V2DelegationCard
+                          key={item.key}
+                          item={item}
+                          language={language}
+                          renderMarkdown={renderMarkdown}
+                          onOpenMedia={openLocalMediaLink}
+                        />
                       ) : (
                         <V2FeedMessage
                           key={item.key}

@@ -12,7 +12,7 @@ import {
 } from "./chatV2Feed";
 import { translate, type Language } from "./i18n";
 import { formatTokenCount, formatUsageBreakdown, formatUsageCost, formatUsageSummary, hasUsage, taskUsageSubagentLabel, usageTotalTokens } from "./usage";
-import type { ChatV2BackgroundJob, ChatV2Part, ChatV2SessionUsage, ChatV2Snapshot, ChatV2Subagent, ChatV2TaskUsage, ChatV2Usage } from "./types";
+import type { ChatV2BackgroundJob, ChatV2Message, ChatV2Part, ChatV2SessionUsage, ChatV2Snapshot, ChatV2Subagent, ChatV2TaskUsage, ChatV2Usage } from "./types";
 import { ChatMarkdown } from "./chatMarkdown";
 import { rawMarkdownText, type MarkdownLocalMedia } from "./markdownParser";
 
@@ -301,7 +301,7 @@ export function V2SubagentCard({ subagent, snapshot, language, renderMarkdown = 
               language={language}
             />
           ) : item.kind === "delegation" ? (
-            <V2DelegationCard key={item.key} item={item} language={language} />
+            <V2DelegationCard key={item.key} item={item} language={language} renderMarkdown={renderMarkdown} onOpenMedia={onOpenMedia} />
           ) : (
             <V2FeedMessage key={item.key} item={item} language={language} renderMarkdown={renderMarkdown} onOpenMedia={onOpenMedia} />
           )
@@ -312,9 +312,11 @@ export function V2SubagentCard({ subagent, snapshot, language, renderMarkdown = 
 }
 
 /** Visible subagent-like card for a task Codex delegated to OpenCode. */
-export function V2DelegationCard({ item, language }: {
+export function V2DelegationCard({ item, language, renderMarkdown = true, onOpenMedia }: {
   item: ChatV2Delegation;
   language: Language;
+  renderMarkdown?: boolean;
+  onOpenMedia?: (media: MarkdownLocalMedia) => void;
 }) {
   const { part } = item;
   const status: ChatV2Subagent["status"] = part.toolState === "error"
@@ -331,6 +333,22 @@ export function V2DelegationCard({ item, language }: {
   const summary = part.input ?? prompt.split(/\r?\n/).find((line) => line.trim()) ?? "";
   const contextMode = part.metadata?.context === "continue" ? "continue" : "fresh";
   const time = formatMessageTime(language, part.createdAt);
+  const progressParts = useMemo(() => {
+    const raw = part.metadata?.delegationMessages;
+    if (!Array.isArray(raw)) return [] as ChatV2Part[];
+    const resultText = part.output?.trim();
+    return raw
+      .flatMap((message) => {
+        const item = message as ChatV2Message;
+        if (!item || typeof item !== "object" || item.role === "user" || !Array.isArray(item.parts)) return [];
+        return item.parts;
+      })
+      .filter((progressPart) => {
+        if (progressPart.kind === "reasoning" || progressPart.kind === "file" || progressPart.kind === "patch") return false;
+        if (progressPart.kind === "text" && resultText && (progressPart.text ?? "").trim() === resultText) return false;
+        return true;
+      });
+  }, [part.metadata, part.output]);
   return (
     <details
       className={`v2-subagent v2-delegation ${status}`}
@@ -356,6 +374,21 @@ export function V2DelegationCard({ item, language }: {
           <section className="v2-delegation-section">
             <div className="v2-delegation-label">{translate(language, "delegationPrompt")}</div>
             <pre>{prompt}</pre>
+          </section>
+        )}
+        {progressParts.length > 0 && (
+          <section className="v2-delegation-section">
+            <div className="v2-delegation-label">{translate(language, "delegationWork")}</div>
+            <div className="v2-delegation-log">
+              {progressParts.map((progressPart, index) => (
+                <V2PartContent
+                  key={`${progressPart.messageId}:${progressPart.id}:${index}`}
+                  part={progressPart}
+                  markdown={renderMarkdown}
+                  onOpenMedia={onOpenMedia}
+                />
+              ))}
+            </div>
           </section>
         )}
         {part.output && (

@@ -6,7 +6,7 @@ import path from "node:path";
 import { ChatV2Manager, DEFAULT_HISTORY_INITIAL_PAGE_SIZE, DEFAULT_HISTORY_OLDER_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE, MIN_HISTORY_PAGE_SIZE, isMissingSessionMessage, isV2SessionMissingError, type V2Event, type V2RuntimeStatus } from "./chatv2";
 import { CodexManager, type CodexDelegationRequest } from "./codex";
 import type { AgentBackend, ChatV2Delivery, ChatV2SessionUsage, ChatV2TaskUsage } from "../src/types";
-import { type ChatV2SessionState, type ChatV2Snapshot } from "../src/types";
+import { type ChatV2Message, type ChatV2Part, type ChatV2SessionState, type ChatV2Snapshot } from "../src/types";
 import { DesktopSyncServer, type SyncBackgroundJob, type SyncCommand, type SyncContextUsage, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus, type SyncSubagent } from "./sync";
 import type { MediaPreviewFactory } from "./media";
 import { mapV2MessagesToSync, v2RunStatusToSync, V2PartRouter } from "./sync-v2";
@@ -177,6 +177,55 @@ const DELEGATED_WORKER_RULES = [
   "If you start background work, wait for it and include the final result before answering; if an external event is not ready, either wait inside one blocking shell command in a single call, or stop now and reply with a concise WAITING status describing what is pending and how to resume.",
   "Otherwise finish the task and return the final result.",
 ].join(" ");
+
+function clipForDelegation(value: string | undefined, max: number): string | undefined {
+  if (!value) return undefined;
+  return value.length > max ? `${value.slice(0, max)}…` : value;
+}
+
+/** Compact the hidden OpenCode worker's transcript so the Codex delegation card can show its work. */
+function compactDelegationMessages(messages: Map<string, ChatV2Message>): ChatV2Message[] {
+  const out: ChatV2Message[] = [];
+  const ordered = [...messages.values()].sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0));
+  for (const message of ordered) {
+    if (message.role === "user") continue;
+    const parts: ChatV2Part[] = [];
+    for (const part of message.parts ?? []) {
+      if (part.kind !== "text" && part.kind !== "tool" && part.kind !== "status" && part.kind !== "error" && part.kind !== "patch") continue;
+      const text = clipForDelegation(part.text, part.kind === "text" ? 2500 : 1000);
+      const input = clipForDelegation(part.input, 800);
+      const output = clipForDelegation(part.output, 2000);
+      const error = clipForDelegation(part.error, 1000);
+      if (!text && !input && !output && !error && !part.toolName && !part.toolState) continue;
+      parts.push({
+        id: part.id,
+        messageId: part.messageId,
+        sessionId: part.sessionId,
+        kind: part.kind,
+        ...(text ? { text } : {}),
+        ...(part.toolName ? { toolName: part.toolName } : {}),
+        ...(part.toolState ? { toolState: part.toolState } : {}),
+        ...(part.status ? { status: part.status } : {}),
+        ...(input ? { input } : {}),
+        ...(output ? { output } : {}),
+        ...(error ? { error } : {}),
+        ...(part.createdAt !== undefined ? { createdAt: part.createdAt } : {}),
+        ...(part.updatedAt !== undefined ? { updatedAt: part.updatedAt } : {}),
+      });
+    }
+    if (!parts.length) continue;
+    out.push({
+      id: message.id,
+      sessionId: message.sessionId,
+      role: message.role,
+      ...(message.status ? { status: message.status } : {}),
+      ...(message.createdAt !== undefined ? { createdAt: message.createdAt } : {}),
+      ...(message.updatedAt !== undefined ? { updatedAt: message.updatedAt } : {}),
+      parts,
+    });
+  }
+  return out.slice(-30);
+}
 
 type V2Target = { projectName: string; sessionId: string };
 
@@ -1732,6 +1781,8 @@ export class OpenCodeHost extends EventEmitter {
       let listener: ((event: V2Event) => void) | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let settleTimer: ReturnType<typeof setTimeout> | undefined;
+      const progressMessages = new Map<string, ChatV2Message>();
+      let progressTimer: ReturnType<typeof setTimeout> | undefined;
       let keepPersistent = false;
       try {
         this.logLine(`[codex] delegate opencode start project=${project.name} thread=${request.threadId} call=${request.callId} model=${model} context=${request.context}${reusedPersistent ? " reused=1" : ""}${contractor ? ` contractor=${contractor.id}` : ""} chars=${request.prompt.length}`);
@@ -1754,12 +1805,50 @@ export class OpenCodeHost extends EventEmitter {
           clearSettleTimer();
           rejectDone?.(error);
         };
+        const flushProgress = () => {
+          if (progressTimer) {
+            clearTimeout(progressTimer);
+            progressTimer = undefined;
+          }
+          if (!progressMessages.size) return;
+          try {
+            this.codex?.updateDelegationProgress(project.name, request.threadId, request.callId, compactDelegationMessages(progressMessages));
+          } catch (error) {
+            this.logLine(`[codex] delegate progress update failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        };
+        const scheduleProgress = () => {
+          if (progressTimer) return;
+          progressTimer = setTimeout(flushProgress, 150);
+          progressTimer.unref?.();
+        };
         // Attach a handler immediately so an early rejection (e.g. a question event) cannot
         // surface as an unhandled rejection while prompt() is still in flight.
         void completion.catch(() => undefined);
         let backgroundWorkSeen = false;
         listener = (event: V2Event) => {
           if (event.projectName !== project.name) return;
+          if (event.sessionId === activeSessionId) {
+            if (event.type === "message-upsert") {
+              progressMessages.set(event.message.id, event.message);
+              scheduleProgress();
+            } else if (event.type === "part-upsert") {
+              const existing = progressMessages.get(event.messageId) ?? {
+                id: event.messageId,
+                sessionId: event.sessionId,
+                role: "assistant" as const,
+                parts: [],
+              };
+              const parts = existing.parts.some((part) => part.id === event.part.id)
+                ? existing.parts.map((part) => part.id === event.part.id ? event.part : part)
+                : [...existing.parts, event.part];
+              progressMessages.set(existing.id, { ...existing, parts });
+              scheduleProgress();
+            } else if (event.type === "message-remove") {
+              progressMessages.delete(event.messageId);
+              scheduleProgress();
+            }
+          }
           const delegatedEvent = event.sessionId === activeSessionId || this.isDelegatedOpenCodeEvent(event.projectName, event.sessionId);
           if (event.type === "permission" && delegatedEvent) {
             void mgr.replyPermission(project.name, cwd, sbx, event.sessionId, event.request.id, "always").catch((error: unknown) => {
@@ -1846,6 +1935,14 @@ export class OpenCodeHost extends EventEmitter {
         if (listener) mgr.off("event", listener);
         if (timer) clearTimeout(timer);
         if (settleTimer) clearTimeout(settleTimer);
+        if (progressTimer) clearTimeout(progressTimer);
+        if (progressMessages.size) {
+          try {
+            this.codex?.updateDelegationProgress(project.name, request.threadId, request.callId, compactDelegationMessages(progressMessages));
+          } catch (error) {
+            this.logLine(`[codex] delegate final progress update failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
         if (!keepPersistent) {
           await mgr.deleteSession(project.name, cwd, sbx, activeSessionId).catch((error: unknown) => {
             this.logLine(`[codex] delegate cleanup failed: ${error instanceof Error ? error.message : String(error)}`);

@@ -354,7 +354,7 @@ test("Codex app-server streams a turn, answers approvals and attributes child us
   }
 });
 
-test("Codex fanout subagents use receiverThreadIds/agentsStates and keep commentary collapsed", async () => {
+test("Codex fanout subagents use receiverThreadIds/agentsStates and keep root commentary visible", async () => {
   const fake = await createFakeCodex();
   const log: string[] = [];
   const manager = new CodexManager({ executable: fake.executable, log: (line) => log.push(line) });
@@ -381,7 +381,9 @@ test("Codex fanout subagents use receiverThreadIds/agentsStates and keep comment
     assert.equal(snap.state.tasks?.at(-1)?.subagents.some((item) => item.sessionId === "thr_fanout_child"), true);
 
     const commentary = snap.messages.find((message) => message.id === "item_commentary_1");
-    assert.equal(commentary?.parts[0]?.kind, "status", "commentary agent messages collapse into technical activity");
+    assert.equal(commentary?.parts[0]?.kind, "text", "root Codex commentary stays visible in the chat");
+    assert.equal(commentary?.parts[0]?.text, "Delegating to workers");
+    assert.equal(commentary?.parts[0]?.metadata?.commentary, true);
     const serialized = JSON.stringify(snap.messages);
     assert.equal(serialized.includes("Secret long instructions for the worker"), false, "raw subagent prompts are not poured into chat parts");
     assert.equal(serialized.includes("Child instruction should stay in subagent"), false, "child user instructions stay in the subagent transcript");
@@ -531,6 +533,16 @@ test("Codex dynamic tool delegates a task to OpenCode and returns its answer", a
     assert.equal(tool?.parts[0]?.toolName, "opencode");
     assert.equal(tool?.parts[0]?.metadata?.prompt, "Do delegated work");
     assert.equal(tool?.parts[0]?.metadata?.context, "fresh");
+    manager.updateDelegationProgress(PROJECT, "thr_test", "item_delegate_1", [{
+      id: "hidden_msg_1",
+      sessionId: "hidden_session",
+      role: "assistant",
+      parts: [{ id: "hidden_part_1", messageId: "hidden_msg_1", sessionId: "hidden_session", kind: "text", text: "OpenCode intermediate step" }],
+    }]);
+    const snapAfterProgress = await manager.getSnapshot(PROJECT, cwd, "thr_test");
+    const toolAfterProgress = snapAfterProgress.messages.find((message) => message.id === "item_delegate_1");
+    const progress = toolAfterProgress?.parts[0]?.metadata?.delegationMessages;
+    assert.equal(Array.isArray(progress) ? progress.length : -1, 1, "delegation progress is attached to the tool card");
   } finally {
     await manager.shutdown();
     await fake.cleanup();
