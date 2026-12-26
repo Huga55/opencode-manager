@@ -6,21 +6,39 @@ export type ModelVariantPickerProps = {
   variants: string[];
   label: string;
   onChange: (value: string) => void;
+  /** Include the synthetic `default` choice (OpenCode variants). Codex efforts are concrete ids. */
+  includeDefault?: boolean;
+  defaultValue?: string;
+  defaultMarker?: string;
 };
 
 /** Compact reasoning/effort variant selector (`default`, `low`, `medium`, `high`, ...). */
-export function ModelVariantPicker({ value, variants, label, onChange }: ModelVariantPickerProps) {
+export function ModelVariantPicker({
+  value,
+  variants,
+  label,
+  onChange,
+  includeDefault = true,
+  defaultValue,
+  defaultMarker = "default",
+}: ModelVariantPickerProps) {
   const options = useMemo(() => {
-    const ids = ["default", ...variants.filter((variant) => variant !== "default")];
-    if (value && value !== "default" && !ids.includes(value)) ids.push(value);
+    const ids = includeDefault
+      ? ["default", ...variants.filter((variant) => variant !== "default")]
+      : [...variants];
+    if (value && !ids.includes(value)) ids.push(value);
     return ids;
-  }, [value, variants]);
-  const current = value && options.includes(value) ? value : "default";
+  }, [includeDefault, value, variants]);
+  const current = value && options.includes(value) ? value : (includeDefault ? "default" : options[0] ?? "");
   return (
     <label className="model-variant-picker" title={label}>
       <span className="model-picker-label">{label}</span>
       <select value={current} aria-label={label} onChange={(event) => onChange(event.target.value)}>
-        {options.map((variant) => <option key={variant} value={variant}>{variant}</option>)}
+        {options.map((variant) => (
+          <option key={variant} value={variant}>
+            {variant === defaultValue ? `${variant} · ${defaultMarker}` : variant}
+          </option>
+        ))}
       </select>
     </label>
   );

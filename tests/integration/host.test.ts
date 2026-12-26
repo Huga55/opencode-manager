@@ -161,6 +161,12 @@ test("per-project SBX keep-alive flag persists, clears, and migrates legacy sess
     await host.setProjectFavorite("demo", false);
     assert.equal((await host.loadState()).projects[0].favorite, undefined);
     await assert.rejects(() => host.setProjectFavorite("missing", true), /Project not found\./);
+
+    await host.setProjectCodexEffort("demo", "low");
+    assert.equal((await host.loadState()).projects[0].codexEffort, "low");
+    await host.setProjectCodexEffort("demo", "");
+    assert.equal((await host.loadState()).projects[0].codexEffort, undefined);
+    await assert.rejects(() => host.setProjectCodexEffort("missing", "low"), /Project not found\./);
   } finally {
     await host.shutdown();
     await rm(dir, { recursive: true, force: true });

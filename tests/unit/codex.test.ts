@@ -205,7 +205,20 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "model/list") {
-    send({ id: msg.id, result: { data: [{ id: "gpt-fake", displayName: "GPT Fake" }], nextCursor: null } });
+    send({ id: msg.id, result: {
+      data: [{
+        id: "gpt-fake",
+        displayName: "GPT Fake",
+        supportedReasoningEfforts: [
+          { reasoningEffort: "low", description: "Low" },
+          { reasoningEffort: "medium", description: "Medium" },
+          { reasoningEffort: "high", description: "High" },
+        ],
+        defaultReasoningEffort: "medium",
+        isDefault: true,
+      }],
+      nextCursor: null,
+    } });
     return;
   }
   if (msg.id !== undefined) send({ id: msg.id, result: {} });
@@ -242,6 +255,13 @@ test("Codex app-server streams a turn, answers approvals and attributes child us
     const ensured = await manager.ensureThread(PROJECT, cwd, undefined, "Codex chat", undefined);
     assert.equal(ensured.id, "thr_test");
     assert.deepEqual(await manager.listModels(PROJECT, cwd), ["gpt-fake"]);
+    assert.deepEqual(await manager.listModelCatalog(PROJECT, cwd), [{
+      id: "gpt-fake",
+      variants: ["low", "medium", "high"],
+      defaultVariant: "medium",
+    }]);
+    assert.equal(manager.resolveEffort("gpt-fake"), "medium");
+    assert.equal(manager.resolveEffort("gpt-fake", "low"), "low");
 
     const events: ChatV2Event[] = [];
     manager.on("event", (event: ChatV2Event) => events.push(event));
@@ -424,16 +444,18 @@ test("Codex reports the effective model and follows per-turn overrides and rerou
     });
 
     let done = waitForCompleted();
-    await manager.prompt(PROJECT, cwd, "thr_test", "reroute", undefined, "gpt-next");
+    await manager.prompt(PROJECT, cwd, "thr_test", "reroute", undefined, "gpt-next", "high");
     await done;
     snap = await manager.getSnapshot(PROJECT, cwd, "thr_test");
     assert.equal(snap.state.model?.id, "gpt-rerouted", "the server-confirmed rerouted model wins over the requested one");
+    assert.equal(snap.state.model?.variant, "high", "rerouting a model keeps the chosen reasoning effort");
 
     done = waitForCompleted();
-    await manager.prompt(PROJECT, cwd, "thr_test", "hello", undefined, "gpt-next-2");
+    await manager.prompt(PROJECT, cwd, "thr_test", "hello", undefined, "gpt-next-2", "low");
     await done;
     snap = await manager.getSnapshot(PROJECT, cwd, "thr_test");
     assert.equal(snap.state.model?.id, "gpt-next-2", "a later per-turn model override is reflected in session state");
+    assert.equal(snap.state.model?.variant, "low", "a per-turn effort override is reflected in session state");
   } finally {
     await manager.shutdown();
     await fake.cleanup();

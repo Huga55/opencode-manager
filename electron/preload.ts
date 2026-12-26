@@ -34,6 +34,8 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("project:set-keep-sandbox-alive", project, enabled),
   setProjectFavorite: (project: string, favorite: boolean) =>
     ipcRenderer.invoke("project:set-favorite", project, favorite),
+  setProjectCodexEffort: (project: string, effort: string) =>
+    ipcRenderer.invoke("project:set-codex-effort", project, effort),
   setSessionGroup: (project: string, sessionId: string, group: string) =>
     ipcRenderer.invoke("session:set-group", project, sessionId, group),
   renameSessionGroup: (project: string, from: string, to: string) =>

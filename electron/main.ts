@@ -765,6 +765,9 @@ ipcMain.handle("project:set-keep-sandbox-alive", async (_event, projectName: str
 ipcMain.handle("project:set-favorite", async (_event, projectName: string, favorite: boolean) =>
   getHost().setProjectFavorite(projectName, favorite));
 
+ipcMain.handle("project:set-codex-effort", async (_event, projectName: string, effort: string) =>
+  getHost().setProjectCodexEffort(projectName, effort));
+
 ipcMain.handle("session:set-group", async (_event, projectName: string, sessionId: string, group: string) =>
   getHost().setSessionGroup(projectName, sessionId, group));
 

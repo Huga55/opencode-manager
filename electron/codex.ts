@@ -21,6 +21,7 @@ import type {
   ChatV2TurnOutcome,
   ChatV2TurnSummary,
   ChatV2Usage,
+  ModelCatalogEntry,
 } from "../src/types";
 import { addUsage, cloneUsage, emptyUsage, hasUsage, maxUsage, subtractUsage, sumUsage } from "../src/usage";
 import { ChatV2Cache, chatV2CacheKey, type ChatV2CacheEntry } from "./chatv2-cache";
@@ -304,6 +305,7 @@ export class CodexManager extends EventEmitter {
   private threads = new Map<string, CodexThreadState>();
   private threadServers = new Map<string, string>();
   private threadParents = new Map<string, string>();
+  private modelCatalog = new Map<string, ModelCatalogEntry>();
   private enrichingThreads = new Set<string>();
   private enrichAttempts = new Map<string, number>();
   private pendingRequests = new Map<string, PendingRequest>();
@@ -1136,7 +1138,17 @@ export class CodexManager extends EventEmitter {
     const updatedAt = timestampMs(thread.updatedAt ?? thread.updated_at) ?? timestampMs(asObj(thread.time)?.updated);
     if (updatedAt !== undefined) state.updatedAt = updatedAt;
     const model = str(result.model) ?? str(thread.model);
-    if (model) state.model = { providerID: str(result.modelProvider) ?? str(thread.modelProvider) ?? "codex", id: model };
+    const effort = str(result.reasoningEffort) ?? str(result.reasoning_effort)
+      ?? str(thread.reasoningEffort) ?? str(thread.reasoning_effort);
+    if (model) {
+      state.model = {
+        providerID: str(result.modelProvider) ?? str(thread.modelProvider) ?? "codex",
+        id: model,
+        ...(effort ? { variant: effort } : {}),
+      };
+    } else if (effort && state.model) {
+      state.model = { ...state.model, variant: effort };
+    }
     const turns = arr(thread.turns);
     if (turns.length) this.importHistoryTurns(state, turns);
     const parentId = str(thread.parentThreadId) ?? str(thread.parent_thread_id);
@@ -1345,6 +1357,7 @@ export class CodexManager extends EventEmitter {
     prompt: string,
     _messageId?: string,
     model?: string,
+    effort?: string,
   ): Promise<{ userMessageId: string }> {
     const server = await this.ensureServer(projectName, cwd);
     const state = this.ensureThreadState(projectName, threadId, cwd);
@@ -1373,6 +1386,7 @@ export class CodexManager extends EventEmitter {
       input: [{ type: "text", text: prompt }],
       cwd,
       ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
     }, 60_000).catch((error) => {
       state.pendingLocalEcho = undefined;
       state.pendingTurnTaskId = undefined;
@@ -1394,7 +1408,18 @@ export class CodexManager extends EventEmitter {
     state.status = "running";
     state.error = undefined;
     state.updatedAt = createdAt;
-    if (model) state.model = { providerID: state.model?.providerID ?? "codex", id: model };
+    if (model || effort) {
+      const modelId = model ?? state.model?.id;
+      if (modelId) {
+        const modelChanged = Boolean(model && state.model?.id && state.model.id !== model);
+        const variant = effort ?? (modelChanged ? undefined : state.model?.variant);
+        state.model = {
+          providerID: state.model?.providerID ?? "codex",
+          id: modelId,
+          ...(variant ? { variant } : {}),
+        };
+      }
+    }
     if (!this.ledgerHasTask(state, turnId)) {
       const currentTaskId = state.ledger.currentTaskId;
       if (currentTaskId && state.ledger.tasks.has(currentTaskId)) {
@@ -1445,16 +1470,42 @@ export class CodexManager extends EventEmitter {
     this.cache?.removeKey(chatV2CacheKey(projectName, "local", threadId)).catch(() => undefined);
   }
 
-  async listModels(projectName: string, cwd: string): Promise<string[]> {
+  async listModelCatalog(projectName: string, cwd: string): Promise<ModelCatalogEntry[]> {
     try {
       const server = await this.ensureServer(projectName, cwd);
       const result = await this.request(server, "model/list", { limit: 100, includeHidden: false }, 20_000);
       const data = arr(asObj(result)?.data).map(asObj).filter((item): item is Json => Boolean(item));
-      return data.map((item) => str(item.id) ?? str(item.model) ?? str(item.displayName)).filter((value): value is string => Boolean(value));
+      const entries: ModelCatalogEntry[] = [];
+      for (const item of data) {
+        const id = str(item.id) ?? str(item.model) ?? str(item.displayName);
+        if (!id) continue;
+        const variants = arr(item.supportedReasoningEfforts).map((raw) => {
+          const option = asObj(raw);
+          return str(option?.reasoningEffort) ?? str(option?.reasoning_effort) ?? str(raw);
+        }).filter((value): value is string => Boolean(value));
+        const defaultVariant = str(item.defaultReasoningEffort) ?? str(item.default_reasoning_effort);
+        entries.push({ id, variants: [...new Set(variants)], ...(defaultVariant ? { defaultVariant } : {}) });
+      }
+      if (entries.length) {
+        this.modelCatalog = new Map(entries.map((entry) => [entry.id, entry]));
+      }
+      return entries;
     } catch (error) {
       this.log(`model/list failed: ${errorMessageOf(error)}`);
       return [];
     }
+  }
+
+  /** Resolve the effort sent to Codex: explicit selection, otherwise the model catalog default. */
+  resolveEffort(model?: string, effort?: string): string | undefined {
+    if (effort?.trim()) return effort.trim();
+    if (!model) return undefined;
+    const entry = this.modelCatalog.get(model);
+    return entry?.defaultVariant ?? entry?.variants[0];
+  }
+
+  async listModels(projectName: string, cwd: string): Promise<string[]> {
+    return (await this.listModelCatalog(projectName, cwd)).map((entry) => entry.id);
   }
 
   async getAuthInfo(projectName: string, cwd: string): Promise<import("../src/types").OpenCodeAuthInfo> {
@@ -1631,7 +1682,7 @@ export class CodexManager extends EventEmitter {
       const state = this.threads.get(this.threadKey(server.projectName, threadId));
       const toModel = str(params.toModel) ?? str(params.to_model);
       if (state && toModel) {
-        state.model = { providerID: state.model?.providerID ?? "codex", id: toModel };
+        state.model = { ...(state.model ?? { providerID: "codex", id: toModel }), id: toModel };
         state.updatedAt = this.now();
         this.log(`model rerouted thread=${threadId} from=${str(params.fromModel) ?? str(params.from_model) ?? "?"} to=${toModel}`);
         this.emitSession(state, state.updatedAt, { notify: false });

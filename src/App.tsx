@@ -229,6 +229,7 @@ export default function App() {
   const [filesPanelResizing, setFilesPanelResizing] = useState(false);
   const [models, setModels] = useState<string[]>([]);
   const [modelVariants, setModelVariants] = useState<ModelVariants>({});
+  const [modelDefaultVariants, setModelDefaultVariants] = useState<Record<string, string>>({});
   const [modelsRefresh, setModelsRefresh] = useState(0);
   const [environment, setEnvironment] = useState<EnvironmentCheck | null>(null);
   const [status, setStatus] = useState("");
@@ -1223,13 +1224,15 @@ export default function App() {
     if (!selectedProject || !state?.workspacePath) {
       setModels([]);
       setModelVariants({});
+      setModelDefaultVariants({});
       return;
     }
     let active = true;
     setError("");
     setModels([]);
     setModelVariants({});
-    const loadModels = async (): Promise<{ models: string[]; variants: ModelVariants }> => {
+    setModelDefaultVariants({});
+    const loadModels = async (): Promise<{ models: string[]; variants: ModelVariants; defaults: Record<string, string> }> => {
       // Prefer the ACTIVE server: its auth/config decides which models (and variants) actually exist.
       try {
         const catalog = await window.opencode.v2ListModelCatalog(selectedProject, sandbox, activeBackend);
@@ -1237,28 +1240,31 @@ export default function App() {
           return {
             models: catalog.map((entry) => entry.id),
             variants: Object.fromEntries(catalog.map((entry) => [entry.id, entry.variants ?? []])),
+            defaults: Object.fromEntries(catalog.filter((entry) => entry.defaultVariant).map((entry) => [entry.id, entry.defaultVariant!])),
           };
         }
       } catch { /* fall back to the plain list/CLI catalog below */ }
       try {
         const serverModels = await window.opencode.v2ListModels(selectedProject, sandbox, activeBackend);
-        if (serverModels.length) return { models: serverModels, variants: {} };
+        if (serverModels.length) return { models: serverModels, variants: {}, defaults: {} };
       } catch { /* fall back to the CLI catalog below */ }
-      if (activeBackend === "codex") return { models: [], variants: {} };
+      if (activeBackend === "codex") return { models: [], variants: {}, defaults: {} };
       // The host CLI catalog describes the HOST install. In SBX it would advertise models the
       // sandbox server does not have (e.g. subscription models before sign-in), which then fail
       // mid-turn with "Model unavailable".
-      if (sandbox) return { models: [], variants: {} };
-      return { models: await window.opencode.getModels(selectedProject), variants: {} };
+      if (sandbox) return { models: [], variants: {}, defaults: {} };
+      return { models: await window.opencode.getModels(selectedProject), variants: {}, defaults: {} };
     };
     void loadModels().then((result) => {
       if (!active) return;
       setModels(result.models);
       setModelVariants(result.variants);
+      setModelDefaultVariants(result.defaults);
     }).catch((reason: unknown) => {
       if (active) {
         setModels([]);
         setModelVariants({});
+        setModelDefaultVariants({});
         setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
       }
     });
@@ -2405,6 +2411,23 @@ export default function App() {
     });
   };
 
+  const setCodexEffort = async (effort: string) => {
+    if (!project) return;
+    await runAction(async () => {
+      await window.opencode.setProjectCodexEffort(project.name, effort);
+      setState((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) => {
+          if (item.name !== project.name) return item;
+          const next = { ...item };
+          if (effort) next.codexEffort = effort;
+          else delete next.codexEffort;
+          return next;
+        }),
+      } : current);
+    });
+  };
+
   const switchBackend = async (backend: AgentBackend) => {
     if (!project || !session || backend === activeBackend || backendLocked) return;
     if (backend === "codex" && !environment?.codex) return;
@@ -3446,10 +3469,19 @@ export default function App() {
     : undefined;
   const activeModelValue = activeBackend === "codex" ? (project.codexModel ?? "") : project.model;
   const activeModelParts = splitModelVariant(activeModelValue);
-  const activeModelVariants = activeBackend === "opencode" ? (modelVariants[activeModelParts.model] ?? []) : [];
   const codexEffectiveModel = project.codexModel || v2SessionState?.model?.id || "";
+  const activeModelVariants = activeBackend === "codex"
+    ? (modelVariants[codexEffectiveModel] ?? [])
+    : (modelVariants[activeModelParts.model] ?? []);
+  const codexDefaultEffort = modelDefaultVariants[codexEffectiveModel] ?? "";
+  const codexSessionEffort = v2SessionState?.model?.variant ?? "";
+  const codexCurrentEffort = project.codexEffort
+    || (codexSessionEffort && activeModelVariants.includes(codexSessionEffort) ? codexSessionEffort : "")
+    || (codexDefaultEffort && activeModelVariants.includes(codexDefaultEffort) ? codexDefaultEffort : "")
+    || activeModelVariants[0]
+    || "";
   const footerModelLabel = activeBackend === "codex"
-    ? (codexEffectiveModel || t("defaultCodexModel"))
+    ? `${codexEffectiveModel || t("defaultCodexModel")}${codexCurrentEffort ? ` · ${codexCurrentEffort}` : ""}`
     : (activeModelParts.model
       ? `${activeModelParts.model}${activeModelParts.variant && activeModelParts.variant !== "default" ? ` · ${activeModelParts.variant}` : ""}`
       : t("defaultModel"));
@@ -3693,7 +3725,17 @@ export default function App() {
                 removeFavoriteLabel={t("removeFavoriteModel")}
                 openRequest={modelPickerOpen}
                 onChange={(next) => {
-                  if (activeBackend === "codex" || !next) {
+                  if (activeBackend === "codex") {
+                    void (async () => {
+                      await setModel(next);
+                      const nextEfforts = modelVariants[next] ?? [];
+                      if (!next || (project.codexEffort && !nextEfforts.includes(project.codexEffort))) {
+                        await setCodexEffort("");
+                      }
+                    })();
+                    return;
+                  }
+                  if (!next) {
                     void setModel(next);
                     return;
                   }
@@ -3714,6 +3756,17 @@ export default function App() {
                     if (!activeModelParts.model) return;
                     void setModel(variant === "default" ? activeModelParts.model : `${activeModelParts.model}#${variant}`);
                   }}
+                />
+              )}
+              {activeBackend === "codex" && activeModelVariants.length > 0 && (
+                <ModelVariantPicker
+                  value={codexCurrentEffort}
+                  variants={activeModelVariants}
+                  label={t("modelEffort")}
+                  includeDefault={false}
+                  defaultValue={codexDefaultEffort || undefined}
+                  defaultMarker={t("codexEffortDefault")}
+                  onChange={(effort) => void setCodexEffort(effort)}
                 />
               )}
               <button className="icon-button" title={t("newSession")} onClick={newSession}><MessageSquarePlus size={16} /></button>

@@ -10,6 +10,8 @@ export type Project = {
   backend?: AgentBackend;
   /** Model selected for Codex sessions (Codex uses its own catalog). */
   codexModel?: string;
+  /** Reasoning effort override for Codex sessions (empty = model default). */
+  codexEffort?: string;
   /** Favorite projects are shown at the top of the sidebar list. */
   favorite?: boolean;
   sessions: Session[];
@@ -104,6 +106,8 @@ export type ChatV2ModelRef = {
 export type ModelCatalogEntry = {
   id: string;
   variants: string[];
+  /** Model default variant/effort, when the catalog reports one. */
+  defaultVariant?: string;
 };
 
 export type ChatV2Part = {
@@ -363,6 +367,7 @@ export type OpenCodeBridge = {
   renameSession: (project: string, sessionId: string, title: string) => Promise<void>;
   setProjectKeepSandboxAlive: (project: string, enabled: boolean) => Promise<void>;
   setProjectFavorite: (project: string, favorite: boolean) => Promise<void>;
+  setProjectCodexEffort: (project: string, effort: string) => Promise<void>;
   setSessionGroup: (project: string, sessionId: string, group: string) => Promise<void>;
   renameSessionGroup: (project: string, from: string, to: string) => Promise<void>;
   createFile: (project: string, name: string) => Promise<{ path: string; content: string }>;

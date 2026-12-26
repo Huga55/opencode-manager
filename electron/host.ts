@@ -59,6 +59,8 @@ export type StoredProject = {
   backend?: AgentBackend;
   /** Model selected for Codex sessions. */
   codexModel?: string;
+  /** Reasoning effort override for Codex sessions (empty = model default). */
+  codexEffort?: string;
   /** Favorite projects are shown at the top of the sidebar list. */
   favorite?: boolean;
   sessions: StoredSession[];
@@ -437,6 +439,17 @@ export class OpenCodeHost extends EventEmitter {
     if (!project) throw new Error("Project not found.");
     if (favorite) project.favorite = true;
     else delete project.favorite;
+    await this.saveState(state);
+  }
+
+  async setProjectCodexEffort(projectName: string, effort: string): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project) throw new Error("Project not found.");
+    const normalized = effort.trim().toLowerCase();
+    if (normalized && !/^[a-z0-9_-]{1,32}$/.test(normalized)) throw new Error("Unknown Codex reasoning effort.");
+    if (normalized) project.codexEffort = normalized;
+    else delete project.codexEffort;
     await this.saveState(state);
   }
 
@@ -1537,7 +1550,7 @@ export class OpenCodeHost extends EventEmitter {
     const cwd = projectPath(state.workspacePath, projectName);
     const target = backend === "codex" || backend === "opencode" ? backend : projectBackend(project);
     if (target === "codex") {
-      return (await this.getCodex().listModels(projectName, cwd)).map((id) => ({ id, variants: [] }));
+      return this.getCodex().listModelCatalog(projectName, cwd);
     }
     return this.getChatV2().listModelCatalog(projectName, cwd, sandbox ? sandboxExecutable(state) : null);
   }
@@ -1647,7 +1660,8 @@ export class OpenCodeHost extends EventEmitter {
         session.updatedAt = Date.now();
         await this.saveState(state);
         this.publishSyncSnapshot();
-        const result = await mgr.prompt(projectName, cwd, ensured.id, prompt, undefined, project.codexModel);
+        const effectiveEffort = mgr.resolveEffort(project.codexModel, project.codexEffort);
+        const result = await mgr.prompt(projectName, cwd, ensured.id, prompt, undefined, project.codexModel, effectiveEffort);
         return { opencodeSessionId: ensured.id, userMessageId: result.userMessageId };
       } catch (error) {
         this.releaseProjectRunLock(projectName, sessionId);
