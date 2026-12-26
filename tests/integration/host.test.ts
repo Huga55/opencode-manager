@@ -371,6 +371,10 @@ test("a Codex session can reserve an OpenCode contractor with a pinned model", a
 
     await host.setProjectModel("demo", "opencode/other");
     assert.equal((await host.loadState()).projects[0].sessions.find((session) => session.id === "cx1")?.codexContractorModel, "opencode/big-pickle#high", "the contractor model stays pinned");
+    await host.setCodexContractor("demo", "cx1", "oc1", "opencode/other#low");
+    assert.equal((await host.loadState()).projects[0].sessions.find((session) => session.id === "cx1")?.codexContractorModel, "opencode/other#low", "the bound contractor model can be changed on the fly");
+    await host.setCodexContractor("demo", "cx1", "oc1");
+    assert.equal((await host.loadState()).projects[0].sessions.find((session) => session.id === "cx1")?.codexContractorModel, "opencode/other#low", "saving the same binding without a model keeps the current contractor model");
     await assert.rejects(() => host.promptV2("demo", "oc1", "use as chat", false), /reserved as a Codex contractor/);
     await assert.rejects(() => host.setCodexContractor("demo", "cx2", "oc1"), /already reserved/);
     await assert.rejects(() => host.setCodexContractor("demo", "oc1", "cx1"), /Only a Codex session/);

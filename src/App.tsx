@@ -46,7 +46,7 @@ import {
   TriangleAlert,
   X,
 } from "lucide-react";
-import type { AgentBackend, AppLogLine, AppState, ChatV2Snapshot, ChatV2TaskUsage, ChatV2Usage, EnvironmentCheck, FileEntry, OpenCodeAuthInfo, Project, Session, TerminalOutput, V2RuntimeStatus } from "./types";
+import type { AgentBackend, AppLogLine, AppState, ChatV2Snapshot, ChatV2TaskUsage, ChatV2Usage, EnvironmentCheck, FileEntry, ModelCatalogEntry, OpenCodeAuthInfo, Project, Session, TerminalOutput, V2RuntimeStatus } from "./types";
 import { formatTokenCount, formatUsageBreakdown, formatUsageCost, formatUsageSummary, hasUsage, usageTotalTokens } from "./usage";
 import { CHAT_COMMANDS, commandDescription, commandTitle, parseSlashCommand, resolveSlashCommand, slashCommandSuggestions, type ChatCommandDef } from "./chatCommands";
 import type { SyncStatus } from "./types";
@@ -293,7 +293,15 @@ export default function App() {
     | null
   >(null);
   const [renameDialog, setRenameDialog] = useState<{ sessionId: string; name: string } | null>(null);
-  const [contractorDialog, setContractorDialog] = useState<{ codexSessionId: string; title: string; selectedId: string } | null>(null);
+  const [contractorDialog, setContractorDialog] = useState<{
+    codexSessionId: string;
+    title: string;
+    selectedId: string;
+    model: string;
+  } | null>(null);
+  const [contractorCatalog, setContractorCatalog] = useState<ModelCatalogEntry[]>([]);
+  const [contractorCatalogLoading, setContractorCatalogLoading] = useState(false);
+  const contractorCatalogRequest = useRef(0);
   const readStateInitialized = useRef(false);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateReady, setUpdateReady] = useState(false);
@@ -1650,14 +1658,47 @@ export default function App() {
     });
   };
 
+  const loadContractorCatalog = useCallback(async (projectName: string, sandboxFlag: boolean) => {
+    const request = ++contractorCatalogRequest.current;
+    setContractorCatalogLoading(true);
+    try {
+      let catalog = await window.opencode.v2ListModelCatalog(projectName, sandboxFlag, "opencode")
+        .catch(() => [] as ModelCatalogEntry[]);
+      if (!catalog.length) {
+        const ids = await window.opencode.v2ListModels(projectName, sandboxFlag, "opencode").catch(() => [] as string[]);
+        if (ids.length) catalog = ids.map((id) => ({ id, variants: [] }));
+      }
+      if (!catalog.length && !sandboxFlag) {
+        const ids = await window.opencode.getModels(projectName).catch(() => [] as string[]);
+        if (ids.length) catalog = ids.map((id) => ({ id, variants: [] }));
+      }
+      if (contractorCatalogRequest.current !== request) return;
+      setContractorCatalog(catalog);
+    } finally {
+      if (contractorCatalogRequest.current === request) setContractorCatalogLoading(false);
+    }
+  }, []);
+
+  const openContractorDialog = (target: Session) => {
+    if (!project) return;
+    setContractorDialog({
+      codexSessionId: target.id,
+      title: target.title,
+      selectedId: target.codexContractorSessionId ?? "",
+      model: target.codexContractorModel || project.model || "",
+    });
+    setContractorCatalog([]);
+    void loadContractorCatalog(project.name, sandbox);
+  };
+
   const submitContractorDialog = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!project || !contractorDialog) return;
     const projectName = project.name;
-    const { codexSessionId, selectedId } = contractorDialog;
+    const { codexSessionId, selectedId, model } = contractorDialog;
     let saved = false;
     await runAction(async () => {
-      await window.opencode.setCodexContractor(projectName, codexSessionId, selectedId);
+      await window.opencode.setCodexContractor(projectName, codexSessionId, selectedId, model);
       if (selectedId) closeSessionTab(projectName, selectedId);
       await window.opencode.selectSession(projectName, codexSessionId);
       markSessionRead(projectName, codexSessionId);
@@ -2846,13 +2887,27 @@ export default function App() {
     ? project.sessions.filter((item) => item.backend !== "codex"
       && !project.sessions.some((codex) => codex.id !== contractorDialog.codexSessionId && codex.codexContractorSessionId === item.id))
     : [];
+  const contractorModelParts = contractorDialog ? splitModelVariant(contractorDialog.model) : { model: "" };
+  const contractorModelEntry = contractorCatalog.find((entry) => entry.id === contractorModelParts.model);
+  const contractorModelIds = Array.from(new Set([
+    ...(contractorModelParts.model ? [contractorModelParts.model] : []),
+    ...contractorCatalog.map((entry) => entry.id),
+  ]));
+  const contractorVariantIds = Array.from(new Set([
+    "default",
+    ...(contractorModelEntry?.variants ?? []).filter((variant) => variant !== "default"),
+    ...(contractorModelParts.variant ? [contractorModelParts.variant] : []),
+  ]));
+  const contractorVariantValue = contractorModelParts.variant && contractorModelParts.variant !== "default"
+    ? contractorModelParts.variant
+    : "default";
   const contractorDialogContent = contractorDialog && project && (
     <div
       className="name-dialog-backdrop"
       onMouseDown={(event) => { if (event.target === event.currentTarget) setContractorDialog(null); }}
     >
       <form
-        className="name-dialog"
+        className="name-dialog contractor-dialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby="contractor-dialog-title"
@@ -2866,7 +2921,14 @@ export default function App() {
           id="contractor-select"
           value={contractorDialog.selectedId}
           autoFocus
-          onChange={(event) => setContractorDialog({ ...contractorDialog, selectedId: event.target.value })}
+          onChange={(event) => {
+            const selectedId = event.target.value;
+            setContractorDialog({
+              ...contractorDialog,
+              selectedId,
+              model: selectedId && !contractorDialog.selectedId ? (project.model || contractorDialog.model) : contractorDialog.model,
+            });
+          }}
         >
           <option value="">{t("codexContractorNone", { model: project.model })}</option>
           {contractorDialogCandidates.map((item) => (
@@ -2874,7 +2936,58 @@ export default function App() {
           ))}
         </select>
         {contractorDialogCandidates.length === 0 && <p className="name-dialog-hint">{t("codexContractorNoSessions")}</p>}
-        <p className="name-dialog-hint">{t("codexContractorModelHint", { model: project.model })}</p>
+        {contractorDialog.selectedId && (
+          <div className="contractor-model-fields">
+            <label htmlFor="contractor-model-select">{t("contractorModelLabel")}</label>
+            <select
+              id="contractor-model-select"
+              value={contractorModelParts.model}
+              onChange={(event) => {
+                const nextModel = event.target.value;
+                const entry = contractorCatalog.find((item) => item.id === nextModel);
+                const currentVariant = contractorModelParts.variant;
+                const keepVariant = currentVariant && currentVariant !== "default" && entry?.variants.includes(currentVariant)
+                  ? currentVariant
+                  : undefined;
+                setContractorDialog({
+                  ...contractorDialog,
+                  model: keepVariant ? `${nextModel}#${keepVariant}` : nextModel,
+                });
+              }}
+            >
+              {contractorModelIds.length === 0 && <option value={contractorModelParts.model}>{contractorModelParts.model}</option>}
+              {contractorModelIds.map((id) => <option key={id} value={id}>{id}</option>)}
+            </select>
+            {contractorVariantIds.length > 1 && (
+              <>
+                <label htmlFor="contractor-variant-select">{t("modelVariant")}</label>
+                <select
+                  id="contractor-variant-select"
+                  value={contractorVariantValue}
+                  onChange={(event) => {
+                    const variant = event.target.value;
+                    setContractorDialog({
+                      ...contractorDialog,
+                      model: variant === "default"
+                        ? contractorModelParts.model
+                        : `${contractorModelParts.model}#${variant}`,
+                    });
+                  }}
+                >
+                  {contractorVariantIds.map((variant) => (
+                    <option key={variant} value={variant}>
+                      {variant === contractorModelEntry?.defaultVariant ? `${variant} · ${t("codexEffortDefault")}` : variant}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
+            {contractorCatalogLoading && <p className="name-dialog-hint">{t("contractorModelLoading")}</p>}
+            {!contractorCatalogLoading && contractorCatalog.length === 0 && (
+              <p className="name-dialog-hint">{t("contractorModelNoCatalog")}</p>
+            )}
+          </div>
+        )}
         <p className="name-dialog-hint">{t("codexContractorHint")}</p>
         <div className="name-dialog-actions">
           <button type="button" className="secondary-button" onClick={() => setContractorDialog(null)}>{t("cancel")}</button>
@@ -3862,11 +3975,7 @@ export default function App() {
                   title={activeContractor
                     ? t("codexContractorFooter", { title: activeContractor.title, model: codexDelegateModel })
                     : t("codexContractor")}
-                  onClick={() => setContractorDialog({
-                    codexSessionId: session.id,
-                    title: session.title,
-                    selectedId: session.codexContractorSessionId ?? "",
-                  })}
+                  onClick={() => openContractorDialog(session)}
                 >
                   <Lock size={13} />
                   <span>{activeContractor ? activeContractor.title : t("codexContractorShort")}</span>
@@ -4463,17 +4572,8 @@ export default function App() {
                 >
                   {backendLocked && <Lock size={11} />}
                   <span>{activeBackend === "codex" ? "Codex" : "OpenCode"}</span>
-                  {backendLocked && <em>{t("backendLocked")}</em>}
                 </span>
                 <span className="composer-model-hint" title={footerModelLabel}>{footerModelLabel}</span>
-                {activeBackend === "codex" && codexDelegateModel && (
-                  <span className="composer-model-hint composer-contractor-hint" title={t("codexContractorHint")}>
-                    {activeContractor
-                      ? t("codexContractorFooter", { title: activeContractor.title, model: codexDelegateModel })
-                      : t("codexContractorFooterFallback", { model: codexDelegateModel })}
-                  </span>
-                )}
-                <span>Shift</span><span>+</span><kbd>Enter</kbd><span>{t("forNewLine")}</span><kbd>Enter</kbd><span>{t("toSend")}</span>
                 <span className="composer-command-hint">{t("chatCommandsHint")}</span>
               </div>
               <div className="composer-actions">
@@ -4875,11 +4975,7 @@ export default function App() {
                 role="menuitem"
                 onClick={() => {
                   setSessionMenu(null);
-                  setContractorDialog({
-                    codexSessionId: menuSession.id,
-                    title: menuSession.title,
-                    selectedId: menuSession.codexContractorSessionId ?? "",
-                  });
+                  openContractorDialog(menuSession);
                 }}
               ><Lock size={14} /><span>{t("codexContractor")}</span></button>
             )}

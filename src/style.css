@@ -871,6 +871,10 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .contractor-button:hover { color: var(--text); border-color: #52633b; background: #1d2418; }
 .contractor-button svg { flex: 0 0 auto; }
 .contractor-button.bound { color: #d9b86c; border-color: #584821; background: #1d1a12; }
+.contractor-dialog { width: min(440px, 100%); }
+.contractor-model-fields { display: flex; flex-direction: column; gap: 7px; margin-top: 12px; }
+.contractor-model-fields label { margin-bottom: 0; }
+.contractor-model-fields .name-dialog-hint { margin: 0; }
 .session-row .session-row-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-menu-button, .session-group-menu-button { flex: 0 0 auto; display: grid; place-items: center; width: 22px; height: 26px; padding: 0; border: 0; border-radius: 5px; color: var(--meta); background: transparent; opacity: .45; cursor: pointer; }
 .session-row-item:hover .session-menu-button, .session-row-item:focus-within .session-menu-button, .session-row-item.selected .session-menu-button, .session-row-item.menu-open .session-menu-button, .session-group:hover .session-group-menu-button, .session-group:focus-within .session-group-menu-button, .session-group-menu-button.active { opacity: 1; }
@@ -936,7 +940,7 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .v2-command-output-head .v2-command-output-close:hover { color: #f0a29b; background: #30201f; }
 
 /* Effective model indicator in the composer footer. */
-.composer-model-hint { min-width: 0; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #b7c6d7; font-family: var(--mono); font-size: 10px; }
+.composer-model-hint { min-width: 0; max-width: 460px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #b7c6d7; font-family: var(--mono); font-size: 10px; }
 .composer-contractor-hint { color: #d9b86c; }
 @media (max-width: 900px) {
   .composer-model-hint { max-width: 130px; }

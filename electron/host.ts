@@ -615,7 +615,7 @@ export class OpenCodeHost extends EventEmitter {
    * project-wide OpenCode model changes elsewhere. The OpenCode session remains hidden from chat
    * prompts while reserved.
    */
-  async setCodexContractor(projectName: string, codexSessionId: string, contractorSessionId: string): Promise<void> {
+  async setCodexContractor(projectName: string, codexSessionId: string, contractorSessionId: string, model?: string): Promise<void> {
     const state = await this.loadState();
     const { project, session: codexSession } = requireProjectSession(state, projectName, codexSessionId);
     if (sessionBackend(codexSession) !== "codex") throw new Error("Only a Codex session can have an OpenCode contractor.");
@@ -631,10 +631,12 @@ export class OpenCodeHost extends EventEmitter {
       const owner = project.sessions.find((session) => session.id !== codexSessionId && session.codexContractorSessionId === id);
       if (owner) throw new Error(`This OpenCode session is already reserved by Codex session “${owner.title}”.`);
       const unchanged = codexSession.codexContractorSessionId === id;
+      const nextModel = model?.trim();
       codexSession.codexContractorSessionId = id;
-      codexSession.codexContractorModel = unchanged && codexSession.codexContractorModel
-        ? codexSession.codexContractorModel
-        : (project.model || DEFAULT_MODEL);
+      codexSession.codexContractorModel = nextModel
+        || (unchanged && codexSession.codexContractorModel)
+        || project.model
+        || DEFAULT_MODEL;
       if (project.activeSessionId === id) project.activeSessionId = codexSession.id;
     }
     await this.saveState(state);
