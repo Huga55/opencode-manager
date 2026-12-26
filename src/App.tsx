@@ -40,6 +40,7 @@ import {
   Settings2,
   Smartphone,
   Square,
+  Star,
   Terminal,
   Trash2,
   X,
@@ -103,6 +104,9 @@ type DeleteDialog =
 const UNREAD_SESSIONS_STORAGE_KEY = "opencode-manager-unread-sessions";
 const COLLAPSED_SESSION_GROUPS_STORAGE_KEY = "opencode-manager-collapsed-session-groups";
 const FILES_PANEL_WIDTH_STORAGE_KEY = "opencode-manager-files-panel-width";
+const SIDEBAR_PROJECTS_HEIGHT_STORAGE_KEY = "opencode-manager-sidebar-projects-height";
+const SIDEBAR_PROJECTS_MIN_HEIGHT = 68;
+const SIDEBAR_PROJECTS_DEFAULT_HEIGHT = 148;
 const SESSION_TABS_STORAGE_KEY = "opencode-manager-session-tabs";
 const CHAT_FULLSCREEN_STORAGE_KEY = "opencode-manager-chat-fullscreen";
 const MAX_VISIBLE_SESSION_TABS = 5;
@@ -144,6 +148,16 @@ function loadFilesPanelWidth(): number {
     /* fall back to the default width */
   }
   return FILES_PANEL_MIN_WIDTH;
+}
+
+function loadProjectsListHeight(): number {
+  try {
+    const stored = Number(window.localStorage.getItem(SIDEBAR_PROJECTS_HEIGHT_STORAGE_KEY));
+    if (Number.isFinite(stored) && stored >= SIDEBAR_PROJECTS_MIN_HEIGHT) return Math.round(stored);
+  } catch {
+    /* fall back to the default height */
+  }
+  return SIDEBAR_PROJECTS_DEFAULT_HEIGHT;
 }
 
 function activeSession(project: Project | null) {
@@ -207,6 +221,9 @@ export default function App() {
   });
   const [sandbox, setSandbox] = useState(false);
   const [filesPanelWidth, setFilesPanelWidth] = useState(loadFilesPanelWidth);
+  const [projectListHeight, setProjectListHeight] = useState(loadProjectsListHeight);
+  const [sidebarResizing, setSidebarResizing] = useState(false);
+  const sidebarRef = useRef<HTMLElement>(null);
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [filesPanelResizing, setFilesPanelResizing] = useState(false);
   const [models, setModels] = useState<string[]>([]);
@@ -415,6 +432,10 @@ export default function App() {
     ? Math.max(0, Math.min(100, Math.round((contextUsage.used / contextUsage.limit) * 100)))
     : undefined;
   const contextLevel = contextPercent === undefined ? undefined : contextUsageLevel(contextPercent);
+  const sortedProjects = useMemo(
+    () => [...(state?.projects ?? [])].sort((left, right) => Number(Boolean(right.favorite)) - Number(Boolean(left.favorite))),
+    [state?.projects],
+  );
   const sessionGroups = useMemo(() => {
     const sorted = sortSessionsByActivity(project?.sessions ?? []);
     const grouped = new Map<string, Session[]>();
@@ -491,6 +512,27 @@ export default function App() {
     };
     const handleEnd = () => {
       setFilesPanelResizing(false);
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleEnd);
+      window.removeEventListener("pointercancel", handleEnd);
+    };
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleEnd);
+    window.addEventListener("pointercancel", handleEnd);
+  };
+  const startSidebarResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const startY = event.clientY;
+    const startHeight = projectListHeight;
+    setSidebarResizing(true);
+    const handleMove = (moveEvent: PointerEvent) => {
+      const sidebarHeight = sidebarRef.current?.clientHeight ?? window.innerHeight;
+      const maxHeight = Math.max(SIDEBAR_PROJECTS_MIN_HEIGHT, sidebarHeight - 230);
+      setProjectListHeight(Math.min(maxHeight, Math.max(SIDEBAR_PROJECTS_MIN_HEIGHT, Math.round(startHeight + moveEvent.clientY - startY))));
+    };
+    const handleEnd = () => {
+      setSidebarResizing(false);
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", handleEnd);
       window.removeEventListener("pointercancel", handleEnd);
@@ -816,6 +858,12 @@ export default function App() {
   useEffect(() => {
     window.localStorage.setItem(FILES_PANEL_WIDTH_STORAGE_KEY, String(filesPanelWidth));
   }, [filesPanelWidth]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SIDEBAR_PROJECTS_HEIGHT_STORAGE_KEY, String(projectListHeight));
+    } catch { /* storage unavailable */ }
+  }, [projectListHeight]);
 
   useEffect(() => {
     try {
@@ -1252,6 +1300,22 @@ export default function App() {
     });
   };
 
+  const toggleProjectFavorite = async (projectName: string, favorite: boolean) => {
+    await runAction(async () => {
+      await window.opencode.setProjectFavorite(projectName, favorite);
+      setState((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) => {
+          if (item.name !== projectName) return item;
+          const next = { ...item };
+          if (favorite) next.favorite = true;
+          else delete next.favorite;
+          return next;
+        }),
+      } : current);
+    });
+  };
+
   const loadAuthInfo = useCallback(async () => {
     if (!project) return;
     setAuthLoading(true);
@@ -1536,8 +1600,8 @@ export default function App() {
     const title = sessionCreateDialog.name.trim().replace(/\s+/g, " ").slice(0, 120);
     if (!title) return;
     const projectName = project.name;
-    const backend: AgentBackend = sessionCreateDialog.kind === "continue" && sessionCreateDialog.source.backend === "codex"
-      ? "codex"
+    const backend: AgentBackend = sessionCreateDialog.kind === "continue"
+      ? (sessionCreateDialog.source.backend ?? "opencode")
       : "opencode";
     const group = sessionCreateDialog.kind === "continue" ? sessionCreateDialog.source.group : sessionCreateDialog.group;
     await runAction(async () => {
@@ -3085,6 +3149,35 @@ export default function App() {
       )}
     </div>
   );
+  const renderProjectRow = (item: Project) => {
+    const hasUnread = item.sessions.some((entry) => unreadSessions.has(sessionReadKey(item.name, entry.id)));
+    const selected = item.name === project?.name;
+    const favorite = item.favorite === true;
+    const favoriteLabel = t(favorite ? "unfavoriteProject" : "favoriteProject");
+    return (
+      <div key={item.name} className={`project-row-item${selected ? " selected" : ""}${hasUnread ? " unread" : ""}`}>
+        <button
+          type="button"
+          className={`project-row ${selected ? "selected" : ""} ${hasUnread ? "unread" : ""}`}
+          onClick={() => void openProject(item.name)}
+        >
+          <Folder size={16} /><span className="project-row-name">{item.name}</span>
+          {item.keepSandboxAlive && <Pin className="project-keepalive-pin" size={12} aria-label={t("keepSbxAlive")} />}
+          {hasUnread && <span className="unread-indicator" title={t("unreadMessages")} />}
+        </button>
+        <button
+          type="button"
+          className={`project-favorite-button ${favorite ? "active" : ""}`}
+          title={favoriteLabel}
+          aria-label={`${favoriteLabel}: ${item.name}`}
+          aria-pressed={favorite}
+          onClick={() => void toggleProjectFavorite(item.name, !favorite)}
+        >
+          <Star size={14} fill={favorite ? "currentColor" : "none"} />
+        </button>
+      </div>
+    );
+  };
   const sbxMiniRow = (
     <div className="sbx-mini-row">
       <span className={`sbx-mini-status ${executionStatusClass}`}>{executionLabel}</span>
@@ -3179,13 +3272,7 @@ export default function App() {
           <button className="workspace-location" onClick={chooseWorkspace}><Folder size={15} />{state.workspacePath}</button>
           <div className="sidebar-section-title"><span>{t("projects")}</span><button className="plain-button" onClick={createProject} title={t("createProject")}><Plus size={16} /></button></div>
           <div className="project-list">
-            {state.projects.map((item) => (
-              <button key={item.name} className="project-row" onClick={() => openProject(item.name)}>
-                <Folder size={16} /><span>{item.name}</span>
-                {item.keepSandboxAlive && <Pin className="project-keepalive-pin" size={12} aria-label={t("keepSbxAlive")} />}
-                <ChevronRight size={14} className="row-chevron" />
-              </button>
-            ))}
+            {sortedProjects.map(renderProjectRow)}
             {state.projects.length === 0 && <div className="empty-sidebar">{t("emptyProjects")}</div>}
           </div>
           <button className="new-project-button" onClick={createProject}><FolderPlus size={16} /> {t("newProject")}</button>
@@ -3330,7 +3417,7 @@ export default function App() {
 
   return (
     <div
-      className={`app-shell project-mode ${chatFullscreen ? "chat-fullscreen" : ""}${filesPanelResizing ? " files-resizing" : ""}`}
+      className={`app-shell project-mode ${chatFullscreen ? "chat-fullscreen" : ""}${filesPanelResizing ? " files-resizing" : ""}${sidebarResizing ? " sidebar-resizing" : ""}`}
       style={{ "--files-panel-width": `${effectiveFilesPanelWidth}px` } as CSSProperties}
     >
       <header className="topbar">
@@ -3351,21 +3438,22 @@ export default function App() {
           </button>
         </div>
       </header>
-      <aside className="project-sidebar">
+      <aside ref={sidebarRef} className="project-sidebar">
         <div className="sidebar-heading"><span>{t("projects")}</span><button className="plain-button" onClick={createProject} title={t("createProject")}><Plus size={16} /></button></div>
-        <div className="project-list">
-          {state.projects.map((item) => {
-            const hasUnread = item.sessions.some((entry) => unreadSessions.has(sessionReadKey(item.name, entry.id)));
-            return (
-              <button key={item.name} className={`project-row ${item.name === project.name ? "selected" : ""} ${hasUnread ? "unread" : ""}`} onClick={() => openProject(item.name)}>
-                <Folder size={16} /><span>{item.name}</span>
-                {item.keepSandboxAlive && <Pin className="project-keepalive-pin" size={12} aria-label={t("keepSbxAlive")} />}
-                {hasUnread && <span className="unread-indicator" title={t("unreadMessages")} />}
-                <ChevronRight size={14} className="row-chevron" />
-              </button>
-            );
-          })}
+        <div className="project-list" style={{ height: projectListHeight }}>
+          {sortedProjects.map(renderProjectRow)}
         </div>
+        <div
+          className="sidebar-split-handle"
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label={t("resizeSidebar")}
+          aria-valuemin={SIDEBAR_PROJECTS_MIN_HEIGHT}
+          aria-valuenow={projectListHeight}
+          title={t("resizeSidebar")}
+          onPointerDown={startSidebarResize}
+          onDoubleClick={() => setProjectListHeight(SIDEBAR_PROJECTS_DEFAULT_HEIGHT)}
+        />
         <div className="sidebar-section-title session-heading"><span>{t("sessions")}</span><button className="plain-button" onClick={newSession} title={t("newSession")}><Plus size={16} /></button></div>        <div className="session-list">
           {sessionGroups.groups.map(({ name, sessions }) => {
             const collapseKey = `${project.name}::${name}`;

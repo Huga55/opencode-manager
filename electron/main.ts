@@ -762,6 +762,9 @@ ipcMain.handle("session:rename", async (_event, projectName: string, sessionId: 
 ipcMain.handle("project:set-keep-sandbox-alive", async (_event, projectName: string, enabled: boolean) =>
   getHost().setProjectKeepSandboxAlive(projectName, enabled));
 
+ipcMain.handle("project:set-favorite", async (_event, projectName: string, favorite: boolean) =>
+  getHost().setProjectFavorite(projectName, favorite));
+
 ipcMain.handle("session:set-group", async (_event, projectName: string, sessionId: string, group: string) =>
   getHost().setSessionGroup(projectName, sessionId, group));
 

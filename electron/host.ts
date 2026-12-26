@@ -59,6 +59,8 @@ export type StoredProject = {
   backend?: AgentBackend;
   /** Model selected for Codex sessions. */
   codexModel?: string;
+  /** Favorite projects are shown at the top of the sidebar list. */
+  favorite?: boolean;
   sessions: StoredSession[];
   activeSessionId: string;
   /** Keep this project's SBX sandbox running instead of stopping it after the idle timeout. */
@@ -99,6 +101,8 @@ export function normalizeProject(project: StoredProject): StoredProject {
   const next: StoredProject = { ...project, sessions };
   if (keepSandboxAlive) next.keepSandboxAlive = true;
   else delete next.keepSandboxAlive;
+  if (project.favorite === true) next.favorite = true;
+  else delete next.favorite;
   return next;
 }
 
@@ -399,6 +403,15 @@ export class OpenCodeHost extends EventEmitter {
     else delete project.keepSandboxAlive;
     await this.saveState(state);
     void this.publishSyncSnapshot();
+  }
+
+  async setProjectFavorite(projectName: string, favorite: boolean): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project) throw new Error("Project not found.");
+    if (favorite) project.favorite = true;
+    else delete project.favorite;
+    await this.saveState(state);
   }
 
   private normalizeSessionGroup(value: string): string {

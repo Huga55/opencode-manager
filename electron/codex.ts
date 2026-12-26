@@ -991,7 +991,17 @@ export class CodexManager extends EventEmitter {
     });
   }
 
+  private reconcileInactiveSubagents(state: CodexThreadState): void {
+    if (state.activeTurnId) return;
+    if (state.status === "running" || state.status === "starting" || state.status === "waiting" || state.status === "needs-input") return;
+    const outcome: ChatV2TurnOutcome = state.status === "failed" ? "failed" : state.status === "cancelled" ? "cancelled" : "completed";
+    this.finalizeLingeringSubagents(state, outcome, state.lastTurn?.endedAt ?? this.now());
+  }
+
   stateSnapshot(state: CodexThreadState): ChatV2SessionState {
+    // History/cache loading can resurrect a subagent that never received child events or whose
+    // parent turn ended long ago. Never expose a non-terminal child on an inactive root.
+    this.reconcileInactiveSubagents(state);
     const usageState = this.sessionUsageState(state);
     const snapshot: ChatV2SessionState = {
       sessionId: state.threadId,

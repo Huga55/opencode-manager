@@ -132,6 +132,12 @@ test("per-project SBX keep-alive flag persists, clears, and migrates legacy sess
     assert.equal((await host.loadState()).projects[0].sessions.some((session) => "keepSandboxAlive" in session), false);
 
     await assert.rejects(() => host.setProjectKeepSandboxAlive("missing", true), /Project not found\./);
+
+    await host.setProjectFavorite("demo", true);
+    assert.equal((await host.loadState()).projects[0].favorite, true);
+    await host.setProjectFavorite("demo", false);
+    assert.equal((await host.loadState()).projects[0].favorite, undefined);
+    await assert.rejects(() => host.setProjectFavorite("missing", true), /Project not found\./);
   } finally {
     await host.shutdown();
     await rm(dir, { recursive: true, force: true });

@@ -10,6 +10,8 @@ export type Project = {
   backend?: AgentBackend;
   /** Model selected for Codex sessions (Codex uses its own catalog). */
   codexModel?: string;
+  /** Favorite projects are shown at the top of the sidebar list. */
+  favorite?: boolean;
   sessions: Session[];
   activeSessionId: string;
   keepSandboxAlive?: boolean;
@@ -360,6 +362,7 @@ export type OpenCodeBridge = {
   markSessionSeen: (project: string, sessionId: string) => Promise<number | null>;
   renameSession: (project: string, sessionId: string, title: string) => Promise<void>;
   setProjectKeepSandboxAlive: (project: string, enabled: boolean) => Promise<void>;
+  setProjectFavorite: (project: string, favorite: boolean) => Promise<void>;
   setSessionGroup: (project: string, sessionId: string, group: string) => Promise<void>;
   renameSessionGroup: (project: string, from: string, to: string) => Promise<void>;
   createFile: (project: string, name: string) => Promise<{ path: string; content: string }>;

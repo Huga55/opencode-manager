@@ -898,3 +898,23 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 @media (max-width: 1180px) {
   .model-variant-picker .model-picker-label { display: none; }
 }
+
+/* Favorite projects, project/session sidebar split and resizing handle. */
+.project-row-item { display: flex; align-items: center; gap: 2px; border-radius: 6px; }
+.project-row-item .project-row { flex: 1; min-width: 0; }
+.project-row .project-row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-row-item:not(.selected):hover { background: #1a1d22; }
+.project-row-item.selected { color: #e7ebdd; background: #20251b; }
+.project-row-item .project-row:hover, .project-row-item .project-row.selected { color: inherit; background: transparent; }
+.project-row-item.unread .project-row { color: #e6edda; font-weight: 600; }
+.project-favorite-button { flex: 0 0 auto; display: grid; place-items: center; width: 24px; height: 26px; padding: 0; border: 0; border-radius: 5px; color: var(--meta); background: transparent; opacity: .55; cursor: pointer; }
+.project-favorite-button:hover { opacity: 1; color: var(--accent); background: #222b1b; }
+.project-favorite-button.active { color: #f2cf66; opacity: 1; }
+.project-favorite-button.active:hover { color: #ffe08a; background: #2b2818; }
+.project-row .project-keepalive-pin { margin-left: 0; }
+.sidebar-split-handle { flex: 0 0 8px; position: relative; margin: 2px 0; cursor: row-resize; touch-action: none; }
+.sidebar-split-handle::after { content: ""; position: absolute; left: 8px; right: 8px; top: 3px; height: 2px; border-radius: 2px; background: #252a31; transition: background .12s ease; }
+.sidebar-split-handle:hover::after, .sidebar-resizing .sidebar-split-handle::after { background: #6f8548; }
+.sidebar-resizing, .sidebar-resizing * { cursor: row-resize !important; user-select: none !important; }
+.project-sidebar .project-list[style] { flex: 0 0 auto; min-height: 68px; }
+.project-sidebar .session-list { flex: 1 1 auto; min-height: 72px; max-height: none; }

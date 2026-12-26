@@ -154,6 +154,27 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "thread/resume" || msg.method === "thread/read") {
+    if (msg.params.threadId === "thr_stale_history") {
+      send({ id: msg.id, result: { thread: {
+        id: "thr_stale_history",
+        modelProvider: "openai",
+        model: "gpt-fake",
+        status: { type: "idle" },
+        turns: [{
+          id: "turn_old",
+          status: "completed",
+          startedAt: 1000,
+          completedAt: 2000,
+          durationMs: 1000,
+          items: [
+            { id: "old_user", type: "userMessage", content: [{ type: "text", text: "old task" }], startedAtMs: 1000 },
+            { id: "old_collab", type: "collabToolCall", tool: "spawnAgent", status: "completed", senderThreadId: "thr_stale_history", receiverThreadIds: ["thr_photo_maker"], agentsStates: { thr_photo_maker: { status: "running", message: null } }, startedAtMs: 1100, completedAtMs: 1200 },
+            { id: "old_activity", type: "subAgentActivity", kind: "started", agentThreadId: "thr_photo_maker", agentPath: "/root/photo_maker", startedAtMs: 1150 },
+          ],
+        }],
+      } } });
+      return;
+    }
     send({ id: msg.id, result: { thread: { id: msg.params.threadId || "thr_test", turns: [] } } });
     return;
   }
@@ -351,6 +372,23 @@ test("Codex does not keep finished, stale or stopped subagents running forever",
   assert.ok(stuck);
   assert.equal(stuck.status, "cancelled");
   assert.equal(stuckSnapshot.state.subagents?.some((item) => item.status === "running" || item.status === "waiting"), false);
+});
+
+test("Codex inactive history reconciliation clears stale running subagents on load", async () => {
+  const fake = await createFakeCodex();
+  const log: string[] = [];
+  const manager = new CodexManager({ executable: fake.executable, log: (line) => log.push(line) });
+  try {
+    const snap = await manager.getSnapshot(PROJECT, process.cwd(), "thr_stale_history");
+    const photo = snap.state.subagents?.find((item) => item.sessionId === "thr_photo_maker");
+    assert.ok(photo, "historical subagent is present");
+    assert.equal(photo.title, "photo_maker");
+    assert.equal(photo.status, "cancelled");
+    assert.equal(snap.state.subagents?.some((item) => item.status === "running" || item.status === "waiting"), false);
+  } finally {
+    await manager.shutdown();
+    await fake.cleanup();
+  }
 });
 
 test("Codex stdout decoding preserves Cyrillic split across pipe chunks", async () => {
