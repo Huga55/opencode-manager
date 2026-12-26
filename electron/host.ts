@@ -170,6 +170,13 @@ function effectiveV2Status(state: ChatV2SessionState): ChatV2SessionState["statu
     : state.status;
 }
 
+const DELEGATED_WORKER_RULES = [
+  "[Runtime rules from OpenCode Manager]",
+  "Do not wait actively or poll for external events: never run repeated status checks, sleep/check loops, or extra model turns just to see whether something changed.",
+  "If an external event is not ready, either wait inside one blocking shell command in a single call, or stop now and reply with a concise WAITING status describing what is pending and how to resume.",
+  "Otherwise finish the task and return the result.",
+].join(" ");
+
 type V2Target = { projectName: string; sessionId: string };
 
 export type OpenCodeHostOptions = {
@@ -1760,7 +1767,15 @@ export class OpenCodeHost extends EventEmitter {
         mgr.on("event", listener);
         timer = setTimeout(() => rejectDone?.(new Error("OpenCode delegation timed out after 15 minutes.")), 15 * 60 * 1000);
         timer.unref?.();
-        await mgr.prompt(project.name, cwd, sbx, activeSessionId, request.prompt, undefined, model);
+        await mgr.prompt(
+          project.name,
+          cwd,
+          sbx,
+          activeSessionId,
+          `${request.prompt}\n\n${DELEGATED_WORKER_RULES}`,
+          undefined,
+          model,
+        );
         await completion;
         const snap = await mgr.getSnapshot(project.name, cwd, sbx, activeSessionId);
         const assistant = [...snap.messages].reverse().find((message) =>

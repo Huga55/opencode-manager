@@ -65,6 +65,7 @@ const OPENCODE_DELEGATE_TOOL = {
     "Use it to save Codex quota on mechanical edits, documentation, test runs, repository searches/summaries, or independent verification.",
     "Each call starts with empty OpenCode context by default (context: \"fresh\") and discards its temporary session afterwards.",
     "Use context: \"continue\" when a follow-up task should reuse the same hidden OpenCode conversation from earlier calls by this same Codex thread/subagent; the first \"continue\" call starts that conversation and later ones keep its context. A \"fresh\" call resets any kept conversation for this caller.",
+    "Never keep a delegation open just to wait or poll: if an external event is not ready, have the worker return a short WAITING status instead of busy-waiting, and do not call this tool repeatedly to poll.",
     "Different Codex subagents have separate OpenCode conversations.",
     "Only one delegated task runs at a time; wait for the result and verify the changes before finishing the user's task.",
   ].join(" "),
