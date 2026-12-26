@@ -137,7 +137,10 @@ export function mapMessageInfo(
     const text = str(info.text) ?? "";
     // Internal replay context injected by the app is model-visible only; it must never render as
     // a fake user/system bubble in the timeline (including messages created before the marker).
-    if ((type === "synthetic" && id.startsWith("msg_restored_")) || text.startsWith(RESTORED_CONTEXT_MARKER)) return null;
+    // OpenCode also injects raw `<background-result>`/`<subagent>` synthetic reports meant for the
+    // orchestrator model, not for the human transcript; subagent cards already show that work.
+    if ((type === "synthetic" && id.startsWith("msg_restored_")) || text.startsWith(RESTORED_CONTEXT_MARKER)
+      || /^\s*<(?:background-result|subagent)\b/.test(text)) return null;
   }
   const role = roleForType(type);
 

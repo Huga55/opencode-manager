@@ -1394,6 +1394,7 @@ export class CodexManager extends EventEmitter {
     state.status = "running";
     state.error = undefined;
     state.updatedAt = createdAt;
+    if (model) state.model = { providerID: state.model?.providerID ?? "codex", id: model };
     if (!this.ledgerHasTask(state, turnId)) {
       const currentTaskId = state.ledger.currentTaskId;
       if (currentTaskId && state.ledger.tasks.has(currentTaskId)) {
@@ -1622,6 +1623,19 @@ export class CodexManager extends EventEmitter {
       const threadId = this.resolveThreadId(server, params);
       if (!threadId) return;
       this.handleTurnCompleted(server, threadId, params);
+      return;
+    }
+    if (method === "model/rerouted") {
+      const threadId = this.resolveThreadId(server, params);
+      if (!threadId) return;
+      const state = this.threads.get(this.threadKey(server.projectName, threadId));
+      const toModel = str(params.toModel) ?? str(params.to_model);
+      if (state && toModel) {
+        state.model = { providerID: state.model?.providerID ?? "codex", id: toModel };
+        state.updatedAt = this.now();
+        this.log(`model rerouted thread=${threadId} from=${str(params.fromModel) ?? str(params.from_model) ?? "?"} to=${toModel}`);
+        this.emitSession(state, state.updatedAt, { notify: false });
+      }
       return;
     }
     if (method === "turn/failed" || method === "turn/error") {

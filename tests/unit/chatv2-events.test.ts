@@ -385,6 +385,23 @@ test("model references parse from app model strings and mirror model switches", 
   assert.deepEqual(sessionEvents.at(-1)?.state.model, { providerID: "opencode", id: "big-pickle", variant: "default" });
 });
 
+test("internal OpenCode background-result synthetic messages are hidden from the transcript", () => {
+  assert.equal(mapMessageInfo({
+    id: "msg_bg1",
+    type: "synthetic",
+    sessionID: SESSION,
+    text: '<background-result kind="subagent" sessionID="ses_child" state="completed" description="research">Done</background-result>',
+  }), null);
+  assert.equal(mapMessageInfo({
+    id: "msg_bg2",
+    type: "synthetic",
+    sessionID: SESSION,
+    text: "\n  <subagent sessionID=\"ses_child\" state=\"completed\">Done</subagent>",
+  }), null);
+  const normal = mapMessageInfo({ id: "msg_sys1", type: "synthetic", sessionID: SESSION, text: "visible notice" });
+  assert.equal(normal?.parts[0]?.text, "visible notice");
+});
+
 test("history messages map user text, assistant content and tool states", () => {
   const user = mapMessageInfo({ id: "msg_u1", type: "user", sessionID: SESSION, text: "hello", time: { created: 10 } });
   assert.equal(user?.role, "user");

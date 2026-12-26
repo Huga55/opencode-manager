@@ -79,6 +79,11 @@ function startTurn(prompt, threadId, turnId, turnRequestId) {
     active = null;
     return;
   }
+  if (prompt.includes("reroute")) {
+    notify("model/rerouted", { threadId, turnId, fromModel: "gpt-fake", toModel: "gpt-rerouted", reason: "test" });
+    finishTurn(active, "declined");
+    return;
+  }
   if (prompt.includes("cyrillic")) {
     finishTurn(active, "declined");
     return;
@@ -151,7 +156,8 @@ rl.on("line", (line) => {
   }
   if (msg.method === "initialized") return;
   if (msg.method === "thread/start") {
-    send({ id: msg.id, result: { thread: { id: "thr_test", modelProvider: "openai", model: "gpt-fake", turns: [] }, model: "gpt-fake", modelProvider: "openai", cwd: msg.params.cwd } });
+    const model = msg.params.model || "gpt-fake";
+    send({ id: msg.id, result: { thread: { id: "thr_test", modelProvider: "openai", model, turns: [] }, model, modelProvider: "openai", cwd: msg.params.cwd } });
     return;
   }
   if (msg.method === "thread/resume" || msg.method === "thread/read") {
@@ -389,6 +395,45 @@ test("Codex inactive history reconciliation clears stale running subagents on lo
     assert.equal(photo.title, "photo_maker");
     assert.equal(photo.status, "cancelled");
     assert.equal(snap.state.subagents?.some((item) => item.status === "running" || item.status === "waiting"), false);
+  } finally {
+    await manager.shutdown();
+    await fake.cleanup();
+  }
+});
+
+test("Codex reports the effective model and follows per-turn overrides and reroutes", async () => {
+  const fake = await createFakeCodex();
+  const log: string[] = [];
+  const manager = new CodexManager({ executable: fake.executable, log: (line) => log.push(line) });
+  try {
+    const cwd = process.cwd();
+    await manager.ensureThread(PROJECT, cwd, undefined, "Models", "gpt-chosen");
+    let snap = await manager.getSnapshot(PROJECT, cwd, "thr_test");
+    assert.equal(snap.state.model?.id, "gpt-chosen");
+
+    const waitForCompleted = () => new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out; log=${log.join(" | ")}`)), 10_000);
+      const onEvent = (event: ChatV2Event) => {
+        if (event.type === "session" && event.sessionId === "thr_test" && event.state.status === "completed") {
+          clearTimeout(timer);
+          manager.off("event", onEvent);
+          resolve();
+        }
+      };
+      manager.on("event", onEvent);
+    });
+
+    let done = waitForCompleted();
+    await manager.prompt(PROJECT, cwd, "thr_test", "reroute", undefined, "gpt-next");
+    await done;
+    snap = await manager.getSnapshot(PROJECT, cwd, "thr_test");
+    assert.equal(snap.state.model?.id, "gpt-rerouted", "the server-confirmed rerouted model wins over the requested one");
+
+    done = waitForCompleted();
+    await manager.prompt(PROJECT, cwd, "thr_test", "hello", undefined, "gpt-next-2");
+    await done;
+    snap = await manager.getSnapshot(PROJECT, cwd, "thr_test");
+    assert.equal(snap.state.model?.id, "gpt-next-2", "a later per-turn model override is reflected in session state");
   } finally {
     await manager.shutdown();
     await fake.cleanup();

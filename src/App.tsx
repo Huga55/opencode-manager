@@ -43,6 +43,7 @@ import {
   Star,
   Terminal,
   Trash2,
+  TriangleAlert,
   X,
 } from "lucide-react";
 import type { AgentBackend, AppLogLine, AppState, ChatV2Snapshot, ChatV2TaskUsage, ChatV2Usage, EnvironmentCheck, FileEntry, OpenCodeAuthInfo, Project, Session, TerminalOutput, V2RuntimeStatus } from "./types";
@@ -3073,16 +3074,21 @@ export default function App() {
     </>
   );
 
-  const sessionTabStatus = (tab: SessionTab): { working: boolean; unread: boolean } => {
+  const sessionTabStatus = (tab: SessionTab): { working: boolean; unread: boolean; needsInput: boolean } => {
     const active = project?.name === tab.projectName && session?.id === tab.sessionId;
     const tabState = v2Snapshots[chatV2Key(tab.projectName, tab.sessionId)]?.state ?? (active ? v2SessionState : undefined);
+    const needsInput = Boolean(tabState && (
+      tabState.status === "needs-input" ||
+      tabState.pendingPermissions.length > 0 ||
+      tabState.pendingQuestions.length > 0
+    ));
     const working = Boolean(tabState && (
       tabState.status === "running" || tabState.status === "starting" || tabState.status === "waiting" ||
       tabState.subagents?.some((subagent) => subagent.status === "running" || subagent.status === "waiting") ||
       tabState.backgroundJobs?.some((job) => job.status === "running")
     ));
     const unread = unreadSessions.has(sessionReadKey(tab.projectName, tab.sessionId));
-    return { working, unread };
+    return { working, unread, needsInput };
   };
 
   const renderSessionTab = (tab: SessionTab, inMenu = false) => {
@@ -3091,15 +3097,17 @@ export default function App() {
     const title = tabProject?.sessions.find((entry) => entry.id === tab.sessionId)?.title ?? t("sessionNotFound");
     const key = `${tab.projectName}::${tab.sessionId}`;
     const close = () => closeSessionTab(tab.projectName, tab.sessionId);
-    const { working, unread } = sessionTabStatus(tab);
-    const status = working
-      ? <span className="session-tab-status" title={t("sessionTabWorking")} aria-label={t("sessionTabWorking")}><LoaderCircle className="spin" size={11} /></span>
-      : unread
-        ? <span className="session-tab-status" title={t("unreadMessages")} aria-label={t("unreadMessages")}><span className="session-tab-unread-dot" /></span>
-        : null;
+    const { working, unread, needsInput } = sessionTabStatus(tab);
+    const status = needsInput
+      ? <span className="session-tab-status needs-input" title={t("sessionTabNeedsInput")} aria-label={t("sessionTabNeedsInput")}><TriangleAlert size={12} /></span>
+      : working
+        ? <span className="session-tab-status" title={t("sessionTabWorking")} aria-label={t("sessionTabWorking")}><LoaderCircle className="spin" size={11} /></span>
+        : unread
+          ? <span className="session-tab-status" title={t("unreadMessages")} aria-label={t("unreadMessages")}><span className="session-tab-unread-dot" /></span>
+          : null;
     if (inMenu) {
       return (
-        <div key={key} className={`session-tab-menu-item ${active ? "active" : ""}`}>
+        <div key={key} className={`session-tab-menu-item ${active ? "active" : ""}${needsInput ? " needs-input" : ""}`}>
           <button type="button" role="menuitem" className="session-tab-menu-main" title={`${tab.projectName} · ${title}`} onClick={() => void openSessionTab(tab)}>
             <span className="session-tab-project">{tab.projectName}</span>
             <span className="session-tab-title">{title}</span>
@@ -3114,7 +3122,7 @@ export default function App() {
     return (
       <div
         key={key}
-        className={`session-tab ${active ? "active" : ""}`}
+        className={`session-tab ${active ? "active" : ""}${needsInput ? " needs-input" : ""}`}
         onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
         onAuxClick={(event) => {
           if (event.button === 1) {
@@ -3135,10 +3143,11 @@ export default function App() {
       </div>
     );
   };
+  const hiddenTabNeedsInput = hiddenSessionTabs.some((tab) => sessionTabStatus(tab).needsInput);
   const hiddenTabWorking = hiddenSessionTabs.some((tab) => sessionTabStatus(tab).working);
   const hiddenTabUnread = hiddenSessionTabs.some((tab) => {
     const status = sessionTabStatus(tab);
-    return !status.working && status.unread;
+    return !status.working && !status.needsInput && status.unread;
   });
   const sessionTabsBar = validSessionTabs.length > 0 && (
     <div className="session-tab-bar" role="tablist" aria-label={t("sessionTabs")}>
@@ -3149,15 +3158,19 @@ export default function App() {
         <div className="session-tab-more" ref={tabMenuRef}>
           <button
             type="button"
-            className={`session-tab-more-button ${tabMenuOpen ? "active" : ""}`}
-            title={t("moreSessionTabs")}
-            aria-label={t("moreSessionTabs")}
+            className={`session-tab-more-button ${tabMenuOpen ? "active" : ""}${hiddenTabNeedsInput ? " needs-input" : ""}`}
+            title={hiddenTabNeedsInput ? t("sessionTabNeedsInput") : t("moreSessionTabs")}
+            aria-label={hiddenTabNeedsInput ? t("sessionTabNeedsInput") : t("moreSessionTabs")}
             aria-haspopup="menu"
             aria-expanded={tabMenuOpen}
             onClick={() => setTabMenuOpen((open) => !open)}
           >
-            {hiddenTabWorking ? <LoaderCircle className="spin" size={13} /> : <MoreHorizontal size={16} />}
-            {!hiddenTabWorking && hiddenTabUnread && <span className="session-tab-unread-dot" />}
+            {hiddenTabNeedsInput
+              ? <TriangleAlert size={14} />
+              : hiddenTabWorking
+                ? <LoaderCircle className="spin" size={13} />
+                : <MoreHorizontal size={16} />}
+            {!hiddenTabNeedsInput && !hiddenTabWorking && hiddenTabUnread && <span className="session-tab-unread-dot" />}
             <span>{hiddenSessionTabs.length}</span>
           </button>
           {tabMenuOpen && (
@@ -3434,6 +3447,12 @@ export default function App() {
   const activeModelValue = activeBackend === "codex" ? (project.codexModel ?? "") : project.model;
   const activeModelParts = splitModelVariant(activeModelValue);
   const activeModelVariants = activeBackend === "opencode" ? (modelVariants[activeModelParts.model] ?? []) : [];
+  const codexEffectiveModel = project.codexModel || v2SessionState?.model?.id || "";
+  const footerModelLabel = activeBackend === "codex"
+    ? (codexEffectiveModel || t("defaultCodexModel"))
+    : (activeModelParts.model
+      ? `${activeModelParts.model}${activeModelParts.variant && activeModelParts.variant !== "default" ? ` · ${activeModelParts.variant}` : ""}`
+      : t("defaultModel"));
 
   return (
     <div
@@ -3661,7 +3680,7 @@ export default function App() {
                 </select>
               )}
               <ModelPicker
-                value={activeModelParts.model}
+                value={activeBackend === "codex" ? codexEffectiveModel : activeModelParts.model}
                 models={models}
                 label={t("model")}
                 defaultLabel={t(activeBackend === "codex" ? "defaultCodexModel" : "defaultModel")}
@@ -4290,6 +4309,7 @@ export default function App() {
                   <span>{activeBackend === "codex" ? "Codex" : "OpenCode"}</span>
                   {backendLocked && <em>{t("backendLocked")}</em>}
                 </span>
+                <span className="composer-model-hint" title={footerModelLabel}>{footerModelLabel}</span>
                 <span>Shift</span><span>+</span><kbd>Enter</kbd><span>{t("forNewLine")}</span><kbd>Enter</kbd><span>{t("toSend")}</span>
                 <span className="composer-command-hint">{t("chatCommandsHint")}</span>
               </div>

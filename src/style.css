@@ -925,3 +925,18 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .v2-command-outputs-clear:hover { color: #e7ebdd; border-color: #4c5b6b; }
 .v2-command-output-head .v2-command-output-close { display: grid; place-items: center; width: 19px; height: 19px; padding: 0; border: 0; border-radius: 4px; color: var(--meta); background: transparent; cursor: pointer; }
 .v2-command-output-head .v2-command-output-close:hover { color: #f0a29b; background: #30201f; }
+
+/* Effective model indicator in the composer footer. */
+.composer-model-hint { min-width: 0; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #b7c6d7; font-family: var(--mono); font-size: 10px; }
+@media (max-width: 900px) {
+  .composer-model-hint { max-width: 130px; }
+}
+
+/* Session tabs waiting for user input are highlighted yellow with an alert icon. */
+.session-tab.needs-input, .session-tab-menu-item.needs-input { background: #2b2414; border-color: #7a6329; }
+.session-tab.needs-input .session-tab-title, .session-tab-menu-item.needs-input .session-tab-title { color: #ffe2a0; }
+.session-tab.needs-input .session-tab-project, .session-tab-menu-item.needs-input .session-tab-project { color: #c6a95f; }
+.session-tab.needs-input.active, .session-tab-menu-item.needs-input.active { background: #392f15; border-color: #a38232; }
+.session-tab-status.needs-input, .session-tab-status.needs-input svg { color: #ffd166; }
+.session-tab-more-button.needs-input { color: #ffd166; border-color: #7a6329; background: #2b2414; }
+.session-tab-more-button.needs-input:hover { color: #ffe2a0; border-color: #a38232; background: #392f15; }
