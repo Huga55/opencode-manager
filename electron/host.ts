@@ -172,9 +172,10 @@ function effectiveV2Status(state: ChatV2SessionState): ChatV2SessionState["statu
 
 const DELEGATED_WORKER_RULES = [
   "[Runtime rules from OpenCode Manager]",
+  "This is a synchronous one-shot delegation: Codex will not receive any later callback or notification from you after you answer, so never end with 'I will report later'.",
   "Do not wait actively or poll for external events: never run repeated status checks, sleep/check loops, or extra model turns just to see whether something changed.",
-  "If an external event is not ready, either wait inside one blocking shell command in a single call, or stop now and reply with a concise WAITING status describing what is pending and how to resume.",
-  "Otherwise finish the task and return the result.",
+  "If you start background work, wait for it and include the final result before answering; if an external event is not ready, either wait inside one blocking shell command in a single call, or stop now and reply with a concise WAITING status describing what is pending and how to resume.",
+  "Otherwise finish the task and return the final result.",
 ].join(" ");
 
 type V2Target = { projectName: string; sessionId: string };
@@ -1730,6 +1731,7 @@ export class OpenCodeHost extends EventEmitter {
       }
       let listener: ((event: V2Event) => void) | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let settleTimer: ReturnType<typeof setTimeout> | undefined;
       let keepPersistent = false;
       try {
         this.logLine(`[codex] delegate opencode start project=${project.name} thread=${request.threadId} call=${request.callId} model=${model} context=${request.context}${reusedPersistent ? " reused=1" : ""}${contractor ? ` contractor=${contractor.id}` : ""} chars=${request.prompt.length}`);
@@ -1739,9 +1741,23 @@ export class OpenCodeHost extends EventEmitter {
           resolveDone = resolve;
           rejectDone = reject;
         });
+        const clearSettleTimer = () => {
+          if (!settleTimer) return;
+          clearTimeout(settleTimer);
+          settleTimer = undefined;
+        };
+        const resolveCompletion = () => {
+          clearSettleTimer();
+          resolveDone?.();
+        };
+        const rejectCompletion = (error: Error) => {
+          clearSettleTimer();
+          rejectDone?.(error);
+        };
         // Attach a handler immediately so an early rejection (e.g. a question event) cannot
         // surface as an unhandled rejection while prompt() is still in flight.
         void completion.catch(() => undefined);
+        let backgroundWorkSeen = false;
         listener = (event: V2Event) => {
           if (event.projectName !== project.name) return;
           const delegatedEvent = event.sessionId === activeSessionId || this.isDelegatedOpenCodeEvent(event.projectName, event.sessionId);
@@ -1752,20 +1768,51 @@ export class OpenCodeHost extends EventEmitter {
             return;
           }
           if (event.type === "question" && delegatedEvent) {
-            rejectDone?.(new Error("OpenCode asked for user input during a delegated task."));
+            rejectCompletion(new Error("OpenCode asked for user input during a delegated task."));
             return;
+          }
+          if (event.sessionId === activeSessionId && (event.type === "message-upsert" || event.type === "part-upsert")) {
+            if (settleTimer) {
+              clearSettleTimer();
+              backgroundWorkSeen = false;
+            }
           }
           if (event.type !== "session" || event.sessionId !== activeSessionId) return;
           const sessionState = event.state;
           const runningSubagent = Boolean(sessionState.subagents?.some((item) => item.status === "running" || item.status === "waiting"));
           const runningJob = Boolean(sessionState.backgroundJobs?.some((item) => item.status === "running"));
+          const activeRun = sessionState.status === "running" || sessionState.status === "starting" || sessionState.status === "waiting" || sessionState.status === "needs-input";
+          if (activeRun) {
+            clearSettleTimer();
+            backgroundWorkSeen = false;
+            return;
+          }
           const terminal = sessionState.status === "completed" || sessionState.status === "failed" || sessionState.status === "cancelled";
-          if (!terminal || runningSubagent || runningJob) return;
-          if (sessionState.status === "completed") resolveDone?.();
-          else rejectDone?.(new Error(sessionState.error || `OpenCode session ${sessionState.status}`));
+          if (!terminal) return;
+          if (runningSubagent || runningJob) {
+            backgroundWorkSeen = true;
+            clearSettleTimer();
+            return;
+          }
+          if (backgroundWorkSeen) {
+            // OpenCode wakes the model with a synthetic background result after a job finishes.
+            // Give it a short grace window to start that follow-up turn before settling with the
+            // pre-background answer (which usually just says "I started it in the background").
+            if (!settleTimer) {
+              settleTimer = setTimeout(() => {
+                settleTimer = undefined;
+                this.logLine(`[codex] delegate background settled without follow-up project=${project.name} call=${request.callId}`);
+                resolveDone?.();
+              }, 3000);
+              settleTimer.unref?.();
+            }
+            return;
+          }
+          if (sessionState.status === "completed") resolveCompletion();
+          else rejectCompletion(new Error(sessionState.error || `OpenCode session ${sessionState.status}`));
         };
         mgr.on("event", listener);
-        timer = setTimeout(() => rejectDone?.(new Error("OpenCode delegation timed out after 15 minutes.")), 15 * 60 * 1000);
+        timer = setTimeout(() => rejectCompletion(new Error("OpenCode delegation timed out after 15 minutes.")), 15 * 60 * 1000);
         timer.unref?.();
         await mgr.prompt(
           project.name,
@@ -1798,6 +1845,7 @@ export class OpenCodeHost extends EventEmitter {
       } finally {
         if (listener) mgr.off("event", listener);
         if (timer) clearTimeout(timer);
+        if (settleTimer) clearTimeout(settleTimer);
         if (!keepPersistent) {
           await mgr.deleteSession(project.name, cwd, sbx, activeSessionId).catch((error: unknown) => {
             this.logLine(`[codex] delegate cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
