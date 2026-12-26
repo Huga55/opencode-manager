@@ -228,6 +228,7 @@ export default function App() {
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [filesPanelResizing, setFilesPanelResizing] = useState(false);
   const [models, setModels] = useState<string[]>([]);
+  const [modelsLoading, setModelsLoading] = useState(false);
   const [modelVariants, setModelVariants] = useState<ModelVariants>({});
   const [modelDefaultVariants, setModelDefaultVariants] = useState<Record<string, string>>({});
   const [modelsRefresh, setModelsRefresh] = useState(0);
@@ -1232,6 +1233,7 @@ export default function App() {
   useEffect(() => {
     if (!selectedProject || !state?.workspacePath) {
       setModels([]);
+      setModelsLoading(false);
       setModelVariants({});
       setModelDefaultVariants({});
       return;
@@ -1239,6 +1241,7 @@ export default function App() {
     let active = true;
     setError("");
     setModels([]);
+    setModelsLoading(true);
     setModelVariants({});
     setModelDefaultVariants({});
     const loadModels = async (): Promise<{ models: string[]; variants: ModelVariants; defaults: Record<string, string> }> => {
@@ -1276,6 +1279,8 @@ export default function App() {
         setModelDefaultVariants({});
         setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
       }
+    }).finally(() => {
+      if (active) setModelsLoading(false);
     });
     return () => { active = false; };
   }, [selectedProject, state?.workspacePath, language, sandbox, modelsRefresh, activeBackend]);
@@ -3922,6 +3927,17 @@ export default function App() {
                 selectedLabel={t("selectedModel")}
                 addFavoriteLabel={t("addFavoriteModel")}
                 removeFavoriteLabel={t("removeFavoriteModel")}
+                loading={modelsLoading}
+                loadingLabel={t("modelsLoading")}
+                effort={activeBackend === "codex" ? {
+                  value: codexCurrentEffort,
+                  variants: activeModelVariants,
+                  label: t("modelEffort"),
+                  defaultValue: codexDefaultEffort || undefined,
+                  defaultMarker: t("codexEffortDefault"),
+                  loading: modelsLoading,
+                  onChange: (effort) => void setCodexEffort(effort),
+                } : undefined}
                 openRequest={modelPickerOpen}
                 onChange={(next) => {
                   if (activeBackend === "codex") {
@@ -3955,17 +3971,6 @@ export default function App() {
                     if (!activeModelParts.model) return;
                     void setModel(variant === "default" ? activeModelParts.model : `${activeModelParts.model}#${variant}`);
                   }}
-                />
-              )}
-              {activeBackend === "codex" && activeModelVariants.length > 0 && (
-                <ModelVariantPicker
-                  value={codexCurrentEffort}
-                  variants={activeModelVariants}
-                  label={t("modelEffort")}
-                  includeDefault={false}
-                  defaultValue={codexDefaultEffort || undefined}
-                  defaultMarker={t("codexEffortDefault")}
-                  onChange={(effort) => void setCodexEffort(effort)}
                 />
               )}
               {activeBackend === "codex" && session && (

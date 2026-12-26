@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { Check, ChevronDown, Search, Star, X } from "lucide-react";
+import { Check, ChevronDown, LoaderCircle, Search, Star, X } from "lucide-react";
 
 export type ModelVariantPickerProps = {
   value: string;
@@ -44,6 +44,16 @@ export function ModelVariantPicker({
   );
 }
 
+export type ModelPickerEffort = {
+  value: string;
+  variants: string[];
+  label: string;
+  defaultValue?: string;
+  defaultMarker?: string;
+  loading?: boolean;
+  onChange: (value: string) => void;
+};
+
 export type ModelPickerProps = {
   value: string;
   models: string[];
@@ -56,6 +66,11 @@ export type ModelPickerProps = {
   selectedLabel?: string;
   addFavoriteLabel?: string;
   removeFavoriteLabel?: string;
+  /** Show a loader inside the dropdown while the model catalog is still loading. */
+  loading?: boolean;
+  loadingLabel?: string;
+  /** Optional reasoning effort selector integrated into the same dropdown. */
+  effort?: ModelPickerEffort;
   /** Increment to open the menu from outside (e.g. the `/models` chat command). */
   openRequest?: number;
   onChange: (value: string) => void;
@@ -107,6 +122,9 @@ export function ModelPicker({
   selectedLabel = "Selected",
   addFavoriteLabel = "Add to favorites",
   removeFavoriteLabel = "Remove from favorites",
+  loading = false,
+  loadingLabel = "Loading models…",
+  effort,
   openRequest = 0,
   onChange,
 }: ModelPickerProps) {
@@ -165,6 +183,13 @@ export function ModelPicker({
   };
 
   const display = value || defaultLabel;
+  const busy = loading || Boolean(effort?.loading);
+  const effortOptions = useMemo(() => {
+    if (!effort) return [];
+    const ids = [...effort.variants];
+    if (effort.value && !ids.includes(effort.value)) ids.push(effort.value);
+    return ids;
+  }, [effort]);
 
   useEffect(() => {
     if (openRequest > 0) setOpen(true);
@@ -199,8 +224,11 @@ export function ModelPicker({
   const choose = (next: string) => {
     rememberRecent(next);
     onChange(next);
-    setOpen(false);
-    buttonRef.current?.focus();
+    // With an effort selector in the same menu, keep it open so the user can pick effort next.
+    if (!effort) {
+      setOpen(false);
+      buttonRef.current?.focus();
+    }
   };
 
   const onSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
@@ -236,7 +264,7 @@ export function ModelPicker({
         className="model-picker-button"
         aria-haspopup="listbox"
         aria-expanded={open}
-        title={display}
+        title={effort?.value ? `${display} (${effort.value})` : display}
         onClick={() => setOpen((current) => !current)}
         onKeyDown={(event) => {
           if (event.key === "ArrowDown" && !open) {
@@ -245,82 +273,116 @@ export function ModelPicker({
           }
         }}
       >
-        <span className="model-picker-value">{display}</span>
+        <span className="model-picker-value">
+          <span className="model-picker-value-model">{display}</span>
+          {effort?.value && <span className="model-picker-value-effort">({effort.value})</span>}
+        </span>
         <ChevronDown className={`model-picker-chevron ${open ? "open" : ""}`} size={13} />
       </button>
       {open && (
         <div className="model-picker-menu">
-          <div className="model-picker-search">
-            <Search size={13} />
-            <input
-              ref={inputRef}
-              value={query}
-              placeholder={searchPlaceholder}
-              spellCheck={false}
-              onChange={(event) => {
-                setQuery(event.target.value);
-                setActive(0);
-              }}
-              onKeyDown={onSearchKeyDown}
-            />
-            {query ? (
-              <button type="button" className="model-picker-clear" title={searchPlaceholder} onClick={() => { setQuery(""); setActive(0); inputRef.current?.focus(); }}>
-                <X size={12} />
-              </button>
-            ) : null}
-          </div>
-          <div className="model-picker-list" role="listbox" aria-label={label} ref={listRef}>
-            {options.length ? options.map((option, index) => {
-              const { provider, model } = splitModel(option.label);
-              const selected = option.value === value;
-              const favorite = Boolean(option.value) && favorites.includes(option.value);
-              const showGroup = option.group && option.group !== options[index - 1]?.group;
-              return (
-                <Fragment key={option.value || "__default"}>
-                  {showGroup && (
-                    <div className="model-picker-group">
-                      {option.group === "selected" ? selectedLabel : option.group === "favorites" ? favoritesLabel : recentLabel}
-                    </div>
-                  )}
-                  <div className="model-picker-row">
-                    <button
-                      type="button"
-                      role="option"
-                      aria-selected={selected}
-                      data-model-index={index}
-                      className={`model-picker-option ${index === active ? "active" : ""} ${selected ? "selected" : ""}`}
-                      onMouseEnter={() => setActive(index)}
-                      onClick={() => choose(option.value)}
-                    >
-                      {option.value ? (
-                        <>
-                          {provider && <span className="model-picker-provider">{provider}</span>}
-                          <span className="model-picker-model">{model}</span>
-                        </>
-                      ) : (
-                        <span className="model-picker-model">{option.label}</span>
-                      )}
-                      {selected && <Check size={13} />}
-                    </button>
-                    {option.value && (
+          {busy ? (
+            <div className="model-picker-loading" role="status">
+              <LoaderCircle className="spin" size={15} />
+              <span>{loadingLabel}</span>
+            </div>
+          ) : (
+            <>
+              {effort && effortOptions.length > 0 && (
+                <div className="model-picker-effort">
+                  <span className="model-picker-effort-label">{effort.label}</span>
+                  <div className="model-picker-effort-list" role="listbox" aria-label={effort.label}>
+                    {effortOptions.map((variant) => (
                       <button
+                        key={variant}
                         type="button"
-                        className={`model-picker-star ${favorite ? "active" : ""}`}
-                        title={favorite ? removeFavoriteLabel : addFavoriteLabel}
-                        aria-label={favorite ? removeFavoriteLabel : addFavoriteLabel}
-                        aria-pressed={favorite}
-                        onClick={() => toggleFavorite(option.value)}
+                        role="option"
+                        aria-selected={variant === effort.value}
+                        className={`model-picker-effort-option ${variant === effort.value ? "selected" : ""}`}
+                        onClick={() => effort.onChange(variant)}
                       >
-                        <Star size={12} fill={favorite ? "currentColor" : "none"} />
+                        {variant}
+                        {variant === effort.defaultValue && (
+                          <span className="model-picker-effort-default"> · {effort.defaultMarker ?? "default"}</span>
+                        )}
                       </button>
-                    )}
+                    ))}
                   </div>
-                </Fragment>
-              );
-            }) : (
-              <div className="model-picker-empty">{emptyLabel}</div>
-            )}
-          </div>
+                </div>
+              )}
+              <div className="model-picker-search">
+                <Search size={13} />
+                <input
+                  ref={inputRef}
+                  value={query}
+                  placeholder={searchPlaceholder}
+                  spellCheck={false}
+                  onChange={(event) => {
+                    setQuery(event.target.value);
+                    setActive(0);
+                  }}
+                  onKeyDown={onSearchKeyDown}
+                />
+                {query ? (
+                  <button type="button" className="model-picker-clear" title={searchPlaceholder} onClick={() => { setQuery(""); setActive(0); inputRef.current?.focus(); }}>
+                    <X size={12} />
+                  </button>
+                ) : null}
+              </div>
+              <div className="model-picker-list" role="listbox" aria-label={label} ref={listRef}>
+                {options.length ? options.map((option, index) => {
+                  const { provider, model } = splitModel(option.label);
+                  const selected = option.value === value;
+                  const favorite = Boolean(option.value) && favorites.includes(option.value);
+                  const showGroup = option.group && option.group !== options[index - 1]?.group;
+                  return (
+                    <Fragment key={option.value || "__default"}>
+                      {showGroup && (
+                        <div className="model-picker-group">
+                          {option.group === "selected" ? selectedLabel : option.group === "favorites" ? favoritesLabel : recentLabel}
+                        </div>
+                      )}
+                      <div className="model-picker-row">
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          data-model-index={index}
+                          className={`model-picker-option ${index === active ? "active" : ""} ${selected ? "selected" : ""}`}
+                          onMouseEnter={() => setActive(index)}
+                          onClick={() => choose(option.value)}
+                        >
+                          {option.value ? (
+                            <>
+                              {provider && <span className="model-picker-provider">{provider}</span>}
+                              <span className="model-picker-model">{model}</span>
+                            </>
+                          ) : (
+                            <span className="model-picker-model">{option.label}</span>
+                          )}
+                          {selected && <Check size={13} />}
+                        </button>
+                        {option.value && (
+                          <button
+                            type="button"
+                            className={`model-picker-star ${favorite ? "active" : ""}`}
+                            title={favorite ? removeFavoriteLabel : addFavoriteLabel}
+                            aria-label={favorite ? removeFavoriteLabel : addFavoriteLabel}
+                            aria-pressed={favorite}
+                            onClick={() => toggleFavorite(option.value)}
+                          >
+                            <Star size={12} fill={favorite ? "currentColor" : "none"} />
+                          </button>
+                        )}
+                      </div>
+                    </Fragment>
+                  );
+                }) : (
+                  <div className="model-picker-empty">{emptyLabel}</div>
+                )}
+              </div>
+            </>
+          )}
         </div>
       )}
     </div>

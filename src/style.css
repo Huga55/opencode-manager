@@ -266,14 +266,24 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .model-select select { width: 190px; max-width: 235px; appearance: none; border: 0; outline: 0; color: var(--text); background: transparent; font-family: var(--font-ui); font-size: var(--fs-ui); font-weight: var(--fw-medium); cursor: pointer; }
 .model-select option { color: var(--text); background: #15181d; }
 .model-select > svg { margin-left: -5px; pointer-events: none; }
-.model-picker { position: relative; min-width: 205px; display: flex; align-items: center; gap: 8px; padding: 7px 9px; border: 1px solid #34383f; border-radius: 7px; color: var(--meta); background: #171a1f; font-family: var(--mono); font-size: var(--fs-micro); letter-spacing: .5px; }
+.model-picker { position: relative; min-width: 0; max-width: 380px; display: flex; align-items: center; gap: 8px; padding: 7px 9px; border: 1px solid #34383f; border-radius: 7px; color: var(--meta); background: #171a1f; font-family: var(--mono); font-size: var(--fs-micro); letter-spacing: .5px; }
 .model-picker.open { border-color: #52633b; }
 .model-picker-label { flex: 0 0 auto; text-transform: uppercase; }
-.model-picker-button { display: flex; align-items: center; gap: 8px; width: 190px; max-width: 235px; padding: 0; border: 0; color: var(--text); background: transparent; font-family: var(--font-ui); font-size: var(--fs-ui); font-weight: var(--fw-medium); text-align: left; cursor: pointer; }
-.model-picker-value { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.model-picker-button { display: flex; align-items: center; gap: 8px; width: auto; max-width: 310px; min-width: 0; padding: 0; border: 0; color: var(--text); background: transparent; font-family: var(--font-ui); font-size: var(--fs-ui); font-weight: var(--fw-medium); text-align: left; cursor: pointer; }
+.model-picker-value { flex: 0 1 auto; min-width: 0; display: flex; align-items: baseline; gap: 4px; overflow: hidden; }
+.model-picker-value-model { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.model-picker-value-effort { flex: 0 0 auto; white-space: nowrap; }
 .model-picker-chevron { flex: 0 0 auto; color: var(--meta); transition: transform .15s; }
 .model-picker-chevron.open { transform: rotate(180deg); }
 .model-picker-menu { position: absolute; z-index: 30; top: calc(100% + 6px); right: 0; width: min(370px, 82vw); padding: 7px; border: 1px solid #34383f; border-radius: 10px; background: #15181d; box-shadow: 0 20px 45px #000a; }
+.model-picker-loading { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 22px 10px; color: var(--meta); font-family: var(--font-ui); font-size: var(--fs-sm); }
+.model-picker-effort { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; padding: 2px 2px 8px; border-bottom: 1px solid #262a30; }
+.model-picker-effort-label { flex: 0 0 auto; color: var(--meta); font-family: var(--mono); font-size: var(--fs-micro); letter-spacing: .5px; text-transform: uppercase; }
+.model-picker-effort-list { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.model-picker-effort-option { padding: 4px 7px; border: 1px solid #2c3037; border-radius: 5px; color: var(--subtle); background: #101216; font-family: var(--font-ui); font-size: var(--fs-xs); cursor: pointer; }
+.model-picker-effort-option:hover { color: var(--text); border-color: #52633b; background: #1f2419; }
+.model-picker-effort-option.selected { color: var(--accent); border-color: #52633b; background: #1f2419; }
+.model-picker-effort-default { color: var(--meta); font-size: 10px; }
 .model-picker-search { display: flex; align-items: center; gap: 7px; padding: 7px 9px; border: 1px solid #2c3037; border-radius: 7px; color: var(--meta); background: #101216; }
 .model-picker-search input { flex: 1; min-width: 0; border: 0; outline: 0; color: var(--text); background: transparent; font-family: var(--font-ui); font-size: var(--fs-ui); }
 .model-picker-search input::placeholder { color: var(--meta); }
@@ -552,7 +562,7 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
   .model-select { min-width: 0; gap: 5px; }
   .model-select select { width: 130px; max-width: 130px; }
   .model-picker { min-width: 0; gap: 5px; }
-  .model-picker-button { width: 130px; max-width: 130px; }
+  .model-picker-button { width: auto; max-width: 180px; }
   .model-picker-label { display: none; }
   .composer-command-hint { display: none; }
   .messages { padding-right: 20px; padding-left: 20px; }
