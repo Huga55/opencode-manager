@@ -1490,6 +1490,19 @@ export class OpenCodeHost extends EventEmitter {
     return this.getChatV2().listModels(projectName, cwd, sandbox ? sandboxExecutable(state) : null);
   }
 
+  async listV2ModelCatalog(projectName: string, sandbox: boolean, backend?: AgentBackend): Promise<import("../src/types").ModelCatalogEntry[]> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project) throw new Error("Project not found.");
+    if (!state.workspacePath) throw new Error("Choose a projects folder first.");
+    const cwd = projectPath(state.workspacePath, projectName);
+    const target = backend === "codex" || backend === "opencode" ? backend : projectBackend(project);
+    if (target === "codex") {
+      return (await this.getCodex().listModels(projectName, cwd)).map((id) => ({ id, variants: [] }));
+    }
+    return this.getChatV2().listModelCatalog(projectName, cwd, sandbox ? sandboxExecutable(state) : null);
+  }
+
   async getV2AuthInfo(projectName: string, sandbox: boolean): Promise<import("../src/types").OpenCodeAuthInfo> {
     const state = await this.loadState();
     const project = state.projects.find((item) => item.name === projectName);

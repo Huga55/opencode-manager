@@ -125,7 +125,8 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .workspace-link { width: 100%; display: flex; align-items: center; gap: 7px; margin-top: 10px; padding: 9px 0 1px; border: 0; border-top: 1px solid var(--line); color: var(--meta); background: none; font-size: var(--fs-sm); cursor: pointer; }
 .workspace-link:hover { color: var(--text-soft); }
 .mini-warning { color: #e0a89f; font-size: var(--fs-sm); line-height: 1.5; }
-.welcome-main { grid-column: 2; grid-row: 2; position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; overflow: hidden; text-align: center; }
+.welcome-shell { grid-column: 2; grid-row: 2; display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
+.welcome-main { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; overflow: hidden; text-align: center; }
 .welcome-orbit { width: 92px; height: 92px; position: relative; display: grid; place-items: center; margin-bottom: 28px; color: var(--accent); }
 .welcome-orbit div { position: absolute; inset: 0; border: 1px solid #333a2d; border-radius: 50%; }
 .welcome-orbit div:nth-child(2) { inset: 10px; border-color: #363d31; }
@@ -855,3 +856,45 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .composer-backend-bar { margin: 0 0 4px 2px; min-height: 18px; }
 .composer-backend-switch { border-radius: 5px; }
 .composer-backend-switch button { padding: 1px 7px; font-size: 10px; line-height: 1.45; }
+
+/* Session backend icons, compact kebab menus and continuation dialogs. */
+.session-backend-icon { flex: 0 0 16px; display: grid; place-items: center; width: 16px; height: 16px; border-radius: 4px; font-family: var(--mono); font-size: 9px; font-weight: 700; line-height: 1; overflow: visible !important; text-overflow: clip !important; }
+.session-backend-icon.opencode { color: #cfe3b4; background: #1a2117; border: 1px solid #39482c; }
+.session-backend-icon.codex { color: #9ecbff; background: #17283a; border: 1px solid #315272; }
+.session-backend-icon svg { color: inherit; }
+.session-row .session-row-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-menu-button, .session-group-menu-button { flex: 0 0 auto; display: grid; place-items: center; width: 22px; height: 26px; padding: 0; border: 0; border-radius: 5px; color: var(--meta); background: transparent; opacity: .45; cursor: pointer; }
+.session-row-item:hover .session-menu-button, .session-row-item:focus-within .session-menu-button, .session-row-item.selected .session-menu-button, .session-row-item.menu-open .session-menu-button, .session-group:hover .session-group-menu-button, .session-group:focus-within .session-group-menu-button, .session-group-menu-button.active { opacity: 1; }
+.session-menu-button:hover, .session-menu-button.active, .session-group-menu-button:hover, .session-group-menu-button.active { color: #c9e49a; background: #222b1b; }
+.session-context-menu { position: fixed; z-index: 70; min-width: 200px; padding: 5px; border: 1px solid #34383f; border-radius: 8px; background: #15181d; box-shadow: 0 16px 38px #000b; }
+.session-context-menu button { display: flex; align-items: center; gap: 9px; width: 100%; padding: 7px 10px; border: 0; border-radius: 5px; color: var(--text-soft); background: transparent; font-size: var(--fs-sm); text-align: left; white-space: nowrap; cursor: pointer; }
+.session-context-menu button:hover, .session-context-menu button:focus-visible { background: #222b1b; color: #efffdd; outline: none; }
+.session-context-menu button svg { flex: 0 0 auto; color: var(--meta); }
+.session-context-menu button:hover svg { color: var(--accent); }
+.session-context-menu button.danger { color: #e7a198; }
+.session-context-menu button.danger:hover { background: #30201f; color: #f0b0a8; }
+.session-context-menu button.danger:hover svg { color: #f0b0a8; }
+.session-context-menu button:disabled { opacity: .35; cursor: not-allowed; }
+
+/* Collapsible SBX sidebar block: compact status + switch + arrow by default. */
+.sbx-mini-row { display: flex; align-items: center; gap: 7px; min-height: 26px; }
+.sbx-mini-status { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--meta); font-family: var(--mono); font-size: 10px; letter-spacing: .1px; }
+.sbx-mini-status.sandbox { color: #c7f36b; }
+.sbx-mini-status.checking { color: var(--subtle); }
+.sbx-mini-status.unavailable { color: #e5a099; }
+.sandbox-toggle.sbx-mini-switch { width: auto; flex: 0 0 auto; padding: 3px 0; gap: 0; }
+.sbx-mini-toggle { flex: 0 0 auto; display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 5px; color: var(--meta); background: transparent; cursor: pointer; }
+.sbx-mini-toggle:hover { color: var(--accent); background: #1a2117; }
+.sbx-mini-toggle svg { transition: transform .15s ease; }
+.sbx-mini-toggle.open svg { transform: rotate(90deg); }
+.sbx-drawer-body { margin-top: 5px; padding-top: 3px; border-top: 1px solid #1c2026; animation: sbx-drawer-in .16s ease; }
+@keyframes sbx-drawer-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
+
+/* OpenCode model variant selector. */
+.model-variant-picker { display: inline-flex; align-items: center; gap: 6px; padding: 7px 8px; border: 1px solid #34383f; border-radius: 7px; color: var(--meta); background: #171a1f; font-family: var(--mono); font-size: var(--fs-micro); letter-spacing: .5px; }
+.model-variant-picker select { max-width: 110px; height: 20px; padding: 0 2px; appearance: auto; border: 0; outline: 0; color: var(--text); background: transparent; font-family: var(--font-ui); font-size: var(--fs-ui); font-weight: var(--fw-medium); cursor: pointer; }
+.model-variant-picker select:focus { outline: none; }
+.model-variant-picker option { color: var(--text); background: #15181d; }
+@media (max-width: 1180px) {
+  .model-variant-picker .model-picker-label { display: none; }
+}

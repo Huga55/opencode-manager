@@ -1434,6 +1434,8 @@ ipcMain.handle("opencode:v2:load-older-history", async (_event, projectName: str
 
 ipcMain.handle("opencode:v2:models", async (_event, projectName: string, sandbox: boolean, backend?: "opencode" | "codex") =>
   getHost().listV2Models(projectName, sandbox, backend));
+ipcMain.handle("opencode:v2:model-catalog", async (_event, projectName: string, sandbox: boolean, backend?: "opencode" | "codex") =>
+  getHost().listV2ModelCatalog(projectName, sandbox, backend));
 ipcMain.handle("opencode:v2:auth-info", async (_event, projectName: string, sandbox: boolean) =>
   getHost().getV2AuthInfo(projectName, sandbox));
 ipcMain.handle("opencode:v2:restart", async (_event, projectName: string, sandbox: boolean) =>

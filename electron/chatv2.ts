@@ -49,11 +49,38 @@ export function parseModelRef(model?: string | null): ChatV2ModelRef | undefined
   const value = model.trim();
   const separator = value.indexOf("/");
   if (separator <= 0 || separator === value.length - 1) return undefined;
-  return { providerID: value.slice(0, separator), id: value.slice(separator + 1) };
+  const providerID = value.slice(0, separator);
+  if (providerID.includes("#")) return undefined;
+  const variantStart = value.indexOf("#", separator + 1);
+  const id = value.slice(separator + 1, variantStart === -1 ? undefined : variantStart);
+  if (!id) return undefined;
+  const variant = variantStart === -1 ? undefined : value.slice(variantStart + 1);
+  if (variant !== undefined && (!variant || variant.includes("#"))) return undefined;
+  return { providerID, id, ...(variant ? { variant } : {}) };
 }
 
 export function formatModelRef(model?: ChatV2ModelRef): string | undefined {
-  return model ? `${model.providerID}/${model.id}` : undefined;
+  return model ? `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}` : undefined;
+}
+
+/** OpenCode v2 `/api/model` reports `variants` as `[{ id }]`; older shapes may use a record. */
+export function parseModelVariants(raw: unknown): string[] {
+  const ids: string[] = [];
+  const add = (value: unknown) => {
+    const text = typeof value === "string" ? value : str(asObj(value)?.id);
+    if (text && !ids.includes(text)) ids.push(text);
+  };
+  if (Array.isArray(raw)) {
+    for (const item of raw) add(item);
+  } else {
+    const record = asObj(raw);
+    if (record) {
+      for (const [key, value] of Object.entries(record)) {
+        add(str(asObj(value)?.id) ?? key);
+      }
+    }
+  }
+  return ids;
 }
 
 /** Deterministic SBX sandbox name for a project directory. */
@@ -200,6 +227,8 @@ type ServerHandle = {
   sessions: Set<string>;
   /** Model labels (`provider/id`) reported by this server; `undefined` until the first fetch. */
   models?: Set<string>;
+  /** Variant ids reported for each model label (`provider/id` -> [`low`, `high`, ...]). */
+  modelVariants?: Map<string, string[]>;
   /** Set when an SSE drop was seen; cleared once re-synced on `server.connected`. */
   sseDropped?: boolean;
   /** Last full history resync, so a flapping SSE stream cannot re-fetch every session repeatedly. */
@@ -3273,19 +3302,41 @@ export class ChatV2Manager extends EventEmitter {
    * settle (plugins/auth load asynchronously), which is why callers poll instead of trusting one
    * response.
    */
-  private async readModels(server: ServerHandle): Promise<{ status: number; bodyText: string; models: Set<string> }> {
+  private async readModels(server: ServerHandle): Promise<{
+    status: number;
+    bodyText: string;
+    models: Set<string>;
+    variants: Map<string, string[]>;
+  }> {
     const { res, bodyText, json } = await this.apiFetch(server, `${server.url}/api/model`, { method: "GET", headers: this.authHeaders(server) }, 15000);
     const models = new Set<string>();
+    const variants = new Map<string, string[]>();
     for (const item of arr(asObj(json)?.data)) {
       const model = asObj(item);
       const providerID = str(model?.providerID);
       // `Model.Info.id` is the identifier a session switch accepts (`Model.Ref.id`); `modelID` is
       // the canonical family name and collapses variants (e.g. `…-pro`/`…-fast`) into one entry.
       const id = str(model?.id) ?? str(model?.modelID);
-      if (providerID && id) models.add(`${providerID}/${id}`);
+      if (!providerID || !id) continue;
+      const label = `${providerID}/${id}`;
+      models.add(label);
+      variants.set(label, parseModelVariants(model?.variants));
     }
-    if (models.size) server.models = models;
-    return { status: res.status, bodyText, models };
+    if (models.size) {
+      server.models = models;
+      server.modelVariants = variants;
+    }
+    return { status: res.status, bodyText, models, variants };
+  }
+
+  private modelAvailableInCatalog(server: ServerHandle, ref: ChatV2ModelRef): boolean {
+    const base = `${ref.providerID}/${ref.id}`;
+    if (!server.models?.has(base)) return false;
+    if (!ref.variant || ref.variant === "default") return true;
+    const variants = server.modelVariants?.get(base);
+    // Older servers may not expose variants in `/api/model`; do not reject a variant they may support.
+    if (!variants?.length) return true;
+    return variants.includes(ref.variant);
   }
 
   /**
@@ -3296,13 +3347,14 @@ export class ChatV2Manager extends EventEmitter {
    */
   private async ensureModelAvailable(server: ServerHandle, ref: ChatV2ModelRef): Promise<void> {
     const label = formatModelRef(ref)!;
-    if (server.models?.has(label)) return;
+    const base = `${ref.providerID}/${ref.id}`;
+    if (this.modelAvailableInCatalog(server, ref)) return;
     const deadline = Date.now() + (server.sandboxExe ? 25000 : 12000);
     let lastSize = -1;
     let stableSince = Date.now();
     while (Date.now() < deadline) {
       const { models } = await this.readModels(server).catch(() => ({ models: new Set<string>() }));
-      if (models.has(label)) return;
+      if (this.modelAvailableInCatalog(server, ref)) return;
       if (models.size) {
         // The catalog is filled incrementally (free models first, then signed-in providers), so
         // only fail once it stopped growing and the model is still missing.
@@ -3315,6 +3367,10 @@ export class ChatV2Manager extends EventEmitter {
       }
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
+    const variants = server.modelVariants?.get(base) ?? [];
+    if (server.models?.has(base) && ref.variant && ref.variant !== "default" && variants.length && !variants.includes(ref.variant)) {
+      throw new Error(`Model variant '${ref.variant}' is not available for '${base}'. Available variants: ${variants.join(", ")}.`);
+    }
     const detail = server.models?.size
       ? "The active OpenCode server does not offer this model."
       : "The active OpenCode server did not report any models; check OpenCode authorization and the model catalog.";
@@ -3324,11 +3380,15 @@ export class ChatV2Manager extends EventEmitter {
     throw new Error(`Model '${label}' is not available on the active OpenCode server (${server.sandboxExe ? "sandbox" : "local"}, url=${server.url}). ${detail} ${hint}`);
   }
 
+  private sortedModelCatalog(models: Set<string>, variants: Map<string, string[]>): import("../src/types").ModelCatalogEntry[] {
+    return [...models].sort().map((id) => ({ id, variants: variants.get(id) ?? [] }));
+  }
+
   /**
-   * Models available to the ACTIVE OpenCode server (same auth/config the server uses).
-   * The string form matches the app's model setting: `providerID/modelID`.
+   * Models and their variant ids available to the ACTIVE OpenCode server.
+   * The string form matches the app's model setting: `providerID/modelID[#variant]`.
    */
-  async listModels(projectName: string, cwd: string, sandboxExe: string | null): Promise<string[]> {
+  async listModelCatalog(projectName: string, cwd: string, sandboxExe: string | null): Promise<import("../src/types").ModelCatalogEntry[]> {
     const server = await this.ensureServer(projectName, cwd, sandboxExe);
     await server.ready;
     const first = await this.readModels(server);
@@ -3336,7 +3396,8 @@ export class ChatV2Manager extends EventEmitter {
       throw new Error(`OpenCode model list failed (HTTP ${first.status})${first.bodyText ? `: ${first.bodyText.slice(0, 300)}` : ""}`);
     }
     let models = first.models;
-    if (models.size && !server.sandboxExe) return [...models].sort();
+    let variants = first.variants;
+    if (models.size && !server.sandboxExe) return this.sortedModelCatalog(models, variants);
     const deadline = Date.now() + (server.sandboxExe ? 20000 : 10000);
     let lastSize = models.size;
     let stableSince = Date.now();
@@ -3344,7 +3405,10 @@ export class ChatV2Manager extends EventEmitter {
       await new Promise((resolve) => setTimeout(resolve, 500));
       const next = await this.readModels(server).catch(() => undefined);
       if (!next) continue;
-      models = next.models;
+      if (next.models.size) {
+        models = next.models;
+        variants = next.variants;
+      }
       if (!models.size) continue;
       // In SBX the list grows while providers/credentials load, so return the settled catalog
       // (free models alone would hide the subscribed ones in the picker).
@@ -3356,7 +3420,11 @@ export class ChatV2Manager extends EventEmitter {
         break;
       }
     }
-    return [...models].sort();
+    return this.sortedModelCatalog(models, variants);
+  }
+
+  async listModels(projectName: string, cwd: string, sandboxExe: string | null): Promise<string[]> {
+    return (await this.listModelCatalog(projectName, cwd, sandboxExe)).map((entry) => entry.id);
   }
 
   /**

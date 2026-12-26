@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties, FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
+import type { CSSProperties, FormEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import {
   ArrowDown,
   ArrowLeft,
@@ -10,6 +10,7 @@ import {
   ChevronRight,
   ClipboardPaste,
   Copy,
+  EllipsisVertical,
   ExternalLink,
   FilePlus2,
   FileText,
@@ -56,7 +57,7 @@ import { findFileSearchMatches, stepFileSearchMatch } from "./fileSearch";
 import { sortFileEntries } from "./fileSort";
 import { V2ActivityBlock, V2BackgroundJobsCard, V2FeedMessage, V2SessionUsageBadge, V2SubagentList, V2TaskUsageSummary } from "./chatV2View";
 import type { MarkdownLocalMedia } from "./markdownParser";
-import { ModelPicker } from "./modelPicker";
+import { ModelPicker, ModelVariantPicker } from "./modelPicker";
 import {
   buildFormAnswer,
   formCustomDraftKey,
@@ -72,6 +73,15 @@ type OpenFile = { path: string; content: string; editable: boolean; dirty: boole
 type MediaKind = "image" | "video" | "audio";
 type OpenMedia = { path: string; url: string; kind: MediaKind };
 type SessionTab = { projectName: string; sessionId: string };
+type ModelVariants = Record<string, string[]>;
+
+function splitModelVariant(value: string): { model: string; variant?: string } {
+  const slash = value.indexOf("/");
+  const hash = value.indexOf("#", slash >= 0 ? slash + 1 : 0);
+  if (hash < 0) return { model: value };
+  const variant = value.slice(hash + 1);
+  return { model: value.slice(0, hash), ...(variant ? { variant } : {}) };
+}
 const MEDIA_EXTENSIONS: Record<string, MediaKind> = {
   png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", bmp: "image", svg: "image", avif: "image", ico: "image",
   mp4: "video", webm: "video", ogv: "video", mov: "video", m4v: "video",
@@ -200,6 +210,7 @@ export default function App() {
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [filesPanelResizing, setFilesPanelResizing] = useState(false);
   const [models, setModels] = useState<string[]>([]);
+  const [modelVariants, setModelVariants] = useState<ModelVariants>({});
   const [modelsRefresh, setModelsRefresh] = useState(0);
   const [environment, setEnvironment] = useState<EnvironmentCheck | null>(null);
   const [status, setStatus] = useState("");
@@ -252,6 +263,16 @@ export default function App() {
     | { kind: "group"; oldName: string; name: string }
     | null
   >(null);
+  const [sessionCreateDialog, setSessionCreateDialog] = useState<
+    | { kind: "continue"; source: Session; name: string }
+    | { kind: "group"; group: string; name: string }
+    | null
+  >(null);
+  const [sessionMenu, setSessionMenu] = useState<
+    | { kind: "session"; sessionId: string; x: number; y: number }
+    | { kind: "group"; name: string; x: number; y: number }
+    | null
+  >(null);
   const [renameDialog, setRenameDialog] = useState<{ sessionId: string; name: string } | null>(null);
   const readStateInitialized = useRef(false);
   const [updateBusy, setUpdateBusy] = useState(false);
@@ -264,6 +285,7 @@ export default function App() {
   const [syncTestMessage, setSyncTestMessage] = useState<string | null>(null);
   const [sbxInfo, setSbxInfo] = useState<{ name: string; output: string; error?: string } | null>(null);
   const [sbxInfoLoading, setSbxInfoLoading] = useState(false);
+  const [sbxDetailsOpen, setSbxDetailsOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
   const [keepAliveDialog, setKeepAliveDialog] = useState(false);
   const [deletingSessions, setDeletingSessions] = useState<Set<string>>(new Set());
@@ -908,6 +930,28 @@ export default function App() {
   }, [toolbarMenuOpen]);
 
   useEffect(() => {
+    if (!sessionMenu) return;
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target?.closest(".session-context-menu, .session-menu-button")) setSessionMenu(null);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setSessionMenu(null);
+    };
+    const close = () => setSessionMenu(null);
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("resize", close);
+    };
+  }, [sessionMenu]);
+
+  useEffect(() => {
     const handleFocus = () => {
       if (view === "chat" && project?.name && session?.id) {
         markSessionRead(project.name, session.id);
@@ -1129,29 +1173,43 @@ export default function App() {
   useEffect(() => {
     if (!selectedProject || !state?.workspacePath) {
       setModels([]);
+      setModelVariants({});
       return;
     }
     let active = true;
     setError("");
     setModels([]);
-    const loadModels = async (): Promise<string[]> => {
+    setModelVariants({});
+    const loadModels = async (): Promise<{ models: string[]; variants: ModelVariants }> => {
+      // Prefer the ACTIVE server: its auth/config decides which models (and variants) actually exist.
       try {
-        // Prefer the ACTIVE server: its auth/config decides which models actually exist.
+        const catalog = await window.opencode.v2ListModelCatalog(selectedProject, sandbox, activeBackend);
+        if (catalog.length) {
+          return {
+            models: catalog.map((entry) => entry.id),
+            variants: Object.fromEntries(catalog.map((entry) => [entry.id, entry.variants ?? []])),
+          };
+        }
+      } catch { /* fall back to the plain list/CLI catalog below */ }
+      try {
         const serverModels = await window.opencode.v2ListModels(selectedProject, sandbox, activeBackend);
-        if (serverModels.length) return serverModels;
+        if (serverModels.length) return { models: serverModels, variants: {} };
       } catch { /* fall back to the CLI catalog below */ }
-      if (activeBackend === "codex") return [];
+      if (activeBackend === "codex") return { models: [], variants: {} };
       // The host CLI catalog describes the HOST install. In SBX it would advertise models the
       // sandbox server does not have (e.g. subscription models before sign-in), which then fail
       // mid-turn with "Model unavailable".
-      if (sandbox) return [];
-      return window.opencode.getModels(selectedProject);
+      if (sandbox) return { models: [], variants: {} };
+      return { models: await window.opencode.getModels(selectedProject), variants: {} };
     };
-    void loadModels().then((items) => {
-      if (active) setModels(items);
+    void loadModels().then((result) => {
+      if (!active) return;
+      setModels(result.models);
+      setModelVariants(result.variants);
     }).catch((reason: unknown) => {
       if (active) {
         setModels([]);
+        setModelVariants({});
         setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
       }
     });
@@ -1446,6 +1504,73 @@ export default function App() {
     } catch (reason) {
       setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
     }
+  };
+
+  const toggleSessionMenu = (
+    event: ReactMouseEvent<HTMLButtonElement>,
+    target: { kind: "session"; sessionId: string } | { kind: "group"; name: string },
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const same = sessionMenu && sessionMenu.kind === target.kind && (
+      target.kind === "session"
+        ? sessionMenu.kind === "session" && sessionMenu.sessionId === target.sessionId
+        : sessionMenu.kind === "group" && sessionMenu.name === target.name
+    );
+    if (same) {
+      setSessionMenu(null);
+      return;
+    }
+    const rect = event.currentTarget.getBoundingClientRect();
+    const menuWidth = 210;
+    const menuHeight = target.kind === "session" ? 215 : 115;
+    const x = Math.max(8, Math.min(window.innerWidth - menuWidth - 8, rect.right - menuWidth));
+    const y = Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - menuHeight));
+    if (target.kind === "session") setSessionMenu({ kind: "session", sessionId: target.sessionId, x, y });
+    else setSessionMenu({ kind: "group", name: target.name, x, y });
+  };
+
+  const submitSessionCreateDialog = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!project || !sessionCreateDialog) return;
+    const title = sessionCreateDialog.name.trim().replace(/\s+/g, " ").slice(0, 120);
+    if (!title) return;
+    const projectName = project.name;
+    const backend: AgentBackend = sessionCreateDialog.kind === "continue" && sessionCreateDialog.source.backend === "codex"
+      ? "codex"
+      : "opencode";
+    const group = sessionCreateDialog.kind === "continue" ? sessionCreateDialog.source.group : sessionCreateDialog.group;
+    await runAction(async () => {
+      const created = await window.opencode.createSession(projectName, backend);
+      await window.opencode.renameSession(projectName, created.id, title);
+      if (group) await window.opencode.setSessionGroup(projectName, created.id, group);
+      await refresh();
+      markSessionRead(projectName, created.id);
+      if (group) {
+        const collapseKey = `${projectName}::${group}`;
+        setCollapsedSessionGroups((current) => {
+          if (!current.has(collapseKey)) return current;
+          const next = new Set(current);
+          next.delete(collapseKey);
+          return next;
+        });
+      }
+      setState((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) => item.name !== projectName ? item : {
+          ...item,
+          activeSessionId: created.id,
+          sessions: [{
+            ...created,
+            title,
+            ...(group ? { group } : {}),
+            ...(backend === "codex" ? { backend: "codex" as const } : {}),
+          }, ...item.sessions.filter((entry) => entry.id !== created.id)],
+        }),
+      } : current);
+      setModelsRefresh((value) => value + 1);
+      setSessionCreateDialog(null);
+    });
   };
 
   const toggleSessionGroupCollapsed = (key: string) => {
@@ -2501,6 +2626,46 @@ export default function App() {
       </form>
     </div>
   );
+  const sessionCreateDialogContent = sessionCreateDialog && project && (
+    <div
+      className="name-dialog-backdrop"
+      onMouseDown={(event) => { if (event.target === event.currentTarget) setSessionCreateDialog(null); }}
+    >
+      <form
+        className="name-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="session-create-dialog-title"
+        onSubmit={(event) => void submitSessionCreateDialog(event)}
+      >
+        <div className="name-dialog-icon"><MessageSquarePlus size={19} /></div>
+        <h2 id="session-create-dialog-title">
+          {sessionCreateDialog.kind === "continue" ? t("continueSession") : t("newSessionInGroup")}
+        </h2>
+        <p>
+          {sessionCreateDialog.kind === "continue"
+            ? t("continueSessionDescription", { title: sessionCreateDialog.source.title })
+            : t("newSessionInGroupDescription", { group: sessionCreateDialog.group })}
+        </p>
+        <label htmlFor="session-create-input">{t("sessionName")}</label>
+        <input
+          id="session-create-input"
+          value={sessionCreateDialog.name}
+          maxLength={120}
+          autoFocus
+          onFocus={(event) => event.currentTarget.select()}
+          onChange={(event) => setSessionCreateDialog({ ...sessionCreateDialog, name: event.target.value })}
+          onKeyDown={(event) => { if (event.key === "Escape") setSessionCreateDialog(null); }}
+        />
+        <div className="name-dialog-actions">
+          <button type="button" className="secondary-button" onClick={() => setSessionCreateDialog(null)}>{t("cancel")}</button>
+          <button type="submit" className="primary-button" disabled={!sessionCreateDialog.name.trim()}>
+            <MessageSquarePlus size={13} /> {t("createSessionAction")}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
   const sessionGroupDialogContent = sessionGroupDialog && project && (
     <div
       className="name-dialog-backdrop"
@@ -2824,6 +2989,129 @@ export default function App() {
     </>
   );
 
+  const sessionTabStatus = (tab: SessionTab): { working: boolean; unread: boolean } => {
+    const active = project?.name === tab.projectName && session?.id === tab.sessionId;
+    const tabState = v2Snapshots[chatV2Key(tab.projectName, tab.sessionId)]?.state ?? (active ? v2SessionState : undefined);
+    const working = Boolean(tabState && (
+      tabState.status === "running" || tabState.status === "starting" || tabState.status === "waiting" ||
+      tabState.subagents?.some((subagent) => subagent.status === "running" || subagent.status === "waiting") ||
+      tabState.backgroundJobs?.some((job) => job.status === "running")
+    ));
+    const unread = unreadSessions.has(sessionReadKey(tab.projectName, tab.sessionId));
+    return { working, unread };
+  };
+
+  const renderSessionTab = (tab: SessionTab, inMenu = false) => {
+    const active = project?.name === tab.projectName && session?.id === tab.sessionId;
+    const tabProject = state?.projects.find((item) => item.name === tab.projectName);
+    const title = tabProject?.sessions.find((entry) => entry.id === tab.sessionId)?.title ?? t("sessionNotFound");
+    const key = `${tab.projectName}::${tab.sessionId}`;
+    const close = () => closeSessionTab(tab.projectName, tab.sessionId);
+    const { working, unread } = sessionTabStatus(tab);
+    const status = working
+      ? <span className="session-tab-status" title={t("sessionTabWorking")} aria-label={t("sessionTabWorking")}><LoaderCircle className="spin" size={11} /></span>
+      : unread
+        ? <span className="session-tab-status" title={t("unreadMessages")} aria-label={t("unreadMessages")}><span className="session-tab-unread-dot" /></span>
+        : null;
+    if (inMenu) {
+      return (
+        <div key={key} className={`session-tab-menu-item ${active ? "active" : ""}`}>
+          <button type="button" role="menuitem" className="session-tab-menu-main" title={`${tab.projectName} · ${title}`} onClick={() => void openSessionTab(tab)}>
+            <span className="session-tab-project">{tab.projectName}</span>
+            <span className="session-tab-title">{title}</span>
+          </button>
+          {status}
+          <button type="button" className="session-tab-close" title={t("closeSessionTab")} aria-label={`${t("closeSessionTab")}: ${title}`} onClick={(event) => { event.stopPropagation(); close(); }}>
+            <X size={12} />
+          </button>
+        </div>
+      );
+    }
+    return (
+      <div
+        key={key}
+        className={`session-tab ${active ? "active" : ""}`}
+        onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
+        onAuxClick={(event) => {
+          if (event.button === 1) {
+            event.preventDefault();
+            event.stopPropagation();
+            close();
+          }
+        }}
+      >
+        <button type="button" role="tab" aria-selected={active} className="session-tab-main" title={`${tab.projectName} · ${title}`} onClick={() => void openSessionTab(tab)}>
+          <span className="session-tab-project">{tab.projectName}</span>
+          <span className="session-tab-title">{title}</span>
+        </button>
+        {status}
+        <button type="button" className="session-tab-close" title={t("closeSessionTab")} aria-label={`${t("closeSessionTab")}: ${title}`} onClick={(event) => { event.stopPropagation(); close(); }}>
+          <X size={12} />
+        </button>
+      </div>
+    );
+  };
+  const hiddenTabWorking = hiddenSessionTabs.some((tab) => sessionTabStatus(tab).working);
+  const hiddenTabUnread = hiddenSessionTabs.some((tab) => {
+    const status = sessionTabStatus(tab);
+    return !status.working && status.unread;
+  });
+  const sessionTabsBar = validSessionTabs.length > 0 && (
+    <div className="session-tab-bar" role="tablist" aria-label={t("sessionTabs")}>
+      <div className="session-tabs-scroll">
+        {visibleSessionTabs.map((tab) => renderSessionTab(tab))}
+      </div>
+      {hiddenSessionTabs.length > 0 && (
+        <div className="session-tab-more" ref={tabMenuRef}>
+          <button
+            type="button"
+            className={`session-tab-more-button ${tabMenuOpen ? "active" : ""}`}
+            title={t("moreSessionTabs")}
+            aria-label={t("moreSessionTabs")}
+            aria-haspopup="menu"
+            aria-expanded={tabMenuOpen}
+            onClick={() => setTabMenuOpen((open) => !open)}
+          >
+            {hiddenTabWorking ? <LoaderCircle className="spin" size={13} /> : <MoreHorizontal size={16} />}
+            {!hiddenTabWorking && hiddenTabUnread && <span className="session-tab-unread-dot" />}
+            <span>{hiddenSessionTabs.length}</span>
+          </button>
+          {tabMenuOpen && (
+            <div className="session-tab-menu" role="menu">
+              {hiddenSessionTabs.map((tab) => renderSessionTab(tab, true))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+  const sbxMiniRow = (
+    <div className="sbx-mini-row">
+      <span className={`sbx-mini-status ${executionStatusClass}`}>{executionLabel}</span>
+      <button
+        type="button"
+        className={`sandbox-toggle sbx-mini-switch ${sandbox ? "checked" : ""}`}
+        onClick={toggleSandbox}
+        disabled={v2RunActive}
+        title={sandbox ? t("switchToLocal") : t("switchToSbx")}
+        aria-label={sandbox ? t("switchToLocal") : t("switchToSbx")}
+        aria-pressed={sandbox}
+      >
+        <span className="switch"><span /></span>
+      </button>
+      <button
+        type="button"
+        className={`sbx-mini-toggle ${sbxDetailsOpen ? "open" : ""}`}
+        onClick={() => setSbxDetailsOpen((open) => !open)}
+        aria-expanded={sbxDetailsOpen}
+        title={sbxDetailsOpen ? t("hideSbxDetails") : t("showSbxDetails")}
+        aria-label={sbxDetailsOpen ? t("hideSbxDetails") : t("showSbxDetails")}
+      >
+        <ChevronRight size={14} />
+      </button>
+    </div>
+  );
+
   if (!state) return <div className="loading"><LoaderCircle className="spin" /> {t("loadingWorkspace")}</div>;
 
   if (!state.workspacePath) {
@@ -2901,36 +3189,45 @@ export default function App() {
             {state.projects.length === 0 && <div className="empty-sidebar">{t("emptyProjects")}</div>}
           </div>
           <button className="new-project-button" onClick={createProject}><FolderPlus size={16} /> {t("newProject")}</button>
-          <div className="sidebar-bottom">
-            <div className={`execution-mode ${executionStatusClass}`}>
-              <span>{t("openCodeExecution")}</span>
-              <strong>{executionLabel}</strong>
-            </div>
-            <button className={`sandbox-toggle ${sandbox ? "checked" : ""}`} onClick={toggleSandbox} disabled={v2RunActive}>
-              <span className="switch"><span /></span>
-              <span>{sandbox ? t("switchToLocal") : t("switchToSbx")}</span>
-            </button>
-            {!environment?.sandbox && <button className="sandbox-config" onClick={chooseSandboxExecutable} disabled={v2RunActive}>{t("selectSbxExecutable")}</button>}
-            {!environment?.sandbox && environment?.sandboxDiagnostic && <details className="environment-details">
-              <summary>{t("sbxCheckDetails")}</summary><pre>{localizeProbeDiagnostic(environment.sandboxDiagnostic, language)}</pre>
-            </details>}
-            {!environment?.opencode && environment?.opencodeDiagnostic && <details className="environment-details">
-              <summary>{t("openCodeCheckDetails")}</summary><pre>{localizeProbeDiagnostic(environment.opencodeDiagnostic, language)}</pre>
-            </details>}
-            {!state.gitBashInstalled && <p className="mini-warning">{t("gitBashRequired")}</p>}
+          <div className={`sidebar-bottom sbx-drawer ${sbxDetailsOpen ? "open" : ""}`}>
+            {sbxMiniRow}
+            {sbxDetailsOpen && (
+              <div className="sbx-drawer-body">
+                <div className={`execution-mode ${executionStatusClass}`}>
+                  <span>{t("openCodeExecution")}</span>
+                  <strong>{executionLabel}</strong>
+                </div>
+                <button className={`sandbox-toggle ${sandbox ? "checked" : ""}`} onClick={toggleSandbox} disabled={v2RunActive}>
+                  <span className="switch"><span /></span>
+                  <span>{sandbox ? t("switchToLocal") : t("switchToSbx")}</span>
+                </button>
+                {!environment?.sandbox && <button className="sandbox-config" onClick={chooseSandboxExecutable} disabled={v2RunActive}>{t("selectSbxExecutable")}</button>}
+                {!environment?.sandbox && environment?.sandboxDiagnostic && <details className="environment-details">
+                  <summary>{t("sbxCheckDetails")}</summary><pre>{localizeProbeDiagnostic(environment.sandboxDiagnostic, language)}</pre>
+                </details>}
+                {!environment?.opencode && environment?.opencodeDiagnostic && <details className="environment-details">
+                  <summary>{t("openCodeCheckDetails")}</summary><pre>{localizeProbeDiagnostic(environment.opencodeDiagnostic, language)}</pre>
+                </details>}
+                {!state.gitBashInstalled && <p className="mini-warning">{t("gitBashRequired")}</p>}
+              </div>
+            )}
           </div>
         </aside>
-        <main className="welcome-main">
-          <div className="welcome-orbit"><div /><div /><div /><Terminal size={36} /></div>
-          <span className="eyebrow">{t("readyWhenYouAre")}</span>
-          <h1>{t("welcomeTitleLineOne")}<br /><em>{t("welcomeTitleLineTwo")}</em></h1>
-          <p>{t("welcomeDescription")}</p>
-          <button className="primary-button" onClick={createProject}><Plus size={17} /> {t("createProject")}</button>
-          <div className="local-note"><GitBranch size={14} /> {t("localWorkspace")} <span>·</span> {formatProjectCount(state.projects.length, language)}</div>
-        </main>
+        <div className="welcome-shell">
+          {sessionTabsBar}
+          <main className="welcome-main">
+            <div className="welcome-orbit"><div /><div /><div /><Terminal size={36} /></div>
+            <span className="eyebrow">{t("readyWhenYouAre")}</span>
+            <h1>{t("welcomeTitleLineOne")}<br /><em>{t("welcomeTitleLineTwo")}</em></h1>
+            <p>{t("welcomeDescription")}</p>
+            <button className="primary-button" onClick={createProject}><Plus size={17} /> {t("createProject")}</button>
+            <div className="local-note"><GitBranch size={14} /> {t("localWorkspace")} <span>·</span> {formatProjectCount(state.projects.length, language)}</div>
+          </main>
+        </div>
         {nameDialogContent}
         {renameDialogContent}
         {sessionGroupDialogContent}
+        {sessionCreateDialogContent}
         {syncDialogContent}
         {authDialogContent}
         {error && <div className="toast error-toast">{error}<button onClick={() => setError("")}><X size={14} /></button></div>}
@@ -2944,42 +3241,33 @@ export default function App() {
     const deleting = deletingSessions.has(readKey);
     const unread = !deleting && unreadSessions.has(readKey);
     const selected = item.id === session?.id;
+    const menuOpen = sessionMenu?.kind === "session" && sessionMenu.sessionId === item.id;
+    const backend = item.backend === "codex" ? "codex" : "opencode";
     return (
-      <div key={item.id} className={`session-row-item${deleting ? " deleting" : ""}${selected ? " selected" : ""}`} aria-busy={deleting || undefined}>
+      <div key={item.id} className={`session-row-item${deleting ? " deleting" : ""}${selected ? " selected" : ""}${menuOpen ? " menu-open" : ""}`} aria-busy={deleting || undefined}>
         <button
           className={`session-row ${selected ? "selected" : ""} ${unread ? "unread" : ""}`}
           disabled={deleting}
           onClick={() => void selectSession(item.id)}
         >
-          {deleting ? <LoaderCircle className="spin" size={15} /> : <MessageSquarePlus size={15} />}
-          {item.backend === "codex" && <span className="session-backend-badge" title="Codex">C</span>}
-          <span>{item.title}</span>
+          {deleting
+            ? <LoaderCircle className="spin" size={15} />
+            : backend === "codex"
+              ? <span className="session-backend-icon codex" title="Codex" aria-label="Codex">C</span>
+              : <span className="session-backend-icon opencode" title="OpenCode" aria-label="OpenCode"><Terminal size={11} /></span>}
+          <span className="session-row-title">{item.title}</span>
           {unread && <span className="unread-indicator" title={t("unreadMessages")} />}
         </button>
         {!deleting && <button
-          className="session-group-button"
-          title={t("moveSessionToGroup")}
-          aria-label={`${t("moveSessionToGroup")}: ${item.title}`}
-          onClick={() => openSessionGroupDialog(item)}
+          type="button"
+          className={`session-menu-button ${menuOpen ? "active" : ""}`}
+          title={t("sessionActions")}
+          aria-label={`${t("sessionActions")}: ${item.title}`}
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          onClick={(event) => toggleSessionMenu(event, { kind: "session", sessionId: item.id })}
         >
-          <FolderInput size={12} />
-        </button>}
-        {!deleting && <button
-          className="session-rename-button"
-          title={t("renameSession")}
-          aria-label={`${t("renameSession")}: ${item.title}`}
-          onClick={() => setRenameDialog({ sessionId: item.id, name: item.title })}
-        >
-          <Pencil size={12} />
-        </button>}
-        {!deleting && <button
-          className="session-delete-button"
-          title={t(v2RunActive && selected ? "runningSessionDeleteError" : "deleteSession")}
-          aria-label={`${t("deleteSession")}: ${item.title}`}
-          disabled={v2RunActive && selected}
-          onClick={() => setDeleteDialog({ kind: "session", sessionId: item.id, name: item.title })}
-        >
-          <Trash2 size={13} />
+          <EllipsisVertical size={14} />
         </button>}
       </div>
     );
@@ -3033,73 +3321,12 @@ export default function App() {
     );
   };
 
-  const sessionTabStatus = (tab: SessionTab): { working: boolean; unread: boolean } => {
-    const active = project?.name === tab.projectName && session?.id === tab.sessionId;
-    const tabState = v2Snapshots[chatV2Key(tab.projectName, tab.sessionId)]?.state ?? (active ? v2SessionState : undefined);
-    const working = Boolean(tabState && (
-      tabState.status === "running" || tabState.status === "starting" || tabState.status === "waiting" ||
-      tabState.subagents?.some((subagent) => subagent.status === "running" || subagent.status === "waiting") ||
-      tabState.backgroundJobs?.some((job) => job.status === "running")
-    ));
-    const unread = unreadSessions.has(sessionReadKey(tab.projectName, tab.sessionId));
-    return { working, unread };
-  };
-
-  const renderSessionTab = (tab: SessionTab, inMenu = false) => {
-    const active = project?.name === tab.projectName && session?.id === tab.sessionId;
-    const tabProject = state?.projects.find((item) => item.name === tab.projectName);
-    const title = tabProject?.sessions.find((entry) => entry.id === tab.sessionId)?.title ?? t("sessionNotFound");
-    const key = `${tab.projectName}::${tab.sessionId}`;
-    const close = () => closeSessionTab(tab.projectName, tab.sessionId);
-    const { working, unread } = sessionTabStatus(tab);
-    const status = working
-      ? <span className="session-tab-status" title={t("sessionTabWorking")} aria-label={t("sessionTabWorking")}><LoaderCircle className="spin" size={11} /></span>
-      : unread
-        ? <span className="session-tab-status" title={t("unreadMessages")} aria-label={t("unreadMessages")}><span className="session-tab-unread-dot" /></span>
-        : null;
-    if (inMenu) {
-      return (
-        <div key={key} className={`session-tab-menu-item ${active ? "active" : ""}`}>
-          <button type="button" role="menuitem" className="session-tab-menu-main" title={`${tab.projectName} · ${title}`} onClick={() => void openSessionTab(tab)}>
-            <span className="session-tab-project">{tab.projectName}</span>
-            <span className="session-tab-title">{title}</span>
-          </button>
-          {status}
-          <button type="button" className="session-tab-close" title={t("closeSessionTab")} aria-label={`${t("closeSessionTab")}: ${title}`} onClick={(event) => { event.stopPropagation(); close(); }}>
-            <X size={12} />
-          </button>
-        </div>
-      );
-    }
-    return (
-      <div
-        key={key}
-        className={`session-tab ${active ? "active" : ""}`}
-        onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
-        onAuxClick={(event) => {
-          if (event.button === 1) {
-            event.preventDefault();
-            event.stopPropagation();
-            close();
-          }
-        }}
-      >
-        <button type="button" role="tab" aria-selected={active} className="session-tab-main" title={`${tab.projectName} · ${title}`} onClick={() => void openSessionTab(tab)}>
-          <span className="session-tab-project">{tab.projectName}</span>
-          <span className="session-tab-title">{title}</span>
-        </button>
-        {status}
-        <button type="button" className="session-tab-close" title={t("closeSessionTab")} aria-label={`${t("closeSessionTab")}: ${title}`} onClick={(event) => { event.stopPropagation(); close(); }}>
-          <X size={12} />
-        </button>
-      </div>
-    );
-  };
-  const hiddenTabWorking = hiddenSessionTabs.some((tab) => sessionTabStatus(tab).working);
-  const hiddenTabUnread = hiddenSessionTabs.some((tab) => {
-    const status = sessionTabStatus(tab);
-    return !status.working && status.unread;
-  });
+  const menuSession = sessionMenu?.kind === "session" && project
+    ? project.sessions.find((entry) => entry.id === sessionMenu.sessionId)
+    : undefined;
+  const activeModelValue = activeBackend === "codex" ? (project.codexModel ?? "") : project.model;
+  const activeModelParts = splitModelVariant(activeModelValue);
+  const activeModelVariants = activeBackend === "opencode" ? (modelVariants[activeModelParts.model] ?? []) : [];
 
   return (
     <div
@@ -3143,6 +3370,7 @@ export default function App() {
           {sessionGroups.groups.map(({ name, sessions }) => {
             const collapseKey = `${project.name}::${name}`;
             const collapsed = collapsedSessionGroups.has(collapseKey);
+            const menuOpen = sessionMenu?.kind === "group" && sessionMenu.name === name;
             return (
               <div key={`group:${name}`} className="session-group">
                 <div className="session-group-header">
@@ -3155,16 +3383,17 @@ export default function App() {
                     {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
                     <Folder size={13} />
                     <span className="session-group-name">{name}</span>
-                    <span className="session-group-count">{sessions.length}</span>
                   </button>
                   <button
                     type="button"
-                    className="session-group-edit"
-                    title={t("renameSessionGroup")}
-                    aria-label={`${t("renameSessionGroup")}: ${name}`}
-                    onClick={() => openRenameGroupDialog(name)}
+                    className={`session-group-menu-button ${menuOpen ? "active" : ""}`}
+                    title={t("groupActions")}
+                    aria-label={`${t("groupActions")}: ${name}`}
+                    aria-haspopup="menu"
+                    aria-expanded={menuOpen}
+                    onClick={(event) => toggleSessionMenu(event, { kind: "group", name })}
                   >
-                    <Pencil size={11} />
+                    <EllipsisVertical size={13} />
                   </button>
                 </div>
                 {!collapsed && <div className="session-group-sessions">{sessions.map(renderSessionRow)}</div>}
@@ -3176,44 +3405,49 @@ export default function App() {
           )}
           {sessionGroups.ungrouped.map(renderSessionRow)}
         </div>
-        <div className="sidebar-bottom">
-          <div className={`execution-mode ${executionStatusClass}`}>
-            <span>{t("openCodeExecution")}</span>
-            <strong>{executionLabel}</strong>
-          </div>
-          <button className={`sandbox-toggle ${sandbox ? "checked" : ""}`} onClick={toggleSandbox} disabled={v2RunActive}>
-            <span className="switch"><span /></span><span>{sandbox ? t("switchToLocal") : t("switchToSbx")}</span>
-          </button>
-          <div className="sandbox-config-row">
-            <button className="sandbox-config" onClick={() => void openSbxInfo()}>{t("sbxInfo")}</button>
-            <button className="sandbox-config" onClick={openSandboxLimits}>{t("sbxLimits")}</button>
-          </div>
-          <button
-            className="sandbox-config sandbox-recreate"
-            onClick={openRecreateSbx}
-            disabled={!sandbox || v2RunActive || !environment?.sandbox || recreatingSbx}
-            title={v2RunActive ? t("recreateSbxRunning") : t("recreateSbxHint")}
-          >
-            {recreatingSbx ? <LoaderCircle className="spin" size={12} /> : <RefreshCw size={12} />} {t("recreateSbx")}
-          </button>
-          <button className="keep-alive-link" onClick={() => setKeepAliveDialog(true)} title={t("keepSbxAliveListHint")}>
-            <Pin size={13} />
-            <span>{t("keepSbxAliveList")}</span>
-            <span className={`keep-alive-count${keepAliveProjects.length ? " active" : ""}`}>{keepAliveProjects.length}</span>
-          </button>
-          <button className="keep-alive-link" onClick={openHistorySettings} title={t("historySettingsHint")}>
-            <ScrollText size={13} />
-            <span>{t("historySettings")}</span>
-            <span className="keep-alive-count">{state?.historyInitialPageSize ?? 20}/{state?.historyOlderPageSize ?? 100}</span>
-          </button>
-          {!environment?.sandbox && <button className="sandbox-config" onClick={chooseSandboxExecutable} disabled={v2RunActive}>{t("selectSbxExecutable")}</button>}
-          {!environment?.sandbox && environment?.sandboxDiagnostic && <details className="environment-details">
-            <summary>{t("sbxCheckDetails")}</summary><pre>{localizeProbeDiagnostic(environment.sandboxDiagnostic, language)}</pre>
-          </details>}
-          {!environment?.opencode && environment?.opencodeDiagnostic && <details className="environment-details">
-            <summary>{t("openCodeCheckDetails")}</summary><pre>{localizeProbeDiagnostic(environment.opencodeDiagnostic, language)}</pre>
-          </details>}
-          <button className="workspace-link" onClick={chooseWorkspace}><Settings2 size={14} /> {t("projectsFolder")}</button>
+        <div className={`sidebar-bottom sbx-drawer ${sbxDetailsOpen ? "open" : ""}`}>
+          {sbxMiniRow}
+          {sbxDetailsOpen && (
+            <div className="sbx-drawer-body">
+              <div className={`execution-mode ${executionStatusClass}`}>
+                <span>{t("openCodeExecution")}</span>
+                <strong>{executionLabel}</strong>
+              </div>
+              <button className={`sandbox-toggle ${sandbox ? "checked" : ""}`} onClick={toggleSandbox} disabled={v2RunActive}>
+                <span className="switch"><span /></span><span>{sandbox ? t("switchToLocal") : t("switchToSbx")}</span>
+              </button>
+              <div className="sandbox-config-row">
+                <button className="sandbox-config" onClick={() => void openSbxInfo()}>{t("sbxInfo")}</button>
+                <button className="sandbox-config" onClick={openSandboxLimits}>{t("sbxLimits")}</button>
+              </div>
+              <button
+                className="sandbox-config sandbox-recreate"
+                onClick={openRecreateSbx}
+                disabled={!sandbox || v2RunActive || !environment?.sandbox || recreatingSbx}
+                title={v2RunActive ? t("recreateSbxRunning") : t("recreateSbxHint")}
+              >
+                {recreatingSbx ? <LoaderCircle className="spin" size={12} /> : <RefreshCw size={12} />} {t("recreateSbx")}
+              </button>
+              <button className="keep-alive-link" onClick={() => setKeepAliveDialog(true)} title={t("keepSbxAliveListHint")}>
+                <Pin size={13} />
+                <span>{t("keepSbxAliveList")}</span>
+                <span className={`keep-alive-count${keepAliveProjects.length ? " active" : ""}`}>{keepAliveProjects.length}</span>
+              </button>
+              <button className="keep-alive-link" onClick={openHistorySettings} title={t("historySettingsHint")}>
+                <ScrollText size={13} />
+                <span>{t("historySettings")}</span>
+                <span className="keep-alive-count">{state?.historyInitialPageSize ?? 20}/{state?.historyOlderPageSize ?? 100}</span>
+              </button>
+              {!environment?.sandbox && <button className="sandbox-config" onClick={chooseSandboxExecutable} disabled={v2RunActive}>{t("selectSbxExecutable")}</button>}
+              {!environment?.sandbox && environment?.sandboxDiagnostic && <details className="environment-details">
+                <summary>{t("sbxCheckDetails")}</summary><pre>{localizeProbeDiagnostic(environment.sandboxDiagnostic, language)}</pre>
+              </details>}
+              {!environment?.opencode && environment?.opencodeDiagnostic && <details className="environment-details">
+                <summary>{t("openCodeCheckDetails")}</summary><pre>{localizeProbeDiagnostic(environment.opencodeDiagnostic, language)}</pre>
+              </details>}
+              <button className="workspace-link" onClick={chooseWorkspace}><Settings2 size={14} /> {t("projectsFolder")}</button>
+            </div>
+          )}
         </div>
       </aside>
       <section className="files-panel">
@@ -3261,35 +3495,7 @@ export default function App() {
         />
       </section>
       <main className="work-area">
-        {validSessionTabs.length > 0 && (
-          <div className="session-tab-bar" role="tablist" aria-label={t("sessionTabs")}>
-            <div className="session-tabs-scroll">
-              {visibleSessionTabs.map((tab) => renderSessionTab(tab))}
-            </div>
-            {hiddenSessionTabs.length > 0 && (
-              <div className="session-tab-more" ref={tabMenuRef}>
-                <button
-                  type="button"
-                  className={`session-tab-more-button ${tabMenuOpen ? "active" : ""}`}
-                  title={t("moreSessionTabs")}
-                  aria-label={t("moreSessionTabs")}
-                  aria-haspopup="menu"
-                  aria-expanded={tabMenuOpen}
-                  onClick={() => setTabMenuOpen((open) => !open)}
-                >
-                  {hiddenTabWorking ? <LoaderCircle className="spin" size={13} /> : <MoreHorizontal size={16} />}
-                  {!hiddenTabWorking && hiddenTabUnread && <span className="session-tab-unread-dot" />}
-                  <span>{hiddenSessionTabs.length}</span>
-                </button>
-                {tabMenuOpen && (
-                  <div className="session-tab-menu" role="menu">
-                    {hiddenSessionTabs.map((tab) => renderSessionTab(tab, true))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
+        {sessionTabsBar}
         <div className="work-toolbar">
           <div className="toolbar-context" title={session?.title ?? t("newSession")}>
             <span className="context-dot" />
@@ -3347,7 +3553,7 @@ export default function App() {
                 </select>
               )}
               <ModelPicker
-                value={activeBackend === "codex" ? (project.codexModel ?? "") : project.model}
+                value={activeModelParts.model}
                 models={models}
                 label={t("model")}
                 defaultLabel={t(activeBackend === "codex" ? "defaultCodexModel" : "defaultModel")}
@@ -3359,8 +3565,30 @@ export default function App() {
                 addFavoriteLabel={t("addFavoriteModel")}
                 removeFavoriteLabel={t("removeFavoriteModel")}
                 openRequest={modelPickerOpen}
-                onChange={(next) => void setModel(next)}
+                onChange={(next) => {
+                  if (activeBackend === "codex" || !next) {
+                    void setModel(next);
+                    return;
+                  }
+                  const currentVariant = activeModelParts.variant;
+                  const nextVariants = modelVariants[next] ?? [];
+                  const keptVariant = currentVariant && currentVariant !== "default" && nextVariants.includes(currentVariant)
+                    ? currentVariant
+                    : undefined;
+                  void setModel(keptVariant ? `${next}#${keptVariant}` : next);
+                }}
               />
+              {activeBackend === "opencode" && activeModelVariants.length > 0 && (
+                <ModelVariantPicker
+                  value={activeModelParts.variant ?? "default"}
+                  variants={activeModelVariants}
+                  label={t("modelVariant")}
+                  onChange={(variant) => {
+                    if (!activeModelParts.model) return;
+                    void setModel(variant === "default" ? activeModelParts.model : `${activeModelParts.model}#${variant}`);
+                  }}
+                />
+              )}
               <button className="icon-button" title={t("newSession")} onClick={newSession}><MessageSquarePlus size={16} /></button>
               <button
                 type="button"
@@ -4305,10 +4533,68 @@ export default function App() {
       {nameDialogContent}
       {renameDialogContent}
       {sessionGroupDialogContent}
+      {sessionCreateDialogContent}
       {syncDialogContent}
       {authDialogContent}
       {deleteDialogContent}
       {keepAliveDialogContent}
+      {sessionMenu && project && (
+        <div
+          className="session-context-menu"
+          style={{ left: sessionMenu.x, top: sessionMenu.y }}
+          role="menu"
+          onMouseDown={(event) => event.stopPropagation()}
+        >
+          {sessionMenu.kind === "session" ? (menuSession && <>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => { setSessionMenu(null); openSessionGroupDialog(menuSession); }}
+            ><FolderInput size={14} /><span>{t("moveSessionToGroup")}</span></button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setSessionMenu(null);
+                setSessionCreateDialog({ kind: "continue", source: menuSession, name: menuSession.title });
+              }}
+            ><MessageSquarePlus size={14} /><span>{t("continueSession")}</span></button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setSessionMenu(null);
+                setRenameDialog({ sessionId: menuSession.id, name: menuSession.title });
+              }}
+            ><Pencil size={14} /><span>{t("renameSession")}</span></button>
+            <button
+              type="button"
+              role="menuitem"
+              className="danger"
+              disabled={v2RunActive && menuSession.id === session?.id}
+              title={t(v2RunActive && menuSession.id === session?.id ? "runningSessionDeleteError" : "deleteSession")}
+              onClick={() => {
+                setSessionMenu(null);
+                setDeleteDialog({ kind: "session", sessionId: menuSession.id, name: menuSession.title });
+              }}
+            ><Trash2 size={14} /><span>{t("deleteSession")}</span></button>
+          </>) : (<>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => { setSessionMenu(null); openRenameGroupDialog(sessionMenu.name); }}
+            ><Pencil size={14} /><span>{t("renameSessionGroup")}</span></button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setSessionMenu(null);
+                setSessionCreateDialog({ kind: "group", group: sessionMenu.name, name: t("newSession") });
+              }}
+            ><MessageSquarePlus size={14} /><span>{t("newSessionInGroup")}</span></button>
+          </>)}
+        </div>
+      )}
       {fileContext && (
         <div
           className="file-context-menu"

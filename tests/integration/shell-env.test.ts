@@ -169,7 +169,7 @@ const server = http.createServer((req, res) => {
   if (req.url === "/api/model") {
     modelCalls += 1;
     // The real server answers with an empty catalog until providers settle.
-    res.end(JSON.stringify({ data: modelCalls < 3 ? [] : [{ id: "premium", providerID: "demo" }] }));
+    res.end(JSON.stringify({ data: modelCalls < 3 ? [] : [{ id: "premium", providerID: "demo", variants: [{ id: "low" }, { id: "high" }, { id: "max" }] }] }));
     return;
   }
   res.end(JSON.stringify({ data: [] }));
@@ -190,6 +190,8 @@ server.listen(0, "127.0.0.1", () => {
     await withHome(home, async () => {
       const models = await manager.listModels("p", workspace, null);
       assert.deepEqual(models, ["demo/premium"], "the settled catalog is returned, not the first empty response");
+      const catalog = await manager.listModelCatalog("p", workspace, null);
+      assert.deepEqual(catalog, [{ id: "demo/premium", variants: ["low", "high", "max"] }]);
     });
   } finally {
     manager.shutdown();

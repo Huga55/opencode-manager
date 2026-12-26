@@ -98,6 +98,12 @@ export type ChatV2ModelRef = {
   variant?: string;
 };
 
+/** OpenCode model catalog entry surfaced to the model picker (`provider/model` + variant ids). */
+export type ModelCatalogEntry = {
+  id: string;
+  variants: string[];
+};
+
 export type ChatV2Part = {
   id: string;
   messageId: string;
@@ -378,6 +384,7 @@ export type OpenCodeBridge = {
   v2GetSnapshot: (project: string, sessionId: string, sandbox: boolean) => Promise<ChatV2Snapshot>;
   v2LoadOlderHistory: (project: string, sessionId: string, sandbox: boolean) => Promise<ChatV2Snapshot>;
   v2ListModels: (project: string, sandbox: boolean, backend?: "opencode" | "codex") => Promise<string[]>;
+  v2ListModelCatalog: (project: string, sandbox: boolean, backend?: "opencode" | "codex") => Promise<ModelCatalogEntry[]>;
   v2SendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean, delivery?: ChatV2Delivery) => Promise<{ opencodeSessionId: string; userMessageId: string }>;
   v2Interrupt: (project: string, sessionId: string, sandbox: boolean) => Promise<void>;
   v2ReplyPermission: (project: string, sessionId: string, requestId: string, reply: "once" | "always" | "reject", sandbox: boolean) => Promise<void>;

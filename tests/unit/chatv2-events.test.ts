@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { V2EventAdapter, buildRestoredContextPrompt, mapMessageInfo, mapModelRef, stripRestoredContext } from "../../electron/chatv2-events";
-import { parseModelRef } from "../../electron/chatv2";
+import { formatModelRef, parseModelRef, parseModelVariants } from "../../electron/chatv2";
 import type { ChatV2Event, ChatV2Part } from "../../src/types";
 
 const PROJECT = "demo";
@@ -365,8 +365,16 @@ test("a step ending does not finish the message and exposes changed files as pat
 test("model references parse from app model strings and mirror model switches", () => {
   assert.deepEqual(parseModelRef("opencode/big-pickle"), { providerID: "opencode", id: "big-pickle" });
   assert.deepEqual(parseModelRef("openrouter/anthropic/claude-3.5"), { providerID: "openrouter", id: "anthropic/claude-3.5" });
+  assert.deepEqual(parseModelRef("openai/gpt-5#high"), { providerID: "openai", id: "gpt-5", variant: "high" });
+  assert.deepEqual(parseModelRef("openrouter/anthropic/claude-3.5#low"), { providerID: "openrouter", id: "anthropic/claude-3.5", variant: "low" });
+  assert.equal(formatModelRef({ providerID: "openai", id: "gpt-5", variant: "high" }), "openai/gpt-5#high");
+  assert.equal(formatModelRef({ providerID: "opencode", id: "big-pickle" }), "opencode/big-pickle");
+  assert.deepEqual(parseModelVariants([{ id: "low" }, { id: "high" }, { id: "low" }]), ["low", "high"]);
+  assert.deepEqual(parseModelVariants({ low: {}, high: { id: "high" } }), ["low", "high"]);
   assert.equal(parseModelRef("no-provider"), undefined);
   assert.equal(parseModelRef("/missing-provider"), undefined);
+  assert.equal(parseModelRef("openai/gpt-5#"), undefined);
+  assert.equal(parseModelRef("openai/gpt-5#high#extra"), undefined);
   assert.equal(parseModelRef(undefined), undefined);
   assert.deepEqual(mapModelRef({ providerID: "opencode", id: "big-pickle", variant: "default" }), { providerID: "opencode", id: "big-pickle", variant: "default" });
   assert.equal(mapModelRef({ id: "x" }), undefined);

@@ -1,6 +1,31 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Check, ChevronDown, Search, Star, X } from "lucide-react";
 
+export type ModelVariantPickerProps = {
+  value: string;
+  variants: string[];
+  label: string;
+  onChange: (value: string) => void;
+};
+
+/** Compact reasoning/effort variant selector (`default`, `low`, `medium`, `high`, ...). */
+export function ModelVariantPicker({ value, variants, label, onChange }: ModelVariantPickerProps) {
+  const options = useMemo(() => {
+    const ids = ["default", ...variants.filter((variant) => variant !== "default")];
+    if (value && value !== "default" && !ids.includes(value)) ids.push(value);
+    return ids;
+  }, [value, variants]);
+  const current = value && options.includes(value) ? value : "default";
+  return (
+    <label className="model-variant-picker" title={label}>
+      <span className="model-picker-label">{label}</span>
+      <select value={current} aria-label={label} onChange={(event) => onChange(event.target.value)}>
+        {options.map((variant) => <option key={variant} value={variant}>{variant}</option>)}
+      </select>
+    </label>
+  );
+}
+
 export type ModelPickerProps = {
   value: string;
   models: string[];
