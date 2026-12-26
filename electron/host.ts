@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { spawn } from "node:child_process";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { ChatV2Manager, DEFAULT_HISTORY_INITIAL_PAGE_SIZE, DEFAULT_HISTORY_OLDER_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE, MIN_HISTORY_PAGE_SIZE, isMissingSessionMessage, isV2SessionMissingError, type V2Event, type V2RuntimeStatus } from "./chatv2";
@@ -193,6 +193,7 @@ export class OpenCodeHost extends EventEmitter {
   private readonly syncHistoryErrors = new Map<string, string>();
   private syncPublishTimer?: ReturnType<typeof setTimeout>;
   private syncPublishChain: Promise<void> = Promise.resolve();
+  private saveStateChain: Promise<void> = Promise.resolve();
   private shuttingDown = false;
   private initialized = false;
   private v2LocalIds = new Map<string, V2Target>();
@@ -305,10 +306,35 @@ export class OpenCodeHost extends EventEmitter {
   }
 
   async saveState(state: AppState): Promise<void> {
+    // Snapshot immediately so callers that mutate `state` after calling saveState cannot change
+    // what is being written, and serialize writes so Windows never sees two temp files racing
+    // to replace state.json at once (which surfaces as EPERM/EBUSY on rename).
+    const contents = JSON.stringify(state, null, 2);
+    const run = () => this.writeStateFile(contents);
+    const next = this.saveStateChain.then(run, run);
+    this.saveStateChain = next.catch(() => undefined);
+    return next;
+  }
+
+  private async writeStateFile(contents: string): Promise<void> {
     await mkdir(path.dirname(this.statePath), { recursive: true });
     const temporaryPath = `${this.statePath}.${randomUUID()}.tmp`;
-    await writeFile(temporaryPath, JSON.stringify(state, null, 2), "utf8");
-    await rename(temporaryPath, this.statePath);
+    await writeFile(temporaryPath, contents, "utf8");
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      try {
+        await rename(temporaryPath, this.statePath);
+        return;
+      } catch (error) {
+        lastError = error;
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") break;
+        if (attempt === 9) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(350, 20 * (attempt + 1) ** 2)));
+      }
+    }
+    await unlink(temporaryPath).catch(() => undefined);
+    throw lastError;
   }
 
   // ---------------------------------------------------------------------------------------

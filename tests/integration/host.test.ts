@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { OpenCodeHost } from "../../electron/host";
@@ -56,6 +56,29 @@ test("host persists state atomically and loads it back", async () => {
     assert.equal(loaded.sandbox, true);
     assert.equal(loaded.projects[0].name, "demo");
     assert.equal(loaded.projects[0].model, "opencode/big-pickle", "projects get the default model");
+  } finally {
+    await host.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("concurrent state saves are serialized and leave no temporary files", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "opencode-host-"));
+  const host = new OpenCodeHost({ userDataPath: dir });
+  try {
+    const states = Array.from({ length: 24 }, (_, index) => ({
+      workspacePath: "/tmp/workspace",
+      projects: [{ name: `project-${index}`, model: "opencode/big-pickle", sessions: [], activeSessionId: "" }],
+      workspaceProjects: {},
+      sandbox: false,
+      sandboxPath: "",
+      syncEnabled: false,
+    }));
+    await Promise.all(states.map((state) => host.saveState(state)));
+    const loaded = await host.loadState();
+    assert.equal(loaded.projects[0]?.name, "project-23", "the last queued save wins");
+    const files = await readdir(dir);
+    assert.equal(files.some((name) => name.endsWith(".tmp")), false, "temporary files are cleaned up");
   } finally {
     await host.shutdown();
     await rm(dir, { recursive: true, force: true });
