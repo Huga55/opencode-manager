@@ -36,12 +36,46 @@ import { arr, asObj, num, short, str, type Json } from "./chatv2-events";
  * the desktop chat, usage accounting, mobile sync and notifications can be shared unchanged.
  */
 
+export type CodexDelegationRequest = {
+  projectName: string;
+  threadId: string;
+  callId: string;
+  turnId?: string;
+  prompt: string;
+};
+
 export type CodexManagerOptions = {
   gitBashPath?: string;
   cacheDir?: string;
   log?: (message: string) => void;
   now?: () => number;
   executable?: string;
+  /** Execute a delegated task through the project's OpenCode backend and return its answer. */
+  delegateToOpenCode?: (request: CodexDelegationRequest) => Promise<string>;
+};
+
+const OPENCODE_DELEGATE_TOOL = {
+  type: "function",
+  name: "opencode_delegate",
+  description: [
+    "Delegate a self-contained subtask to the OpenCode agent running on the same project.",
+    "OpenCode uses the user's OpenCode model and quota, works on the same files, and returns its final answer to you.",
+    "Use it to save Codex quota on mechanical edits, documentation, test runs, repository searches/summaries, or independent verification.",
+    "OpenCode starts with a fresh conversation context, so include all relevant paths, requirements, constraints and acceptance criteria in the prompt.",
+    "Only one delegated task runs at a time; wait for the result and verify the changes before finishing the user's task.",
+  ].join(" "),
+  inputSchema: {
+    type: "object",
+    properties: {
+      prompt: {
+        type: "string",
+        description: "Complete, self-contained instructions and context for the OpenCode agent.",
+      },
+    },
+    required: ["prompt"],
+    additionalProperties: false,
+  },
+  deferLoading: false,
 };
 
 export type CodexRuntimeStatus = {
@@ -638,6 +672,35 @@ export class CodexManager extends EventEmitter {
       return;
     }
 
+    if (method === "item/tool/call") {
+      const tool = str(params.tool) ?? "";
+      const delegate = this.opts.delegateToOpenCode;
+      if (tool !== "opencode_delegate" || !delegate) {
+        this.respond(server, rpcId, { success: false, errorMessage: `Unsupported dynamic tool: ${tool || "(unknown)"}` });
+        return;
+      }
+      const args = asObj(params.arguments) ?? {};
+      const prompt = str(args.prompt) ?? str(args.task) ?? str(args.message) ?? "";
+      if (!prompt.trim()) {
+        this.respond(server, rpcId, { success: false, errorMessage: "The prompt argument is required." });
+        return;
+      }
+      const callId = str(params.callId) ?? str(params.call_id) ?? String(rpcId);
+      const turnId = str(params.turnId) ?? str(params.turn_id);
+      this.log(`delegate start thread=${threadId} call=${callId} chars=${prompt.length}`);
+      void delegate({ projectName: server.projectName, threadId, callId, ...(turnId ? { turnId } : {}), prompt: prompt.trim() })
+        .then((text) => {
+          this.respond(server, rpcId, { success: true, contentItems: [{ type: "inputText", text }] });
+          this.log(`delegate ok thread=${threadId} call=${callId} chars=${text.length}`);
+        })
+        .catch((error: unknown) => {
+          const message = errorMessageOf(error);
+          this.log(`delegate failed thread=${threadId} call=${callId}: ${message}`);
+          this.respond(server, rpcId, { success: false, errorMessage: `OpenCode delegation failed: ${message}` });
+        });
+      return;
+    }
+
     if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
       const requestId = String(rpcId);
       const isCommand = method === "item/commandExecution/requestApproval";
@@ -1116,6 +1179,7 @@ export class CodexManager extends EventEmitter {
       cwd,
       ...(model ? { model } : {}),
       serviceName: "opencode_manager",
+      dynamicTools: [OPENCODE_DELEGATE_TOOL],
     }, 60_000);
     const thread = asObj(asObj(result)?.thread);
     const id = str(thread?.id);
@@ -2471,7 +2535,36 @@ export class CodexManager extends EventEmitter {
       return;
     }
 
-    if (type === "mcpToolCall" || type === "dynamicToolCall" || type === "webSearch" || type === "imageView") {
+    if (type === "dynamicToolCall") {
+      const status = str(item.status);
+      const toolState = mapItemToolState(status, liveStarted ? "running" : "completed");
+      const tool = str(item.tool) ?? str(item.name) ?? "tool";
+      const args = asObj(item.arguments);
+      const delegate = tool === "opencode_delegate";
+      const input = delegate
+        ? promptSummary(str(args?.prompt) ?? str(args?.task) ?? str(args?.message))
+        : short(item.arguments);
+      const outputText = contentTexts(item.contentItems);
+      const output = outputText ? short(outputText, 4000) : short(item.result ?? item.output ?? item.content);
+      toolMessage([{
+        id: `${id}:tool`,
+        messageId: id,
+        sessionId: state.threadId,
+        kind: "tool",
+        toolName: delegate ? "opencode" : tool,
+        toolState,
+        status: status ?? undefined,
+        ...(input ? { input } : {}),
+        ...(output ? { output } : {}),
+        ...(toolState === "error" ? { error: str(item.error) ?? status ?? `${tool} failed` } : {}),
+        metadata: { type: "dynamicToolCall", itemId: id, tool },
+        createdAt,
+        updatedAt: completedAt ?? this.now(),
+      }]);
+      return;
+    }
+
+    if (type === "mcpToolCall" || type === "webSearch" || type === "imageView") {
       const status = str(item.status);
       const toolState = mapItemToolState(status, "completed");
       const toolName = type === "mcpToolCall"

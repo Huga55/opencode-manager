@@ -2431,6 +2431,10 @@ export class ChatV2Manager extends EventEmitter {
     return this.adapter.isSubagentSession(projectName, sessionId);
   }
 
+  sessionRootId(projectName: string, sessionId: string): string {
+    return this.adapter.sessionRootId(projectName, sessionId);
+  }
+
   /** Direct child session ids of a parent session (used by Stop to cancel active subagents too). */
   subagentSessionIds(projectName: string, sessionId: string, activeOnly = false): string[] {
     return this.adapter.subagentSessionIds(projectName, sessionId, activeOnly);

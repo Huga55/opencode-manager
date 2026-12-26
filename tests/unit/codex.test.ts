@@ -14,6 +14,7 @@ const readline = require("node:readline");
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let nextApprovalId = 9001;
 const pendingApproval = new Map();
+let pendingDelegation = null;
 let active = null;
 function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
 function notify(method, params) { send({ method, params }); }
@@ -36,6 +37,12 @@ function startTurn(prompt, threadId, turnId, turnRequestId) {
   notify("item/started", { threadId, turnId, item: { id: "item_agent_1", type: "agentMessage", text: "", startedAtMs: now } });
   notify("item/agentMessage/delta", { threadId, turnId, itemId: "item_agent_1", delta: "Hello " });
   notify("item/agentMessage/delta", { threadId, turnId, itemId: "item_agent_1", delta: "world" });
+  if (prompt.includes("delegate")) {
+    notify("item/started", { threadId, turnId, item: { id: "item_delegate_1", type: "dynamicToolCall", tool: "opencode_delegate", arguments: { prompt: "Do delegated work" }, status: "inProgress", startedAtMs: now } });
+    pendingDelegation = active;
+    send({ id: 7001, method: "item/tool/call", params: { threadId, turnId, callId: "item_delegate_1", tool: "opencode_delegate", arguments: { prompt: "Do delegated work" } } });
+    return;
+  }
   if (prompt.includes("earlydone")) {
     const at = now;
     notify("turn/started", { threadId: "thr_early_child", turn: { id: "early_child_turn", status: "inProgress", startedAt: at } });
@@ -143,6 +150,17 @@ rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
   if (msg.id !== undefined && msg.method === undefined) {
+    if (msg.id === 7001 && pendingDelegation) {
+      const turn = pendingDelegation;
+      pendingDelegation = null;
+      const now = Date.now();
+      const text = msg.result && msg.result.contentItems && msg.result.contentItems[0] && msg.result.contentItems[0].text || "";
+      notify("item/completed", { threadId: turn.threadId, turnId: turn.turnId, item: { id: "item_delegate_1", type: "dynamicToolCall", tool: "opencode_delegate", status: "completed", success: true, contentItems: [{ type: "inputText", text }], completedAtMs: now } });
+      notify("item/completed", { threadId: turn.threadId, turnId: turn.turnId, item: { id: "item_agent_1", type: "agentMessage", text: "Delegated: " + text, completedAtMs: now } });
+      notify("turn/completed", { threadId: turn.threadId, turn: { id: turn.turnId, status: "completed", startedAt: now - 1000, completedAt: now, durationMs: 1000 } });
+      active = null;
+      return;
+    }
     const turn = pendingApproval.get(msg.id);
     if (turn) {
       pendingApproval.delete(msg.id);
@@ -456,6 +474,47 @@ test("Codex reports the effective model and follows per-turn overrides and rerou
     snap = await manager.getSnapshot(PROJECT, cwd, "thr_test");
     assert.equal(snap.state.model?.id, "gpt-next-2", "a later per-turn model override is reflected in session state");
     assert.equal(snap.state.model?.variant, "low", "a per-turn effort override is reflected in session state");
+  } finally {
+    await manager.shutdown();
+    await fake.cleanup();
+  }
+});
+
+test("Codex dynamic tool delegates a task to OpenCode and returns its answer", async () => {
+  const fake = await createFakeCodex();
+  const log: string[] = [];
+  const requests: Array<{ projectName: string; threadId: string; prompt: string }> = [];
+  const manager = new CodexManager({
+    executable: fake.executable,
+    log: (line) => log.push(line),
+    delegateToOpenCode: async (request) => {
+      requests.push({ projectName: request.projectName, threadId: request.threadId, prompt: request.prompt });
+      return "OpenCode result 42";
+    },
+  });
+  try {
+    const cwd = process.cwd();
+    await manager.ensureThread(PROJECT, cwd, undefined, "Delegate", undefined);
+    const completed = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out; log=${log.join(" | ")}`)), 10_000);
+      manager.on("event", (event: ChatV2Event) => {
+        if (event.type === "session" && event.sessionId === "thr_test" && event.state.status === "completed") {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+    await manager.prompt(PROJECT, cwd, "thr_test", "please delegate");
+    await completed;
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]?.projectName, PROJECT);
+    assert.equal(requests[0]?.threadId, "thr_test");
+    assert.equal(requests[0]?.prompt, "Do delegated work");
+    const snap = await manager.getSnapshot(PROJECT, cwd, "thr_test");
+    const assistant = snap.messages.find((message) => message.id === "item_agent_1");
+    assert.equal(assistant?.parts.find((part) => part.kind === "text")?.text, "Delegated: OpenCode result 42");
+    const tool = snap.messages.find((message) => message.id === "item_delegate_1");
+    assert.equal(tool?.parts[0]?.toolName, "opencode");
   } finally {
     await manager.shutdown();
     await fake.cleanup();

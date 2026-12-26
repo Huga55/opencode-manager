@@ -461,6 +461,10 @@ export class V2EventAdapter {
     return current;
   }
 
+  sessionRootId(projectName: string, sessionId: string): string {
+    return this.rootSessionId(projectName, sessionId);
+  }
+
   private sortedTaskRecords(ledger: SessionUsageLedger): TaskRecord[] {
     return ledger.taskOrder
       .map((id) => ledger.tasks.get(id))

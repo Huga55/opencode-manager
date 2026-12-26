@@ -4,7 +4,7 @@ import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { ChatV2Manager, DEFAULT_HISTORY_INITIAL_PAGE_SIZE, DEFAULT_HISTORY_OLDER_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE, MIN_HISTORY_PAGE_SIZE, isMissingSessionMessage, isV2SessionMissingError, type V2Event, type V2RuntimeStatus } from "./chatv2";
-import { CodexManager } from "./codex";
+import { CodexManager, type CodexDelegationRequest } from "./codex";
 import type { AgentBackend, ChatV2Delivery, ChatV2SessionUsage, ChatV2TaskUsage } from "../src/types";
 import { type ChatV2SessionState, type ChatV2Snapshot } from "../src/types";
 import { DesktopSyncServer, type SyncBackgroundJob, type SyncCommand, type SyncContextUsage, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus, type SyncSubagent } from "./sync";
@@ -202,6 +202,9 @@ export class OpenCodeHost extends EventEmitter {
   private codexLocalIds = new Map<string, V2Target>();
   private v2ForwardQueue: Promise<void> = Promise.resolve();
   private codexForwardQueue: Promise<void> = Promise.resolve();
+  /** Internal OpenCode sessions created only for Codex dynamic-tool delegation; hidden from UI/sync. */
+  private delegatedOpenCodeSessions = new Set<string>();
+  private delegationChain: Promise<void> = Promise.resolve();
   /** One writing agent per project+backend; prevents Codex and OpenCode editing simultaneously. */
   private projectRunLocks = new Map<string, { backend: AgentBackend; sessions: Set<string> }>();
   private v2PartRouter = new V2PartRouter();
@@ -777,6 +780,7 @@ export class OpenCodeHost extends EventEmitter {
         cacheDir: this.cacheDir,
         log: (message) => this.logLine(message),
         executable: this.codexPath,
+        delegateToOpenCode: (request) => this.delegateToOpenCode(request),
       });
       this.codex.on("runtime", (status: { projectName: string; mode: "local"; state: string; startedAt?: number }) => {
         this.emit("runtime", status);
@@ -842,6 +846,7 @@ export class OpenCodeHost extends EventEmitter {
       this.chatV2.on("event", (event: V2Event) => {
         this.v2ForwardQueue = this.v2ForwardQueue
           .then(async () => {
+            if (this.isDelegatedOpenCodeEvent(event.projectName, event.sessionId)) return;
             const target = await this.resolveLocalSession(event.projectName, event.sessionId);
             const subagent = !target && Boolean(this.chatV2?.isSubagentSession(event.projectName, event.sessionId));
             let mapped: V2Event = target ? this.mapV2EventToLocalIds(event, target) : (subagent ? { ...event, subagent: true } : event);
@@ -1576,6 +1581,102 @@ export class OpenCodeHost extends EventEmitter {
       return;
     }
     await this.getChatV2().restartServer(projectName, cwd, sandbox ? sandboxExecutable(state) : null);
+  }
+
+  private isDelegatedOpenCodeEvent(projectName: string, sessionId: string): boolean {
+    if (!this.delegatedOpenCodeSessions.size) return false;
+    if (this.delegatedOpenCodeSessions.has(sessionId)) return true;
+    const rootId = this.chatV2?.sessionRootId(projectName, sessionId);
+    return Boolean(rootId && this.delegatedOpenCodeSessions.has(rootId));
+  }
+
+  /**
+   * Execute a Codex dynamic-tool request through a hidden OpenCode child session. The delegated
+   * session is not added to the sidebar/sync, works on the same project, and uses the project's
+   * OpenCode model/credentials. Requests are serialized so parallel Codex tool calls cannot edit
+   * the same project simultaneously.
+   */
+  private delegateToOpenCode(request: CodexDelegationRequest): Promise<string> {
+    const run = async (): Promise<string> => {
+      const state = await this.loadState();
+      const project = state.projects.find((item) => item.name === request.projectName);
+      if (!project) throw new Error("Project not found.");
+      if (!state.workspacePath) throw new Error("Choose a projects folder first.");
+      const cwd = projectPath(state.workspacePath, project.name);
+      const sbx = state.sandbox ? sandboxExecutable(state) : null;
+      const mgr = this.getChatV2();
+      const ensured = await mgr.ensureSession(project.name, cwd, sbx, undefined, "Codex delegation", project.model);
+      const sessionId = ensured.id;
+      this.delegatedOpenCodeSessions.add(sessionId);
+      let listener: ((event: V2Event) => void) | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        this.logLine(`[codex] delegate opencode start project=${project.name} thread=${request.threadId} call=${request.callId} chars=${request.prompt.length}`);
+        let resolveDone: (() => void) | undefined;
+        let rejectDone: ((error: Error) => void) | undefined;
+        const completion = new Promise<void>((resolve, reject) => {
+          resolveDone = resolve;
+          rejectDone = reject;
+        });
+        // Attach a handler immediately so an early rejection (e.g. a question event) cannot
+        // surface as an unhandled rejection while prompt() is still in flight.
+        void completion.catch(() => undefined);
+        listener = (event: V2Event) => {
+          if (event.projectName !== project.name) return;
+          const delegatedEvent = event.sessionId === sessionId || this.isDelegatedOpenCodeEvent(event.projectName, event.sessionId);
+          if (event.type === "permission" && delegatedEvent) {
+            void mgr.replyPermission(project.name, cwd, sbx, event.sessionId, event.request.id, "always").catch((error: unknown) => {
+              this.logLine(`[codex] delegate permission auto-reply failed: ${error instanceof Error ? error.message : String(error)}`);
+            });
+            return;
+          }
+          if (event.type === "question" && delegatedEvent) {
+            rejectDone?.(new Error("OpenCode asked for user input during a delegated task."));
+            return;
+          }
+          if (event.type !== "session" || event.sessionId !== sessionId) return;
+          const sessionState = event.state;
+          const runningSubagent = Boolean(sessionState.subagents?.some((item) => item.status === "running" || item.status === "waiting"));
+          const runningJob = Boolean(sessionState.backgroundJobs?.some((item) => item.status === "running"));
+          const terminal = sessionState.status === "completed" || sessionState.status === "failed" || sessionState.status === "cancelled";
+          if (!terminal || runningSubagent || runningJob) return;
+          if (sessionState.status === "completed") resolveDone?.();
+          else rejectDone?.(new Error(sessionState.error || `OpenCode session ${sessionState.status}`));
+        };
+        mgr.on("event", listener);
+        timer = setTimeout(() => rejectDone?.(new Error("OpenCode delegation timed out after 15 minutes.")), 15 * 60 * 1000);
+        timer.unref?.();
+        await mgr.prompt(project.name, cwd, sbx, sessionId, request.prompt, undefined, project.model);
+        await completion;
+        const snap = await mgr.getSnapshot(project.name, cwd, sbx, sessionId);
+        const assistant = [...snap.messages].reverse().find((message) =>
+          message.role === "assistant" && message.parts.some((part) => part.kind === "text" && part.text?.trim()));
+        const text = assistant?.parts
+          .filter((part) => part.kind === "text")
+          .map((part) => part.text ?? "")
+          .join("\n\n")
+          .trim() ?? "";
+        if (!text) throw new Error("OpenCode finished without a text response.");
+        const result = text.length > 16_000 ? `${text.slice(0, 16_000)}\n…(truncated; ask for a narrower summary if needed)` : text;
+        this.logLine(`[codex] delegate opencode done project=${project.name} call=${request.callId} chars=${result.length}`);
+        return result;
+      } catch (error) {
+        await mgr.interrupt(project.name, cwd, sbx, sessionId).catch((interruptError: unknown) => {
+          this.logLine(`[codex] delegate interrupt failed: ${interruptError instanceof Error ? interruptError.message : String(interruptError)}`);
+        });
+        throw error;
+      } finally {
+        if (listener) mgr.off("event", listener);
+        if (timer) clearTimeout(timer);
+        await mgr.deleteSession(project.name, cwd, sbx, sessionId).catch((error: unknown) => {
+          this.logLine(`[codex] delegate cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
+        this.delegatedOpenCodeSessions.delete(sessionId);
+      }
+    };
+    const result = this.delegationChain.then(run, run);
+    this.delegationChain = result.then(() => undefined, () => undefined);
+    return result;
   }
 
   async promptV2(projectName: string, sessionId: string, prompt: string, sandbox: boolean, enforceIdle = false, delivery?: ChatV2Delivery): Promise<{ opencodeSessionId: string; userMessageId: string }> {
