@@ -7,6 +7,7 @@ import {
   formatMessageTime,
   type ChatV2Action,
   type ChatV2Activity,
+  type ChatV2Delegation,
   type ChatV2FeedMessage,
 } from "./chatV2Feed";
 import { translate, type Language } from "./i18n";
@@ -299,10 +300,67 @@ export function V2SubagentCard({ subagent, snapshot, language, renderMarkdown = 
               onToggle={toggleActivity}
               language={language}
             />
+          ) : item.kind === "delegation" ? (
+            <V2DelegationCard key={item.key} item={item} language={language} />
           ) : (
             <V2FeedMessage key={item.key} item={item} language={language} renderMarkdown={renderMarkdown} onOpenMedia={onOpenMedia} />
           )
         ))}
+      </div>
+    </details>
+  );
+}
+
+/** Visible subagent-like card for a task Codex delegated to OpenCode. */
+export function V2DelegationCard({ item, language }: {
+  item: ChatV2Delegation;
+  language: Language;
+}) {
+  const { part } = item;
+  const status: ChatV2Subagent["status"] = part.toolState === "error"
+    ? "failed"
+    : part.toolState === "running"
+      ? "running"
+      : part.toolState === "pending"
+        ? "waiting"
+        : "completed";
+  const running = status === "running" || status === "waiting";
+  const [expanded, setExpanded] = useState(running);
+  useEffect(() => { if (running) setExpanded(true); }, [running]);
+  const prompt = typeof part.metadata?.prompt === "string" ? part.metadata.prompt : (part.input ?? "");
+  const summary = part.input ?? prompt.split(/\r?\n/).find((line) => line.trim()) ?? "";
+  const time = formatMessageTime(language, part.createdAt);
+  return (
+    <details
+      className={`v2-subagent v2-delegation ${status}`}
+      open={running || expanded}
+      onToggle={(event) => { if (!running) setExpanded(event.currentTarget.open); }}
+    >
+      <summary className="v2-subagent-summary">
+        {running && <LoaderCircle className="spin" size={12} />}
+        <span className="v2-subagent-title">OpenCode</span>
+        <span className="v2-subagent-agent">{translate(language, "delegationBadge")}</span>
+        <span className={`v2-subagent-status ${status}`}>{subagentStatusLabel(language, status)}</span>
+        {summary && <span className="v2-subagent-last" title={summary}>{summary}</span>}
+        {time && <span className="v2-subagent-time">{time}</span>}
+      </summary>
+      <div className="v2-subagent-body v2-delegation-body">
+        {prompt && (
+          <section className="v2-delegation-section">
+            <div className="v2-delegation-label">{translate(language, "delegationPrompt")}</div>
+            <pre>{prompt}</pre>
+          </section>
+        )}
+        {part.output && (
+          <section className="v2-delegation-section">
+            <div className="v2-delegation-label">{translate(language, "delegationResult")}</div>
+            <pre>{part.output}</pre>
+          </section>
+        )}
+        {!part.output && running && (
+          <div className="v2-subagent-empty">{translate(language, "delegationWaiting")}</div>
+        )}
+        {part.error && <div className="v2-tool-error"><pre>{part.error}</pre></div>}
       </div>
     </details>
   );

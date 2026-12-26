@@ -2591,11 +2591,19 @@ export class CodexManager extends EventEmitter {
       const tool = str(item.tool) ?? str(item.name) ?? "tool";
       const args = asObj(item.arguments);
       const delegate = tool === "opencode_delegate";
+      const existingPart = state.messages.get(id)?.parts.find((part) => part.id === `${id}:tool`);
+      const existingPrompt = str(existingPart?.metadata?.prompt);
+      const rawPrompt = delegate
+        ? (str(args?.prompt) ?? str(args?.task) ?? str(args?.message) ?? existingPrompt ?? existingPart?.input ?? "")
+        : "";
       const input = delegate
-        ? promptSummary(str(args?.prompt) ?? str(args?.task) ?? str(args?.message))
-        : short(item.arguments);
+        ? (promptSummary(rawPrompt) ?? existingPart?.input)
+        : (short(item.arguments) ?? existingPart?.input);
       const outputText = contentTexts(item.contentItems);
-      const output = outputText ? short(outputText, 4000) : short(item.result ?? item.output ?? item.content);
+      const output = outputText
+        ? short(outputText, delegate ? 12_000 : 4000)
+        : short(item.result ?? item.output ?? item.content) ?? existingPart?.output;
+      const metadata = asObj(existingPart?.metadata) ?? {};
       toolMessage([{
         id: `${id}:tool`,
         messageId: id,
@@ -2607,7 +2615,13 @@ export class CodexManager extends EventEmitter {
         ...(input ? { input } : {}),
         ...(output ? { output } : {}),
         ...(toolState === "error" ? { error: str(item.error) ?? status ?? `${tool} failed` } : {}),
-        metadata: { type: "dynamicToolCall", itemId: id, tool },
+        metadata: {
+          ...metadata,
+          type: "dynamicToolCall",
+          itemId: id,
+          tool,
+          ...(delegate && rawPrompt ? { prompt: short(rawPrompt, 12_000) } : {}),
+        },
         createdAt,
         updatedAt: completedAt ?? this.now(),
       }]);

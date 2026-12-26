@@ -57,7 +57,7 @@ import { mergeSessionUpdatedAt, sortSessionsByActivity } from "./sessionOrder";
 import { directoryCacheEntriesForProject, directoryCacheEntry, directoryCacheKey } from "./directoryCache";
 import { findFileSearchMatches, stepFileSearchMatch } from "./fileSearch";
 import { sortFileEntries } from "./fileSort";
-import { V2ActivityBlock, V2BackgroundJobsCard, V2FeedMessage, V2SessionUsageBadge, V2SubagentList, V2TaskUsageSummary } from "./chatV2View";
+import { V2ActivityBlock, V2BackgroundJobsCard, V2DelegationCard, V2FeedMessage, V2SessionUsageBadge, V2SubagentList, V2TaskUsageSummary } from "./chatV2View";
 import type { MarkdownLocalMedia } from "./markdownParser";
 import { ModelPicker, ModelVariantPicker } from "./modelPicker";
 import {
@@ -4103,6 +4103,8 @@ export default function App() {
                             language={language}
                           />
                         </div>
+                      ) : item.kind === "delegation" ? (
+                        <V2DelegationCard key={item.key} item={item} language={language} />
                       ) : (
                         <V2FeedMessage
                           key={item.key}

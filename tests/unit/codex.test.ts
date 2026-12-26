@@ -525,6 +525,7 @@ test("Codex dynamic tool delegates a task to OpenCode and returns its answer", a
     assert.equal(assistant?.parts.find((part) => part.kind === "text")?.text, "Delegated: OpenCode result 42");
     const tool = snap.messages.find((message) => message.id === "item_delegate_1");
     assert.equal(tool?.parts[0]?.toolName, "opencode");
+    assert.equal(tool?.parts[0]?.metadata?.prompt, "Do delegated work");
   } finally {
     await manager.shutdown();
     await fake.cleanup();

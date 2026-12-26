@@ -52,7 +52,14 @@ export type ChatV2FeedMessage = {
   parts: ChatV2Part[];
 };
 
-export type ChatV2FeedItem = ChatV2FeedMessage | ChatV2Activity;
+/** A Codex -> OpenCode delegation stays visible as its own subagent-like card. */
+export type ChatV2Delegation = {
+  kind: "delegation";
+  key: string;
+  part: ChatV2Part;
+};
+
+export type ChatV2FeedItem = ChatV2FeedMessage | ChatV2Activity | ChatV2Delegation;
 
 export type ChatV2Section = {
   key: string;
@@ -62,6 +69,10 @@ export type ChatV2Section = {
 
 /** Parts that belong to technical activity rather than the readable answer. */
 const TECHNICAL_KINDS = new Set<ChatV2Part["kind"]>(["tool", "reasoning", "patch", "status"]);
+
+export function isOpenCodeDelegationPart(part: ChatV2Part): boolean {
+  return part.kind === "tool" && part.toolName === "opencode";
+}
 
 const TOOL_CATEGORIES: Record<string, keyof ActivityCounts> = {
   bash: "commands",
@@ -195,7 +206,11 @@ export function buildV2Feed(messages: ChatV2Message[]): ChatV2FeedItem[] {
     };
 
     for (const part of parts) {
-      if (TECHNICAL_KINDS.has(part.kind)) {
+      if (isOpenCodeDelegationPart(part)) {
+        flushVisible();
+        flushGroup();
+        items.push({ kind: "delegation", key: `delegation:${part.id}`, part });
+      } else if (TECHNICAL_KINDS.has(part.kind)) {
         flushVisible();
         if (!group.length) groupFallback = message.createdAt;
         group.push(part);
@@ -308,7 +323,9 @@ export function formatDayLabel(language: Language, timestamp: number, now = Date
 }
 
 function itemTimestamp(item: ChatV2FeedItem): number | undefined {
-  return item.kind === "activity" ? item.startedAt : item.message.createdAt;
+  if (item.kind === "activity") return item.startedAt;
+  if (item.kind === "delegation") return item.part.createdAt;
+  return item.message.createdAt;
 }
 
 /**

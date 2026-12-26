@@ -74,6 +74,28 @@ test("text before and after a technical run stays visible around the group", () 
   if (last.kind === "message") assert.deepEqual(last.parts.map((item) => item.id), ["t2"]);
 });
 
+test("OpenCode delegations render as their own visible feed item, not inside activity", () => {
+  const items = buildV2Feed([
+    message("a1", "assistant", [
+      text("t1", "Delegating part of the work."),
+      tool("d1", "opencode", "running", {
+        input: "Fix the failing tests",
+        metadata: { type: "dynamicToolCall", tool: "opencode_delegate", prompt: "Fix the failing tests in detail" },
+      }),
+      tool("c1", "bash"),
+    ]),
+  ]);
+  assert.deepEqual(items.map((item) => item.kind), ["message", "delegation", "activity"]);
+  const delegation = items[1];
+  if (delegation.kind !== "delegation") return assert.fail("delegation expected");
+  assert.equal(delegation.part.id, "d1");
+  assert.equal(delegation.part.metadata?.prompt, "Fix the failing tests in detail");
+  const activity = items[2];
+  if (activity.kind !== "activity") return assert.fail("activity expected");
+  assert.equal(activity.parts.some((part) => part.id === "d1"), false);
+  assert.deepEqual(activity.parts.map((part) => part.id), ["c1"]);
+});
+
 test("a group with a single action has no duplicated nested summary", () => {
   const items = buildV2Feed([message("a1", "assistant", [tool("c1", "bash")])]);
   assert.equal(items[0].kind, "activity");
