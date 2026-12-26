@@ -1674,6 +1674,25 @@ export default function App() {
       [key]: [...(current[key] ?? []), { id: crypto.randomUUID(), title, text, createdAt: Date.now() }],
     }));
   };
+  const dismissCommandOutput = (key: string, id: string) => {
+    setCommandOutputs((current) => {
+      const entry = current[key];
+      if (!entry) return current;
+      const nextEntries = entry.filter((item) => item.id !== id);
+      const next = { ...current };
+      if (nextEntries.length) next[key] = nextEntries;
+      else delete next[key];
+      return next;
+    });
+  };
+  const clearCommandOutputs = (key: string) => {
+    setCommandOutputs((current) => {
+      if (!(key in current)) return current;
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+  };
 
   const sendPromptText = async (rawPrompt: string, delivery?: "steer" | "queue") => {
     const prompt = rawPrompt;
@@ -1690,6 +1709,7 @@ export default function App() {
     }
     setDraft("");
     setSlashMenuDismissed(false);
+    clearCommandOutputs(v2Key);
     setError("");
     setV2Error("");
     jumpChatToBottom();
@@ -3826,16 +3846,32 @@ export default function App() {
                     onOpenMedia={openLocalMediaLink}
                   />
                 ) : null}
-                {(commandOutputs[v2Key] ?? []).map((entry) => (
-                  <div key={entry.id} className="v2-command-output">
-                    <div className="v2-command-output-head">
-                      <Terminal size={12} />
-                      <span>{entry.title}</span>
-                      <time>{new Date(entry.createdAt).toLocaleTimeString(language === "ru" ? "ru-RU" : "en-US", { hour: "2-digit", minute: "2-digit" })}</time>
-                    </div>
-                    <pre>{entry.text}</pre>
+                {(commandOutputs[v2Key] ?? []).length > 0 && (
+                  <div className="v2-command-outputs">
+                    {commandOutputs[v2Key]!.length > 1 && (
+                      <button type="button" className="v2-command-outputs-clear" onClick={() => clearCommandOutputs(v2Key)}>
+                        {t("clearAllCommandOutputs")}
+                      </button>
+                    )}
+                    {commandOutputs[v2Key]!.map((entry) => (
+                      <div key={entry.id} className="v2-command-output">
+                        <div className="v2-command-output-head">
+                          <Terminal size={12} />
+                          <span>{entry.title}</span>
+                          <time>{new Date(entry.createdAt).toLocaleTimeString(language === "ru" ? "ru-RU" : "en-US", { hour: "2-digit", minute: "2-digit" })}</time>
+                          <button
+                            type="button"
+                            className="v2-command-output-close"
+                            title={t("clearCommandOutput")}
+                            aria-label={t("clearCommandOutput")}
+                            onClick={() => dismissCommandOutput(v2Key, entry.id)}
+                          ><X size={12} /></button>
+                        </div>
+                        <pre>{entry.text}</pre>
+                      </div>
+                    ))}
                   </div>
-                ))}
+                )}
                 {sendingBubble && (
                   <article className="message user v2-message pending">
                     <div className="message-avatar">Y</div>

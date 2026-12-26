@@ -918,3 +918,10 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .sidebar-resizing, .sidebar-resizing * { cursor: row-resize !important; user-select: none !important; }
 .project-sidebar .project-list[style] { flex: 0 0 auto; min-height: 68px; }
 .project-sidebar .session-list { flex: 1 1 auto; min-height: 72px; max-height: none; }
+
+/* Local slash-command output can be dismissed and never accumulates after the next prompt. */
+.v2-command-outputs { display: flex; flex-direction: column; gap: 6px; }
+.v2-command-outputs-clear { align-self: flex-end; padding: 2px 7px; border: 1px solid #303944; border-radius: 5px; color: var(--meta); background: #12171d; font-size: 10px; cursor: pointer; }
+.v2-command-outputs-clear:hover { color: #e7ebdd; border-color: #4c5b6b; }
+.v2-command-output-head .v2-command-output-close { display: grid; place-items: center; width: 19px; height: 19px; padding: 0; border: 0; border-radius: 4px; color: var(--meta); background: transparent; cursor: pointer; }
+.v2-command-output-head .v2-command-output-close:hover { color: #f0a29b; background: #30201f; }
