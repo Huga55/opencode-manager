@@ -2383,29 +2383,26 @@ export class CodexManager extends EventEmitter {
         createdAt,
         completedAt,
       });
+      // Subagent spawn/send/wait/close cards are coordination noise in the parent transcript:
+      // their work and status live in the subagent card. Only surface a failed call that never
+      // produced a child, so real spawn errors are still visible.
       const toolState = mapItemToolState(str(item.status), liveStarted ? "running" : "completed");
-      const label = collabToolTitle(str(item.tool));
-      const targets = childIds
-        .map((childId) => {
-          const child = this.threads.get(this.threadKey(state.projectName, childId));
-          return child?.subagentAgent ?? child?.title ?? childId.slice(0, 8);
-        })
-        .filter(Boolean);
-      const input = targets.length ? `${label}: ${targets.join(", ")}` : label;
-      toolMessage([{
-        id: `${id}:tool`,
-        messageId: id,
-        sessionId: state.threadId,
-        kind: "tool",
-        toolName: "subagent",
-        toolState,
-        status: str(item.status) ?? (liveStarted ? "inProgress" : "completed"),
-        input,
-        ...(toolState === "error" ? { error: str(item.error) ?? `${label} failed` } : {}),
-        metadata: { type: "collabToolCall", itemId: id, tool: str(item.tool), receiverThreadIds: childIds },
-        createdAt,
-        updatedAt: completedAt ?? this.now(),
-      }]);
+      if (toolState === "error" && childIds.length === 0 && !opts.history) {
+        const label = collabToolTitle(str(item.tool));
+        toolMessage([{
+          id: `${id}:tool`,
+          messageId: id,
+          sessionId: state.threadId,
+          kind: "tool",
+          toolName: "subagent",
+          toolState,
+          status: str(item.status) ?? "failed",
+          error: str(item.error) ?? `${label} failed`,
+          metadata: { type: "collabToolCall", itemId: id, tool: str(item.tool) },
+          createdAt,
+          updatedAt: completedAt ?? this.now(),
+        }]);
+      }
       return;
     }
 

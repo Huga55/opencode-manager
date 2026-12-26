@@ -62,6 +62,7 @@ function startTurn(prompt, threadId, turnId, turnRequestId) {
     // Current app-server: child events can arrive before any parent-side collab item or
     // thread/started; collab items use receiverThreadIds/agentsStates rather than newThreadId.
     notify("turn/started", { threadId: "thr_fanout_child", turn: { id: "fanout_child_turn", status: "inProgress", startedAt: childStart } });
+    notify("item/started", { threadId: "thr_fanout_child", turnId: "fanout_child_turn", item: { id: "fanout_child_user", type: "userMessage", content: [{ type: "text", text: "Child instruction should stay in subagent" }], startedAtMs: childStart } });
     notify("item/started", { threadId: "thr_fanout_child", turnId: "fanout_child_turn", item: { id: "fanout_child_msg", type: "agentMessage", text: "Working", startedAtMs: childStart } });
     notify("item/started", { threadId, turnId, item: { id: "item_commentary_1", type: "agentMessage", text: "", phase: "commentary", startedAtMs: now } });
     notify("item/agentMessage/delta", { threadId, turnId, itemId: "item_commentary_1", delta: "Delegating to workers" });
@@ -326,9 +327,12 @@ test("Codex fanout subagents use receiverThreadIds/agentsStates and keep comment
     assert.equal(commentary?.parts[0]?.kind, "status", "commentary agent messages collapse into technical activity");
     const serialized = JSON.stringify(snap.messages);
     assert.equal(serialized.includes("Secret long instructions for the worker"), false, "raw subagent prompts are not poured into chat parts");
+    assert.equal(serialized.includes("Child instruction should stay in subagent"), false, "child user instructions stay in the subagent transcript");
+    assert.equal(snap.messages.some((message) => message.parts.some((part) => part.toolName === "subagent")), false, "collab coordination cards are hidden from the parent chat");
 
     const child = manager.cachedSession(PROJECT, "thr_fanout_child");
     assert.equal(child?.messages.some((message) => message.parts.some((part) => part.text === "Working done")), true);
+    assert.equal(child?.messages.some((message) => message.parts.some((part) => part.text === "Child instruction should stay in subagent")), true);
     assert.equal(manager.isSubagentThread(PROJECT, "thr_fanout_child"), true);
   } finally {
     await manager.shutdown();
