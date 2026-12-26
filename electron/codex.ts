@@ -2241,7 +2241,43 @@ export class CodexManager extends EventEmitter {
 
   private handleItemDelta(server: CodexServer, threadId: string, method: string, itemId: string, delta: string, params: Json): void {
     const state = this.stateForThreadEvent(server, threadId);
-    const reasoning = method.toLowerCase().includes("reasoning");
+    const lowerMethod = method.toLowerCase();
+    // Command stdout/stderr streams belong in the shell tool card — never as an assistant text
+    // bubble. Unknown item deltas are likewise ignored rather than rendered as chat messages.
+    if (lowerMethod === "item/commandexecution/outputdelta") {
+      const message = state.messages.get(itemId);
+      const existingPart = message?.parts.find((part) => part.id === `${itemId}:tool`);
+      if (!message || !existingPart) return;
+      const combined = `${existingPart.output ?? ""}${delta}`;
+      const output = combined.length > 20_000 ? `${combined.slice(0, 20_000)}\n…(truncated)` : combined;
+      this.emitPart(state, message, { ...existingPart, output, updatedAt: this.now() });
+      return;
+    }
+    if (lowerMethod === "item/filechange/outputdelta") return;
+    if (lowerMethod === "item/plan/delta") {
+      const now = this.now();
+      let message = state.messages.get(itemId);
+      if (!message) {
+        message = { id: itemId, sessionId: threadId, role: "system", status: "streaming", createdAt: now, updatedAt: now, parts: [] };
+        this.emitMessage(state, message);
+      }
+      const partId = `${itemId}:status`;
+      const existingPart = message.parts.find((part) => part.id === partId);
+      this.emitPart(state, message, {
+        id: partId,
+        messageId: itemId,
+        sessionId: threadId,
+        kind: "status",
+        text: `${existingPart?.text ?? ""}${delta}`,
+        status: "running",
+        createdAt: existingPart?.createdAt ?? now,
+        updatedAt: now,
+      });
+      return;
+    }
+    const reasoning = lowerMethod.includes("reasoning");
+    const agentMessage = lowerMethod.includes("agentmessage");
+    if (!reasoning && !agentMessage) return;
     let message = state.messages.get(itemId);
     if (!message) {
       message = {

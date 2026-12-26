@@ -37,6 +37,16 @@ function startTurn(prompt, threadId, turnId, turnRequestId) {
   notify("item/started", { threadId, turnId, item: { id: "item_agent_1", type: "agentMessage", text: "", startedAtMs: now } });
   notify("item/agentMessage/delta", { threadId, turnId, itemId: "item_agent_1", delta: "Hello " });
   notify("item/agentMessage/delta", { threadId, turnId, itemId: "item_agent_1", delta: "world" });
+  if (prompt.includes("shellout")) {
+    notify("item/started", { threadId, turnId, item: { id: "item_cmd_1", type: "commandExecution", command: "printf garbage", cwd: process.cwd(), status: "inProgress", startedAtMs: now } });
+    notify("item/commandExecution/outputDelta", { threadId, turnId, itemId: "item_cmd_1", delta: "\\u001b[31mgarbage line 1\\u001b[0m\\n" });
+    notify("item/commandExecution/outputDelta", { threadId, turnId, itemId: "item_cmd_1", delta: "garbage line 2\\n" });
+    notify("item/completed", { threadId, turnId, item: { id: "item_cmd_1", type: "commandExecution", command: "printf garbage", cwd: process.cwd(), status: "completed", aggregatedOutput: "garbage line 1\\ngarbage line 2\\n", exitCode: 0, durationMs: 123, completedAtMs: now + 5 } });
+    notify("item/completed", { threadId, turnId, item: { id: "item_agent_1", type: "agentMessage", text: "Shell output checked", completedAtMs: now + 10 } });
+    notify("turn/completed", { threadId, turn: { id: turnId, status: "completed", startedAt: now - 1000, completedAt: now + 10, durationMs: 1010 } });
+    active = null;
+    return;
+  }
   if (prompt.includes("delegate")) {
     notify("item/started", { threadId, turnId, item: { id: "item_delegate_1", type: "dynamicToolCall", tool: "opencode_delegate", arguments: { prompt: "Do delegated work" }, status: "inProgress", startedAtMs: now } });
     pendingDelegation = active;
@@ -515,6 +525,38 @@ test("Codex dynamic tool delegates a task to OpenCode and returns its answer", a
     assert.equal(assistant?.parts.find((part) => part.kind === "text")?.text, "Delegated: OpenCode result 42");
     const tool = snap.messages.find((message) => message.id === "item_delegate_1");
     assert.equal(tool?.parts[0]?.toolName, "opencode");
+  } finally {
+    await manager.shutdown();
+    await fake.cleanup();
+  }
+});
+
+test("Codex command output deltas stay in the tool card instead of chat text", async () => {
+  const fake = await createFakeCodex();
+  const log: string[] = [];
+  const manager = new CodexManager({ executable: fake.executable, log: (line) => log.push(line) });
+  try {
+    const cwd = process.cwd();
+    await manager.ensureThread(PROJECT, cwd, undefined, "Shell output", undefined);
+    const completed = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out; log=${log.join(" | ")}`)), 10_000);
+      manager.on("event", (event: ChatV2Event) => {
+        if (event.type === "session" && event.sessionId === "thr_test" && event.state.status === "completed") {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+    await manager.prompt(PROJECT, cwd, "thr_test", "shellout");
+    await completed;
+    const snap = await manager.getSnapshot(PROJECT, cwd, "thr_test");
+    const commandMessage = snap.messages.find((message) => message.id === "item_cmd_1");
+    assert.equal(commandMessage?.parts.some((part) => part.kind === "text"), false);
+    assert.equal(commandMessage?.parts.find((part) => part.kind === "tool")?.output, "garbage line 1\ngarbage line 2\n");
+    const leaked = snap.messages.some((message) => message.parts.some((part) => part.kind === "text" && part.text?.includes("garbage")));
+    assert.equal(leaked, false);
+    const assistant = snap.messages.find((message) => message.id === "item_agent_1");
+    assert.equal(assistant?.parts.find((part) => part.kind === "text")?.text, "Shell output checked");
   } finally {
     await manager.shutdown();
     await fake.cleanup();
