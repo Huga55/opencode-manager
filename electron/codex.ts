@@ -1474,6 +1474,13 @@ export class CodexManager extends EventEmitter {
     // before its turn/start response arrives, and the baseline must exist first.
     const task = this.createTask(state, { id: localEchoId, prompt: prompt.slice(0, 500), startedAt: createdAt, activate: true });
     state.pendingTurnTaskId = task.id;
+    // Surface work immediately: the app-server can take several seconds to answer turn/start.
+    const previousStatus = state.status;
+    const previousError = state.error;
+    state.status = "running";
+    state.error = undefined;
+    state.updatedAt = createdAt;
+    this.emitSession(state, createdAt);
     const turnResult = await this.request(server, "turn/start", {
       threadId,
       input: [{ type: "text", text: prompt }],
@@ -1483,6 +1490,8 @@ export class CodexManager extends EventEmitter {
     }, 60_000).catch((error) => {
       state.pendingLocalEcho = undefined;
       state.pendingTurnTaskId = undefined;
+      state.status = previousStatus;
+      state.error = previousError;
       if (state.messages.delete(localEchoId)) {
         this.emit("event", { type: "message-remove", projectName, sessionId: threadId, messageId: localEchoId });
       }
@@ -1491,6 +1500,7 @@ export class CodexManager extends EventEmitter {
         state.ledger.taskOrder = state.ledger.taskOrder.filter((id) => id !== localEchoId);
         if (state.ledger.currentTaskId === localEchoId) state.ledger.currentTaskId = undefined;
       }
+      this.emitSession(state, this.now());
       throw error;
     });
     const turn = asObj(asObj(turnResult)?.turn) ?? asObj(turnResult);

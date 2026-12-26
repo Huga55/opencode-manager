@@ -4071,6 +4071,7 @@ export default function App() {
                   <span>↳</span> {t("promptSuggestion")}
                 </div>
                 {v2Loading && <p className="v2-status-line"><LoaderCircle className="spin" size={13} /> {sessionLoadingLabel}</p>}
+                {v2Busy && <p className="v2-status-line"><LoaderCircle className="spin" size={13} /> {t("sessionTabWorking")}…</p>}
                 {v2Error && <p className="v2-error-line">{v2Error}</p>}
               </div>
             ) : (
@@ -4413,6 +4414,11 @@ export default function App() {
                 {hasRunningSubagents && !["running", "starting", "waiting", "needs-input", "stale"].includes(v2SessionState?.status ?? "") && (
                   <div className="v2-session-status running">
                     <LoaderCircle className="spin" size={12} /> {language === "ru" ? "Фоновые субагенты работают" : "Background subagents are working"}
+                  </div>
+                )}
+                {v2Busy && !["running", "starting", "waiting", "needs-input", "stale"].includes(v2SessionState?.status ?? "") && (
+                  <div className="v2-session-status running">
+                    <LoaderCircle className="spin" size={12} /> {t("sessionTabWorking")}…
                   </div>
                 )}
                 {v2SessionState?.status && ["running", "starting", "waiting", "needs-input", "stale"].includes(v2SessionState.status) && (
