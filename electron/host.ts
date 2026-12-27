@@ -69,6 +69,8 @@ export type StoredProject = {
   codexServiceTier?: string;
   /** Codex reasoning summary style (empty = model default). */
   codexSummary?: string;
+  /** Windows sandbox override for Codex (`mxc`, `elevated`, `unelevated`, `none`; empty = auto). */
+  codexSandbox?: string;
   /** Favorite projects are shown at the top of the sidebar list. */
   favorite?: boolean;
   sessions: StoredSession[];
@@ -560,6 +562,20 @@ export class OpenCodeHost extends EventEmitter {
     if (normalized) project.codexSummary = normalized;
     else delete project.codexSummary;
     await this.saveState(state);
+  }
+
+  async setProjectCodexSandbox(projectName: string, sandbox: string): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project) throw new Error("Project not found.");
+    const normalized = sandbox.trim().toLowerCase();
+    if (normalized && !["mxc", "elevated", "unelevated", "none"].includes(normalized)) {
+      throw new Error("Unknown Codex Windows sandbox mode.");
+    }
+    if (normalized) project.codexSandbox = normalized;
+    else delete project.codexSandbox;
+    await this.saveState(state);
+    this.codex?.setProjectSandboxMode(projectName, normalized);
   }
 
   private normalizeSessionGroup(value: string): string {
@@ -1518,6 +1534,7 @@ export class OpenCodeHost extends EventEmitter {
     const state = await this.loadState();
     const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
     if (sessionBackend(session) === "codex") {
+      this.getCodex().setProjectSandboxMode(projectName, project.codexSandbox ?? "");
       const previousThreadId = session.codexThreadId;
       const ensured = await this.getCodex().ensureThread(projectName, cwd, previousThreadId, session.title !== "New session" ? session.title : undefined, project.codexModel);
       if (previousThreadId && previousThreadId !== ensured.id) this.codexLocalIds.delete(previousThreadId);
@@ -1581,6 +1598,7 @@ export class OpenCodeHost extends EventEmitter {
     const state = await this.loadState();
     const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
     const mgr = this.getCodex();
+    mgr.setProjectSandboxMode(projectName, project.codexSandbox ?? "");
     const previousThreadId = session.codexThreadId;
     let threadId = previousThreadId;
     let snap: ChatV2Snapshot;
@@ -2099,6 +2117,7 @@ export class OpenCodeHost extends EventEmitter {
       const state = await this.loadState();
       const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
       const mgr = this.getCodex();
+      mgr.setProjectSandboxMode(projectName, project.codexSandbox ?? "");
       if (enforceIdle && session.codexThreadId) {
         const cached = mgr.cachedSession(projectName, session.codexThreadId);
         if (cached && isRunningStatus(cached.state.status)) {

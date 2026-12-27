@@ -24,6 +24,13 @@ export type CodexSettingsLabels = {
   summaryConcise: string;
   summaryDetailed: string;
   summaryNone: string;
+  sandbox: string;
+  sandboxAuto: string;
+  sandboxMxc: string;
+  sandboxElevated: string;
+  sandboxUnelevated: string;
+  sandboxNone: string;
+  sandboxNoneHint: string;
 };
 
 export type CodexSettingsProps = {
@@ -34,9 +41,11 @@ export type CodexSettingsProps = {
   defaultEffort: string;
   serviceTier: string;
   summary: string;
+  sandboxMode: string;
   onEffortChange: (value: string) => void;
   onServiceTierChange: (value: string) => void;
   onSummaryChange: (value: string) => void;
+  onSandboxModeChange: (value: string) => void;
   labels: CodexSettingsLabels;
 };
 
@@ -59,9 +68,11 @@ export function CodexSettings({
   defaultEffort,
   serviceTier,
   summary,
+  sandboxMode,
   onEffortChange,
   onServiceTierChange,
   onSummaryChange,
+  onSandboxModeChange,
   labels,
 }: CodexSettingsProps) {
   const [open, setOpen] = useState(false);
@@ -213,6 +224,25 @@ export function CodexSettings({
                 <option key={value} value={value}>{summaryLabel(value, labels)}</option>
               ))}
             </select>
+          </div>
+
+          <div className="codex-settings-section">
+            <div className="codex-settings-section-title">{labels.sandbox}</div>
+            <select
+              className="codex-settings-select"
+              value={["mxc", "elevated", "unelevated", "none"].includes(sandboxMode) ? sandboxMode : ""}
+              aria-label={labels.sandbox}
+              onChange={(event) => onSandboxModeChange(event.target.value)}
+            >
+              <option value="">{labels.sandboxAuto}</option>
+              <option value="mxc">{labels.sandboxMxc}</option>
+              <option value="elevated">{labels.sandboxElevated}</option>
+              <option value="unelevated">{labels.sandboxUnelevated}</option>
+              <option value="none">{labels.sandboxNone}</option>
+            </select>
+            {sandboxMode === "none" && (
+              <p className="codex-settings-hint codex-settings-warning">{labels.sandboxNoneHint}</p>
+            )}
           </div>
         </div>
       )}

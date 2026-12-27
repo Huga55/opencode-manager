@@ -327,6 +327,7 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .codex-settings-chip:hover { color: var(--text); border-color: #52633b; background: #1f2419; }
 .codex-settings-chip.selected { color: var(--accent); border-color: #52633b; background: #1f2419; }
 .codex-settings-hint { margin: 0; color: var(--meta); font-family: var(--font-ui); font-size: var(--fs-xs); line-height: 1.5; }
+.codex-settings-warning { color: #e0c98a; }
 .codex-settings-select { width: 100%; padding: 6px 8px; border: 1px solid #2c3037; border-radius: 6px; outline: none; color: var(--text-soft); background: #101216; font-family: var(--font-ui); font-size: var(--fs-sm); }
 .codex-settings-select:focus { border-color: #59683f; }
 .codex-settings-select option { color: var(--text); background: #15181d; }

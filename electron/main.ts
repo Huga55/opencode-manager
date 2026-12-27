@@ -829,6 +829,9 @@ ipcMain.handle("project:set-codex-service-tier", async (_event, projectName: str
 ipcMain.handle("project:set-codex-summary", async (_event, projectName: string, summary: string) =>
   getHost().setProjectCodexSummary(projectName, summary));
 
+ipcMain.handle("project:set-codex-sandbox", async (_event, projectName: string, sandbox: string) =>
+  getHost().setProjectCodexSandbox(projectName, sandbox));
+
 ipcMain.handle("session:set-group", async (_event, projectName: string, sessionId: string, group: string) =>
   getHost().setSessionGroup(projectName, sessionId, group));
 

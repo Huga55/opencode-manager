@@ -29,6 +29,8 @@ export type Project = {
   codexServiceTier?: string;
   /** Codex reasoning summary style (empty = model default). */
   codexSummary?: string;
+  /** Windows sandbox mode override for Codex (`mxc`, `elevated`, `unelevated`, `none`; empty = auto). */
+  codexSandbox?: string;
   /** Favorite projects are shown at the top of the sidebar list. */
   favorite?: boolean;
   sessions: Session[];
@@ -411,6 +413,7 @@ export type OpenCodeBridge = {
   setProjectCodexEffort: (project: string, effort: string) => Promise<void>;
   setProjectCodexServiceTier: (project: string, tier: string) => Promise<void>;
   setProjectCodexSummary: (project: string, summary: string) => Promise<void>;
+  setProjectCodexSandbox: (project: string, sandbox: string) => Promise<void>;
   setSessionGroup: (project: string, sessionId: string, group: string) => Promise<void>;
   renameSessionGroup: (project: string, from: string, to: string) => Promise<void>;
   createFile: (project: string, name: string) => Promise<{ path: string; content: string }>;

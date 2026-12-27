@@ -179,6 +179,12 @@ test("per-project SBX keep-alive flag persists, clears, and migrates legacy sess
     await host.setProjectCodexSummary("demo", "");
     assert.equal((await host.loadState()).projects[0].codexSummary, undefined);
     await assert.rejects(() => host.setProjectCodexSummary("demo", "verbose"), /Unknown Codex reasoning summary/);
+
+    await host.setProjectCodexSandbox("demo", "none");
+    assert.equal((await host.loadState()).projects[0].codexSandbox, "none");
+    await host.setProjectCodexSandbox("demo", "");
+    assert.equal((await host.loadState()).projects[0].codexSandbox, undefined);
+    await assert.rejects(() => host.setProjectCodexSandbox("demo", "invalid"), /Unknown Codex Windows sandbox mode/);
   } finally {
     await host.shutdown();
     await rm(dir, { recursive: true, force: true });

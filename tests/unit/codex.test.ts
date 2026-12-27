@@ -214,6 +214,12 @@ rl.on("line", (line) => {
         return;
       }
     }
+    if (msg.params.threadId === "thr_sandbox_full_access") {
+      if (msg.params.sandbox !== "danger-full-access") {
+        send({ id: msg.id, error: { code: -32000, message: "error resuming thread: failed to load AGENTS.md instructions for environment 'local': fs sandbox helper failed with status exit code: 1: windows sandbox failed: helper_unknown_error: setup refresh had errors" } });
+        return;
+      }
+    }
     if (msg.params.threadId === "thr_sandbox_always_broken") {
       send({ id: msg.id, error: { code: -32000, message: "error resuming thread: failed to load AGENTS.md instructions for environment 'local': failed to prepare fs sandbox: failed to prepare Windows sandbox: windows unelevated restricted-token sandbox cannot enforce deny-read restrictions directly; refusing to run unsandboxed" } });
       return;
@@ -751,6 +757,43 @@ test("host recreates a Codex thread that disappears before turn/start and retrie
     assert.equal(session?.codexThreadId, "thr_test");
     const snapshot = await host.getV2Snapshot(PROJECT, "s1", false);
     assert.equal(snapshot.messages.some((message) => message.role === "assistant"), true);
+  } finally {
+    await host.shutdown();
+    await fake.cleanup();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("host honors an explicit no-sandbox Codex project setting to bypass a broken sandbox", async () => {
+  const fake = await createFakeCodex();
+  const dir = await mkdtemp(path.join(tmpdir(), "codex-host-full-access-"));
+  const workspace = path.join(dir, "workspace");
+  await mkdir(path.join(workspace, PROJECT), { recursive: true });
+  const host = new OpenCodeHost({ userDataPath: path.join(dir, "user-data"), codexPath: fake.executable, log: () => undefined });
+  try {
+    await host.saveState({
+      workspacePath: workspace,
+      projects: [{
+        name: PROJECT,
+        model: "opencode/big-pickle",
+        backend: "codex",
+        codexSandbox: "none",
+        activeSessionId: "s1",
+        sessions: [{ id: "s1", backend: "codex", codexThreadId: "thr_sandbox_full_access", title: "Full access thread", updatedAt: 1, messages: [] }],
+      }],
+      workspaceProjects: {},
+      sandbox: false,
+      sandboxPath: "",
+      syncEnabled: false,
+    });
+    let completed = false;
+    host.on("v2-event", (event: ChatV2Event) => {
+      if (event.type === "session" && event.sessionId === "s1" && event.state.status === "completed") completed = true;
+    });
+    await host.promptV2(PROJECT, "s1", "hello without codex sandbox", false);
+    for (let attempt = 0; attempt < 100 && !completed; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(completed, true);
+    assert.equal((await host.loadState()).projects[0]?.sessions[0]?.codexThreadId, "thr_sandbox_full_access");
   } finally {
     await host.shutdown();
     await fake.cleanup();

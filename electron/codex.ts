@@ -386,6 +386,8 @@ export class CodexManager extends EventEmitter {
   private pendingRequests = new Map<string, PendingRequest>();
   /** Projects whose default Windows sandbox failed; stores the working mode (mxc / unelevated). */
   private windowsSandboxOverrides = new Map<string, string>();
+  /** Explicit per-project sandbox selection (`mxc`, `elevated`, `unelevated`, `none`; absent = auto). */
+  private projectSandboxModes = new Map<string, string>();
   private cache?: ChatV2Cache;
   private cacheTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private cachedUsagePromises = new Map<string, Promise<{ usage?: ChatV2SessionUsage; tasks?: ChatV2TaskUsage[] } | undefined>>();
@@ -522,6 +524,14 @@ export class CodexManager extends EventEmitter {
 
   setExecutable(executable?: string): void {
     this.executable = executable?.trim() || process.env.CODEX_PATH || "codex";
+  }
+
+  setProjectSandboxMode(projectName: string, mode: string): void {
+    const normalized = mode.trim().toLowerCase();
+    const previous = this.projectSandboxModes.get(projectName);
+    if (normalized && normalized !== "auto") this.projectSandboxModes.set(projectName, normalized);
+    else this.projectSandboxModes.delete(projectName);
+    if (previous !== normalized) this.windowsSandboxOverrides.delete(projectName);
   }
 
   private async startServer(projectName: string, cwd: string): Promise<CodexServer> {
@@ -1251,17 +1261,22 @@ export class CodexManager extends EventEmitter {
     action: string,
     send: (sandboxMode: string | undefined) => Promise<T>,
   ): Promise<T> {
+    const explicit = this.projectSandboxModes.get(projectName);
     const preferred = this.windowsSandboxOverrides.get(projectName);
-    const candidates: Array<string | undefined> = preferred
-      ? [preferred, ...WINDOWS_SANDBOX_FALLBACKS.filter((mode) => mode !== preferred)]
-      : [undefined, ...WINDOWS_SANDBOX_FALLBACKS];
+    const candidates: Array<string | undefined> = explicit
+      ? [explicit]
+      : preferred
+        ? [preferred, ...WINDOWS_SANDBOX_FALLBACKS.filter((mode) => mode !== preferred)]
+        : [undefined, ...WINDOWS_SANDBOX_FALLBACKS];
     let lastError: unknown;
     for (let index = 0; index < candidates.length; index += 1) {
       const mode = candidates[index];
       try {
         const result = await send(mode);
-        if (mode) this.windowsSandboxOverrides.set(projectName, mode);
-        else this.windowsSandboxOverrides.delete(projectName);
+        if (!explicit) {
+          if (mode && mode !== "none") this.windowsSandboxOverrides.set(projectName, mode);
+          else this.windowsSandboxOverrides.delete(projectName);
+        }
         if (index > 0 && mode) this.log(`${action} succeeded with ${mode} Windows sandbox project=${projectName}`);
         return result;
       } catch (error) {
@@ -1275,24 +1290,37 @@ export class CodexManager extends EventEmitter {
     throw lastError instanceof Error ? lastError : new Error(String(lastError));
   }
 
+  private threadSandboxParams(sandboxMode: string | undefined): { config?: Record<string, unknown>; sandbox?: string } {
+    if (sandboxMode === "none") return { sandbox: "danger-full-access" };
+    return sandboxMode ? { config: { "windows.sandbox": sandboxMode } } : {};
+  }
+
   private async resumeThread(server: CodexServer, projectName: string, params: Record<string, unknown>): Promise<unknown> {
     const baseConfig = asObj(params.config) ?? {};
-    return this.withWindowsSandboxFallback(projectName, "thread/resume", (sandboxMode) => this.request(server, "thread/resume", {
-      ...params,
-      ...(sandboxMode ? { config: { ...baseConfig, "windows.sandbox": sandboxMode } } : {}),
-    }, 60_000));
+    return this.withWindowsSandboxFallback(projectName, "thread/resume", (sandboxMode) => {
+      const sandboxParams = this.threadSandboxParams(sandboxMode);
+      const config = sandboxParams.config ? { ...baseConfig, ...sandboxParams.config } : baseConfig;
+      return this.request(server, "thread/resume", {
+        ...params,
+        ...(Object.keys(config).length ? { config } : {}),
+        ...(sandboxParams.sandbox ? { sandbox: sandboxParams.sandbox } : {}),
+      }, 60_000);
+    });
   }
 
   /** Start a fresh Codex thread; used for new chats and for recovering a lost thread id. */
   private async startThread(projectName: string, cwd: string, title?: string, model?: string): Promise<{ id: string; title?: string }> {
     const server = await this.ensureServer(projectName, cwd);
-    const result = await this.withWindowsSandboxFallback(projectName, "thread/start", (sandboxMode) => this.request(server, "thread/start", {
-      cwd,
-      ...(model ? { model } : {}),
-      ...(sandboxMode ? { config: { "windows.sandbox": sandboxMode } } : {}),
-      serviceName: "opencode_manager",
-      dynamicTools: [OPENCODE_DELEGATE_TOOL],
-    }, 60_000));
+    const result = await this.withWindowsSandboxFallback(projectName, "thread/start", (sandboxMode) => {
+      const sandboxParams = this.threadSandboxParams(sandboxMode);
+      return this.request(server, "thread/start", {
+        cwd,
+        ...(model ? { model } : {}),
+        ...sandboxParams,
+        serviceName: "opencode_manager",
+        dynamicTools: [OPENCODE_DELEGATE_TOOL],
+      }, 60_000);
+    });
     const thread = asObj(asObj(result)?.thread);
     const id = str(thread?.id);
     if (!id) throw new Error("Codex did not return a thread id.");

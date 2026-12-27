@@ -42,6 +42,8 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("project:set-codex-service-tier", project, tier),
   setProjectCodexSummary: (project: string, summary: string) =>
     ipcRenderer.invoke("project:set-codex-summary", project, summary),
+  setProjectCodexSandbox: (project: string, sandbox: string) =>
+    ipcRenderer.invoke("project:set-codex-sandbox", project, sandbox),
   setSessionGroup: (project: string, sessionId: string, group: string) =>
     ipcRenderer.invoke("session:set-group", project, sessionId, group),
   renameSessionGroup: (project: string, from: string, to: string) =>

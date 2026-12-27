@@ -2588,6 +2588,23 @@ export default function App() {
     });
   };
 
+  const setCodexSandbox = async (sandboxMode: string) => {
+    if (!project) return;
+    await runAction(async () => {
+      await window.opencode.setProjectCodexSandbox(project.name, sandboxMode);
+      setState((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) => {
+          if (item.name !== project.name) return item;
+          const next = { ...item };
+          if (sandboxMode) next.codexSandbox = sandboxMode;
+          else delete next.codexSandbox;
+          return next;
+        }),
+      } : current);
+    });
+  };
+
   const switchBackend = async (backend: AgentBackend) => {
     if (!project || !session || backend === activeBackend || backendLocked) return;
     if (backend === "codex" && !environment?.codex) return;
@@ -4063,9 +4080,11 @@ export default function App() {
                   defaultEffort={codexDefaultEffort}
                   serviceTier={project.codexServiceTier ?? ""}
                   summary={project.codexSummary ?? ""}
+                  sandboxMode={project.codexSandbox ?? ""}
                   onEffortChange={(effort) => void setCodexEffort(effort)}
                   onServiceTierChange={(tier) => void setCodexServiceTier(tier)}
                   onSummaryChange={(summary) => void setCodexSummary(summary)}
+                  onSandboxModeChange={(mode) => void setCodexSandbox(mode)}
                   labels={{
                     button: t("codexSettings"),
                     title: t("codexSettingsTitle"),
@@ -4086,6 +4105,13 @@ export default function App() {
                     summaryConcise: t("codexSummaryConcise"),
                     summaryDetailed: t("codexSummaryDetailed"),
                     summaryNone: t("codexSummaryNone"),
+                    sandbox: t("codexSandbox"),
+                    sandboxAuto: t("codexSandboxAuto"),
+                    sandboxMxc: t("codexSandboxMxc"),
+                    sandboxElevated: t("codexSandboxElevated"),
+                    sandboxUnelevated: t("codexSandboxUnelevated"),
+                    sandboxNone: t("codexSandboxNone"),
+                    sandboxNoneHint: t("codexSandboxNoneHint"),
                   }}
                 />
               )}
