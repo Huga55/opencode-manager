@@ -4,6 +4,7 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { CodexManager, codexUsageBreakdown } from "../../electron/codex";
+import { ChatV2Cache } from "../../electron/chatv2-cache";
 import { OpenCodeHost } from "../../electron/host";
 import type { ChatV2Event } from "../../src/types";
 
@@ -194,6 +195,10 @@ rl.on("line", (line) => {
   if (msg.method === "thread/resume" || msg.method === "thread/read") {
     if (msg.params.threadId === "thr_missing") {
       send({ id: msg.id, error: { code: -32000, message: "thread not found: thr_missing" } });
+      return;
+    }
+    if (msg.params.threadId === "thr_sandbox_broken") {
+      send({ id: msg.id, error: { code: -32000, message: "error resuming thread: failed to load AGENTS.md instructions for environment 'local': fs sandbox helper failed with status exit code: 1: windows sandbox failed: helper_unknown_error: setup refresh had errors" } });
       return;
     }
     if (msg.params.threadId === "thr_stale_history") {
@@ -716,6 +721,57 @@ test("host recreates a Codex thread that disappears before turn/start and retrie
     assert.equal(session?.codexThreadId, "thr_test");
     const snapshot = await host.getV2Snapshot(PROJECT, "s1", false);
     assert.equal(snapshot.messages.some((message) => message.role === "assistant"), true);
+  } finally {
+    await host.shutdown();
+    await fake.cleanup();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("host opens cached Codex history when the Windows sandbox helper blocks resume", async () => {
+  const fake = await createFakeCodex();
+  const dir = await mkdtemp(path.join(tmpdir(), "codex-host-sandbox-"));
+  const workspace = path.join(dir, "workspace");
+  const userData = path.join(dir, "user-data");
+  await mkdir(path.join(workspace, PROJECT), { recursive: true });
+  const now = Date.now();
+  const cache = new ChatV2Cache(path.join(userData, "chatv2-cache"));
+  await cache.save({
+    projectName: PROJECT,
+    mode: "local",
+    sessionId: "thr_sandbox_broken",
+    sessionUpdatedAt: now,
+    title: "Cached thread",
+    messageCount: 1,
+    messages: [{
+      id: "cached_assistant",
+      sessionId: "thr_sandbox_broken",
+      role: "assistant",
+      status: "completed",
+      createdAt: now,
+      updatedAt: now,
+      parts: [{ id: "cached_assistant:text:0", messageId: "cached_assistant", sessionId: "thr_sandbox_broken", kind: "text", text: "Cached answer", createdAt: now }],
+    }],
+  });
+  const host = new OpenCodeHost({ userDataPath: userData, codexPath: fake.executable, log: () => undefined });
+  try {
+    await host.saveState({
+      workspacePath: workspace,
+      projects: [{
+        name: PROJECT,
+        model: "opencode/big-pickle",
+        backend: "codex",
+        activeSessionId: "s1",
+        sessions: [{ id: "s1", backend: "codex", codexThreadId: "thr_sandbox_broken", title: "Lost thread", updatedAt: 1, messages: [] }],
+      }],
+      workspaceProjects: {},
+      sandbox: false,
+      sandboxPath: "",
+      syncEnabled: false,
+    });
+    const snapshot = await host.getV2Snapshot(PROJECT, "s1", false);
+    assert.equal(snapshot.sessionId, "s1");
+    assert.equal(snapshot.messages.some((message) => message.parts.some((part) => part.text === "Cached answer")), true);
   } finally {
     await host.shutdown();
     await fake.cleanup();

@@ -1582,21 +1582,31 @@ export class OpenCodeHost extends EventEmitter {
     const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
     const mgr = this.getCodex();
     const previousThreadId = session.codexThreadId;
-    const ensured = await mgr.ensureThread(
-      projectName,
-      cwd,
-      previousThreadId,
-      session.title !== "New session" ? session.title : undefined,
-      project.codexModel,
-    );
-    const threadId = ensured.id;
-    if (previousThreadId && previousThreadId !== threadId) this.codexLocalIds.delete(previousThreadId);
-    if (session.codexThreadId !== threadId) {
-      session.codexThreadId = threadId;
-      await this.saveState(state);
+    let threadId = previousThreadId;
+    let snap: ChatV2Snapshot;
+    try {
+      const ensured = await mgr.ensureThread(
+        projectName,
+        cwd,
+        previousThreadId,
+        session.title !== "New session" ? session.title : undefined,
+        project.codexModel,
+      );
+      if (previousThreadId && previousThreadId !== ensured.id) this.codexLocalIds.delete(previousThreadId);
+      threadId = ensured.id;
+      if (session.codexThreadId !== threadId) {
+        session.codexThreadId = threadId;
+        await this.saveState(state);
+      }
+      this.rememberCodexThreadId(projectName, threadId, session.id);
+      snap = await mgr.getSnapshot(projectName, cwd, threadId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logLine(`[codex] snapshot load failed project=${projectName} localSession=${sessionId} thread=${threadId ?? "(none)"}: ${message}`);
+      const cached = threadId ? await mgr.cachedSnapshot(projectName, threadId).catch(() => undefined) : undefined;
+      if (!cached) throw error;
+      snap = cached;
     }
-    this.rememberCodexThreadId(projectName, threadId, session.id);
-    const snap = await mgr.getSnapshot(projectName, cwd, threadId);
     const nextUpdatedAt = Math.max(session.updatedAt ?? 0, snap.session?.updatedAt ?? 0) || session.updatedAt;
     if (nextUpdatedAt > (session.updatedAt ?? 0)) {
       session.updatedAt = nextUpdatedAt;

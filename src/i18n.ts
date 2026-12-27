@@ -94,6 +94,7 @@ const en = {
   codexSummaryConcise: "Concise",
   codexSummaryDetailed: "Detailed",
   codexSummaryNone: "None",
+  codexWindowsSandboxError: "Codex could not start its Windows sandbox helper (helper_unknown_error: setup refresh had errors). This is a known Codex issue on Windows: update Codex CLI, or set `[windows] sandbox = \"unelevated\"` in %USERPROFILE%\\.codex\\config.toml, then fully restart Codex and this app.",
   clearCommandOutput: "Clear command output",
   clearAllCommandOutputs: "Clear all command output",
   defaultModel: "Default model",
@@ -516,6 +517,7 @@ const ru: Record<keyof typeof en, string> = {
   codexSummaryConcise: "Кратко",
   codexSummaryDetailed: "Подробно",
   codexSummaryNone: "Без сводки",
+  codexWindowsSandboxError: "Codex не смог запустить Windows sandbox helper (helper_unknown_error: setup refresh had errors). Это известная проблема Codex в Windows: обновите Codex CLI или укажите `[windows] sandbox = \"unelevated\"` в %USERPROFILE%\\.codex\\config.toml, затем полностью перезапустите Codex и приложение.",
   clearCommandOutput: "Убрать вывод команды",
   clearAllCommandOutputs: "Очистить весь вывод команд",
   defaultModel: "Модель по умолчанию",
@@ -862,6 +864,9 @@ export function translate(
 }
 
 export function localizeError(message: string, language: Language): string {
+  if (/helper_unknown_error|setup refresh had errors|windows sandbox failed/i.test(message)) {
+    return translate(language, "codexWindowsSandboxError");
+  }
   if (language === "en") return message;
   const known: Record<string, TranslationKey> = {
     "OpenCode was not found in Git Bash.": "openCodeMissingGitBash",

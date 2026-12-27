@@ -1555,6 +1555,14 @@ export class CodexManager extends EventEmitter {
     return { messages: this.sortedMessages(state), state: this.stateSnapshot(state) };
   }
 
+  /** In-memory or on-disk snapshot used when the Codex server cannot resume a thread right now. */
+  async cachedSnapshot(projectName: string, threadId: string): Promise<ChatV2Snapshot | undefined> {
+    if (!threadId) return undefined;
+    const state = this.threads.get(this.threadKey(projectName, threadId));
+    if (state && state.messages.size) return this.snapshotFor(state);
+    return this.loadCachedSnapshot(projectName, threadId);
+  }
+
   hasHistory(projectName: string, threadId: string): boolean {
     return Boolean(this.threads.get(this.threadKey(projectName, threadId))?.historyLoaded);
   }
