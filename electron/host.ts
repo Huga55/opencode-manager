@@ -4,7 +4,7 @@ import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { ChatV2Manager, DEFAULT_HISTORY_INITIAL_PAGE_SIZE, DEFAULT_HISTORY_OLDER_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE, MIN_HISTORY_PAGE_SIZE, isMissingSessionMessage, isV2SessionMissingError, type V2Event, type V2RuntimeStatus } from "./chatv2";
-import { CodexManager, type CodexDelegationRequest } from "./codex";
+import { CodexManager, isMissingCodexThreadError, type CodexDelegationRequest } from "./codex";
 import type { AgentBackend, ChatV2Delivery, ChatV2SessionUsage, ChatV2TaskUsage } from "../src/types";
 import { type ChatV2Message, type ChatV2Part, type ChatV2SessionState, type ChatV2Snapshot } from "../src/types";
 import { DesktopSyncServer, type SyncBackgroundJob, type SyncCommand, type SyncContextUsage, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus, type SyncSubagent } from "./sync";
@@ -1518,7 +1518,9 @@ export class OpenCodeHost extends EventEmitter {
     const state = await this.loadState();
     const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
     if (sessionBackend(session) === "codex") {
-      const ensured = await this.getCodex().ensureThread(projectName, cwd, session.codexThreadId, session.title !== "New session" ? session.title : undefined, project.codexModel);
+      const previousThreadId = session.codexThreadId;
+      const ensured = await this.getCodex().ensureThread(projectName, cwd, previousThreadId, session.title !== "New session" ? session.title : undefined, project.codexModel);
+      if (previousThreadId && previousThreadId !== ensured.id) this.codexLocalIds.delete(previousThreadId);
       session.codexThreadId = ensured.id;
       this.rememberCodexThreadId(projectName, ensured.id, session.id);
       if (ensured.title && !session.titleLocked && session.title === "New session") {
@@ -1579,10 +1581,17 @@ export class OpenCodeHost extends EventEmitter {
     const state = await this.loadState();
     const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
     const mgr = this.getCodex();
-    let threadId = session.codexThreadId;
-    if (!threadId) {
-      const ensured = await mgr.ensureThread(projectName, cwd, undefined, session.title !== "New session" ? session.title : undefined, project.codexModel);
-      threadId = ensured.id;
+    const previousThreadId = session.codexThreadId;
+    const ensured = await mgr.ensureThread(
+      projectName,
+      cwd,
+      previousThreadId,
+      session.title !== "New session" ? session.title : undefined,
+      project.codexModel,
+    );
+    const threadId = ensured.id;
+    if (previousThreadId && previousThreadId !== threadId) this.codexLocalIds.delete(previousThreadId);
+    if (session.codexThreadId !== threadId) {
       session.codexThreadId = threadId;
       await this.saveState(state);
     }
@@ -2092,17 +2101,19 @@ export class OpenCodeHost extends EventEmitter {
           session.title = prompt.slice(0, 48) || "New session";
           this.sessionTitles.set(`${projectName}::${session.id}`, session.title);
         }
-        const ensured = await mgr.ensureThread(projectName, cwd, session.codexThreadId, session.title !== "New session" ? session.title : undefined, project.codexModel);
+        const title = session.title !== "New session" ? session.title : undefined;
+        let ensured = await mgr.ensureThread(projectName, cwd, session.codexThreadId, title, project.codexModel);
+        if (session.codexThreadId && session.codexThreadId !== ensured.id) this.codexLocalIds.delete(session.codexThreadId);
         session.codexThreadId = ensured.id;
         this.rememberCodexThreadId(projectName, ensured.id, session.id);
         session.updatedAt = Date.now();
         await this.saveState(state);
         this.publishSyncSnapshot();
         const effectiveEffort = mgr.resolveEffort(project.codexModel, project.codexEffort);
-        const result = await mgr.prompt(
+        const sendToThread = (threadId: string) => mgr.prompt(
           projectName,
           cwd,
-          ensured.id,
+          threadId,
           prompt,
           undefined,
           project.codexModel,
@@ -2110,6 +2121,22 @@ export class OpenCodeHost extends EventEmitter {
           project.codexServiceTier ?? "",
           project.codexSummary ?? "",
         );
+        let result;
+        try {
+          result = await sendToThread(ensured.id);
+        } catch (error) {
+          if (!isMissingCodexThreadError(error)) throw error;
+          const lostThreadId = ensured.id;
+          this.logLine(`[codex] thread vanished before turn, recreating project=${projectName} localSession=${sessionId} lostThread=${lostThreadId}`);
+          this.codexLocalIds.delete(lostThreadId);
+          ensured = await mgr.recreateMissingThread(projectName, cwd, lostThreadId, title, project.codexModel);
+          session.codexThreadId = ensured.id;
+          this.rememberCodexThreadId(projectName, ensured.id, session.id);
+          session.updatedAt = Date.now();
+          await this.saveState(state);
+          this.publishSyncSnapshot();
+          result = await sendToThread(ensured.id);
+        }
         return { opencodeSessionId: ensured.id, userMessageId: result.userMessageId };
       } catch (error) {
         this.releaseProjectRunLock(projectName, sessionId);

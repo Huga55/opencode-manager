@@ -169,6 +169,10 @@ type CodexThreadState = {
   historyLoaded: boolean;
   loaded: boolean;
   cacheSeeded?: boolean;
+  /** Messages carried over from a lost Codex thread; keep them ahead of server history. */
+  preserveLocal?: boolean;
+  /** Incremented when the server reports `model/rerouted`, so a prompt response cannot undo it. */
+  modelRerouteVersion?: number;
 };
 
 type RpcPending = {
@@ -198,6 +202,16 @@ function codexQuote(value: string): string {
 
 function errorMessageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Codex says this when a stored thread id no longer exists (thread deleted, state wiped, etc.). */
+export function isMissingCodexThreadError(error: unknown): boolean {
+  const message = errorMessageOf(error).toLowerCase();
+  return message.includes("thread not found")
+    || message.includes("no such thread")
+    || message.includes("unknown thread")
+    || message.includes("thread does not exist")
+    || /thread\b.*\bnot found\b/.test(message);
 }
 
 function timestampMs(value: unknown): number | undefined {
@@ -1199,13 +1213,24 @@ export class CodexManager extends EventEmitter {
           this.applyThreadPayload(state, result, server);
           state.loaded = true;
         } catch (error) {
-          // The thread may simply be a brand-new id; create a fresh thread if resume failed hard.
+          if (isMissingCodexThreadError(error)) {
+            this.log(`thread/resume: thread missing, recreating project=${projectName} lostThread=${existingThreadId}: ${errorMessageOf(error)}`);
+            const recreated = await this.recreateMissingThread(projectName, cwd, existingThreadId, title, model);
+            return { id: recreated.id, ...(recreated.title ? { title: recreated.title } : {}) };
+          }
           this.log(`thread/resume failed thread=${existingThreadId}: ${errorMessageOf(error)}`);
           throw error;
         }
       }
       return { id: existingThreadId, ...(state.title ? { title: state.title } : title ? { title } : {}) };
     }
+    const created = await this.startThread(projectName, cwd, title, model);
+    return { id: created.id, ...(created.title ? { title: created.title } : {}) };
+  }
+
+  /** Start a fresh Codex thread; used for new chats and for recovering a lost thread id. */
+  private async startThread(projectName: string, cwd: string, title?: string, model?: string): Promise<{ id: string; title?: string }> {
+    const server = await this.ensureServer(projectName, cwd);
     const result = await this.request(server, "thread/start", {
       cwd,
       ...(model ? { model } : {}),
@@ -1223,6 +1248,58 @@ export class CodexManager extends EventEmitter {
     this.applyThreadPayload(state, result, server);
     if (title && title !== "New session") state.title = title;
     return { id, ...(state.title ? { title: state.title } : {}) };
+  }
+
+  /**
+   * Recreate a Codex thread that vanished on the server (deleted / wiped state) behind the same
+   * local chat. Existing in-memory or cached messages are carried into the new thread so the chat
+   * keeps its timeline instead of failing every prompt with `thread not found`.
+   */
+  async recreateMissingThread(projectName: string, cwd: string, lostThreadId: string, title?: string, model?: string): Promise<{ id: string; title?: string; recoveredFrom: string }> {
+    const oldKey = this.threadKey(projectName, lostThreadId);
+    const oldState = this.threads.get(oldKey);
+    const timer = this.cacheTimers.get(oldKey);
+    if (timer) {
+      clearTimeout(timer);
+      this.cacheTimers.delete(oldKey);
+    }
+    const liveMessages = oldState && oldState.messages.size ? this.sortedMessages(oldState) : undefined;
+    const oldTitle = oldState?.title;
+    const oldModel = oldState?.model;
+    const oldUpdatedAt = oldState?.updatedAt;
+    const oldCache = this.cache
+      ? await this.cache.load(this.cacheKey(projectName, lostThreadId)).catch(() => undefined)
+      : undefined;
+    this.threads.delete(oldKey);
+    this.threadServers.delete(oldKey);
+    try {
+      this.servers.get(projectName)?.threads.delete(lostThreadId);
+    } catch { /* server may be gone */ }
+    const created = await this.startThread(projectName, cwd, title, model);
+    const nextState = this.ensureThreadState(projectName, created.id, cwd);
+    const sourceMessages = liveMessages?.length ? liveMessages : oldCache?.messages ?? [];
+    if (sourceMessages.length) {
+      const carried = sourceMessages.map((message) => ({
+        ...message,
+        sessionId: created.id,
+        parts: (message.parts ?? []).map((part) => ({ ...part, sessionId: created.id, messageId: message.id })),
+      }));
+      for (const message of carried) nextState.messages.set(message.id, message);
+      nextState.preserveLocal = true;
+      if (!nextState.title && (oldTitle || oldCache?.title)) nextState.title = oldTitle || oldCache?.title;
+      if (!nextState.model && (oldModel || oldCache?.model)) nextState.model = oldModel || oldCache?.model;
+      const updatedAt = Math.max(nextState.updatedAt ?? 0, oldUpdatedAt ?? 0, oldCache?.sessionUpdatedAt ?? 0);
+      if (updatedAt > 0) nextState.updatedAt = updatedAt;
+      if (oldCache) this.seedCachedUsage(nextState, oldCache);
+    }
+    if (this.cache) {
+      await this.cache.removeKey(this.cacheKey(projectName, lostThreadId)).catch(() => undefined);
+      if (sourceMessages.length) {
+        await this.saveCache(nextState).catch((error) => this.log(`cache migrate failed project=${projectName} from=${lostThreadId} to=${created.id}: ${errorMessageOf(error)}`));
+      }
+    }
+    this.log(`thread recreated project=${projectName} lostThread=${lostThreadId} newThread=${created.id} carriedMessages=${sourceMessages.length}`);
+    return { ...created, recoveredFrom: lostThreadId };
   }
 
   private applyThreadPayload(state: CodexThreadState, rawResult: unknown, server: CodexServer): void {
@@ -1361,7 +1438,20 @@ export class CodexManager extends EventEmitter {
     if (!state.cacheSeeded) {
       state.cacheSeeded = true;
       const cached = await this.cache?.load(this.cacheKey(projectName, threadId)).catch(() => undefined);
-      if (cached) this.seedCachedUsage(state, cached);
+      if (cached) {
+        this.seedCachedUsage(state, cached);
+        if (cached.preserveLocal && cached.messages.length) {
+          for (const message of cached.messages) {
+            if (state.messages.has(message.id)) continue;
+            state.messages.set(message.id, {
+              ...message,
+              sessionId: threadId,
+              parts: (message.parts ?? []).map((part) => ({ ...part, sessionId: threadId, messageId: message.id })),
+            });
+          }
+          state.preserveLocal = true;
+        }
+      }
     }
     const snapshot = this.emitSnapshot(state);
     return snapshot;
@@ -1509,6 +1599,7 @@ export class CodexManager extends EventEmitter {
     state.error = undefined;
     state.updatedAt = createdAt;
     this.emitSession(state, createdAt);
+    const rerouteVersion = state.modelRerouteVersion ?? 0;
     const turnResult = await this.request(server, "turn/start", {
       threadId,
       input: [{ type: "text", text: prompt }],
@@ -1543,10 +1634,11 @@ export class CodexManager extends EventEmitter {
     state.error = undefined;
     state.updatedAt = createdAt;
     if (model || effort) {
-      const modelId = model ?? state.model?.id;
+      const serverRerouted = (state.modelRerouteVersion ?? 0) !== rerouteVersion;
+      const modelId = serverRerouted && state.model?.id ? state.model.id : (model ?? state.model?.id);
       if (modelId) {
         const modelChanged = Boolean(model && state.model?.id && state.model.id !== model);
-        const variant = effort ?? (modelChanged ? undefined : state.model?.variant);
+        const variant = effort ?? (serverRerouted || !modelChanged ? state.model?.variant : undefined);
         state.model = {
           providerID: state.model?.providerID ?? "codex",
           id: modelId,
@@ -1861,6 +1953,7 @@ export class CodexManager extends EventEmitter {
       const toModel = str(params.toModel) ?? str(params.to_model);
       if (state && toModel) {
         state.model = { ...(state.model ?? { providerID: "codex", id: toModel }), id: toModel };
+        state.modelRerouteVersion = (state.modelRerouteVersion ?? 0) + 1;
         state.updatedAt = this.now();
         this.log(`model rerouted thread=${threadId} from=${str(params.fromModel) ?? str(params.from_model) ?? "?"} to=${toModel}`);
         this.emitSession(state, state.updatedAt, { notify: false });
@@ -2863,6 +2956,7 @@ export class CodexManager extends EventEmitter {
       messages,
       ...(snapshotState.usage ? { usage: snapshotState.usage } : {}),
       ...(snapshotState.tasks?.length ? { tasks: snapshotState.tasks } : {}),
+      ...(state.preserveLocal ? { preserveLocal: true } : {}),
     };
     await this.cache.save(entry);
     this.cachedUsagePromises.delete(`${state.projectName}::${state.threadId}`);
@@ -2879,6 +2973,7 @@ export class CodexManager extends EventEmitter {
     if (entry.model) state.model = entry.model;
     state.status = "completed";
     this.seedCachedUsage(state, entry);
+    if (entry.preserveLocal) state.preserveLocal = true;
     state.cacheSeeded = true;
     return this.snapshotFor(state);
   }

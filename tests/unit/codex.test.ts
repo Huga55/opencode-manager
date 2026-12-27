@@ -192,6 +192,10 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "thread/resume" || msg.method === "thread/read") {
+    if (msg.params.threadId === "thr_missing") {
+      send({ id: msg.id, error: { code: -32000, message: "thread not found: thr_missing" } });
+      return;
+    }
     if (msg.params.threadId === "thr_stale_history") {
       send({ id: msg.id, result: { thread: {
         id: "thr_stale_history",
@@ -221,6 +225,10 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "turn/start") {
+    if (msg.params.threadId === "thr_vanish") {
+      send({ id: msg.id, error: { code: -32000, message: "thread not found: thr_vanish" } });
+      return;
+    }
     const threadId = msg.params.threadId;
     const turnId = "turn_1";
     startTurn(msg.params.input[0].text, threadId, turnId, msg.id);
@@ -658,6 +666,60 @@ test("Codex stdout decoding preserves Cyrillic split across pipe chunks", async 
   } finally {
     await manager.shutdown();
     await fake.cleanup();
+  }
+});
+
+test("Codex recreates a stored thread that vanished on the server", async () => {
+  const fake = await createFakeCodex();
+  const manager = new CodexManager({ executable: fake.executable, log: () => undefined });
+  try {
+    const cwd = process.cwd();
+    const ensured = await manager.ensureThread(PROJECT, cwd, "thr_missing", "Recovered chat", undefined);
+    assert.equal(ensured.id, "thr_test");
+    const snapshot = await manager.getSnapshot(PROJECT, cwd, ensured.id);
+    assert.equal(snapshot.sessionId, "thr_test");
+  } finally {
+    await manager.shutdown();
+    await fake.cleanup();
+  }
+});
+
+test("host recreates a Codex thread that disappears before turn/start and retries the prompt", async () => {
+  const fake = await createFakeCodex();
+  const dir = await mkdtemp(path.join(tmpdir(), "codex-host-vanish-"));
+  const workspace = path.join(dir, "workspace");
+  await mkdir(path.join(workspace, PROJECT), { recursive: true });
+  const host = new OpenCodeHost({ userDataPath: path.join(dir, "user-data"), codexPath: fake.executable, log: () => undefined });
+  try {
+    await host.saveState({
+      workspacePath: workspace,
+      projects: [{
+        name: PROJECT,
+        model: "opencode/big-pickle",
+        backend: "codex",
+        activeSessionId: "s1",
+        sessions: [{ id: "s1", backend: "codex", codexThreadId: "thr_vanish", title: "Lost thread", updatedAt: 1, messages: [] }],
+      }],
+      workspaceProjects: {},
+      sandbox: false,
+      sandboxPath: "",
+      syncEnabled: false,
+    });
+    let completed = false;
+    host.on("v2-event", (event: ChatV2Event) => {
+      if (event.type === "session" && event.sessionId === "s1" && event.state.status === "completed") completed = true;
+    });
+    await host.promptV2(PROJECT, "s1", "hello after vanish", false);
+    for (let attempt = 0; attempt < 100 && !completed; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(completed, true);
+    const session = (await host.loadState()).projects[0]?.sessions[0];
+    assert.equal(session?.codexThreadId, "thr_test");
+    const snapshot = await host.getV2Snapshot(PROJECT, "s1", false);
+    assert.equal(snapshot.messages.some((message) => message.role === "assistant"), true);
+  } finally {
+    await host.shutdown();
+    await fake.cleanup();
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
