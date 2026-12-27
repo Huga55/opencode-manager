@@ -25,6 +25,10 @@ export type Project = {
   codexModel?: string;
   /** Reasoning effort override for Codex sessions (empty = model default). */
   codexEffort?: string;
+  /** Codex service tier / speed mode (e.g. `fast`; empty = default speed). */
+  codexServiceTier?: string;
+  /** Codex reasoning summary style (empty = model default). */
+  codexSummary?: string;
   /** Favorite projects are shown at the top of the sidebar list. */
   favorite?: boolean;
   sessions: Session[];
@@ -116,11 +120,34 @@ export type ChatV2ModelRef = {
 };
 
 /** OpenCode model catalog entry surfaced to the model picker (`provider/model` + variant ids). */
+export type ModelServiceTier = {
+  id: string;
+  name: string;
+  description?: string;
+};
+
 export type ModelCatalogEntry = {
   id: string;
   variants: string[];
   /** Model default variant/effort, when the catalog reports one. */
   defaultVariant?: string;
+  /** Human-readable explanation per reasoning effort (Codex catalog). */
+  variantDescriptions?: Record<string, string>;
+  /** Human-readable model name (Codex catalog). */
+  displayName?: string;
+  /** Model description from the provider catalog (Codex). */
+  description?: string;
+  /** Speed / service tiers offered by this model, e.g. `fast`. */
+  serviceTiers?: ModelServiceTier[];
+  /** Catalog default service tier id, when configured. */
+  defaultServiceTier?: string;
+  /** Input modalities supported by the model (Codex). */
+  inputModalities?: string[];
+  /** Model marked as the catalog default (Codex). */
+  isDefault?: boolean;
+  /** Upgrade notice for a soon-to-be-retired model (Codex). */
+  upgradeModel?: string;
+  upgradeMessage?: string;
 };
 
 export type ChatV2Part = {
@@ -382,11 +409,15 @@ export type OpenCodeBridge = {
   setProjectKeepSandboxAlive: (project: string, enabled: boolean) => Promise<void>;
   setProjectFavorite: (project: string, favorite: boolean) => Promise<void>;
   setProjectCodexEffort: (project: string, effort: string) => Promise<void>;
+  setProjectCodexServiceTier: (project: string, tier: string) => Promise<void>;
+  setProjectCodexSummary: (project: string, summary: string) => Promise<void>;
   setSessionGroup: (project: string, sessionId: string, group: string) => Promise<void>;
   renameSessionGroup: (project: string, from: string, to: string) => Promise<void>;
   createFile: (project: string, name: string) => Promise<{ path: string; content: string }>;
   createDirectory: (project: string, name: string) => Promise<FileEntry>;
   listDirectory: (project: string, path: string) => Promise<FileEntry[]>;
+  watchProjectFiles: (project: string | null) => Promise<void>;
+  onFilesChanged: (callback: (payload: { projectName: string }) => void) => () => void;
   readFile: (project: string, path: string) => Promise<{ editable: boolean; content: string }>;
   openFileExternally: (project: string, path: string) => Promise<void>;
   writeFile: (project: string, path: string, content: string) => Promise<void>;

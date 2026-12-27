@@ -65,6 +65,10 @@ export type StoredProject = {
   codexModel?: string;
   /** Reasoning effort override for Codex sessions (empty = model default). */
   codexEffort?: string;
+  /** Codex service tier / speed mode, e.g. `fast` (empty = default speed). */
+  codexServiceTier?: string;
+  /** Codex reasoning summary style (empty = model default). */
+  codexSummary?: string;
   /** Favorite projects are shown at the top of the sidebar list. */
   favorite?: boolean;
   sessions: StoredSession[];
@@ -534,6 +538,30 @@ export class OpenCodeHost extends EventEmitter {
     await this.saveState(state);
   }
 
+  async setProjectCodexServiceTier(projectName: string, tier: string): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project) throw new Error("Project not found.");
+    const normalized = tier.trim().toLowerCase();
+    if (normalized && !/^[a-z0-9_-]{1,32}$/.test(normalized)) throw new Error("Unknown Codex service tier.");
+    if (normalized) project.codexServiceTier = normalized;
+    else delete project.codexServiceTier;
+    await this.saveState(state);
+  }
+
+  async setProjectCodexSummary(projectName: string, summary: string): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project) throw new Error("Project not found.");
+    const normalized = summary.trim().toLowerCase();
+    if (normalized && !["auto", "concise", "detailed", "none"].includes(normalized)) {
+      throw new Error("Unknown Codex reasoning summary style.");
+    }
+    if (normalized) project.codexSummary = normalized;
+    else delete project.codexSummary;
+    await this.saveState(state);
+  }
+
   private normalizeSessionGroup(value: string): string {
     return value.trim().replace(/\s+/g, " ").slice(0, 80);
   }
@@ -765,10 +793,14 @@ export class OpenCodeHost extends EventEmitter {
     const project = state.projects.find((item) => item.name === projectName);
     if (!project) throw new Error("Project not found.");
     const normalized = model.trim();
-    if (!normalized) throw new Error("Choose a model.");
     const target = backend === "codex" || backend === "opencode" ? backend : projectBackend(project);
-    if (target === "codex") project.codexModel = normalized;
-    else project.model = normalized;
+    if (target === "codex") {
+      if (normalized) project.codexModel = normalized;
+      else delete project.codexModel;
+    } else {
+      if (!normalized) throw new Error("Choose a model.");
+      project.model = normalized;
+    }
     await this.saveState(state);
     if (waitForSync) await this.publishSyncSnapshot();
     else void this.publishSyncSnapshot();
@@ -2067,7 +2099,17 @@ export class OpenCodeHost extends EventEmitter {
         await this.saveState(state);
         this.publishSyncSnapshot();
         const effectiveEffort = mgr.resolveEffort(project.codexModel, project.codexEffort);
-        const result = await mgr.prompt(projectName, cwd, ensured.id, prompt, undefined, project.codexModel, effectiveEffort);
+        const result = await mgr.prompt(
+          projectName,
+          cwd,
+          ensured.id,
+          prompt,
+          undefined,
+          project.codexModel,
+          effectiveEffort,
+          project.codexServiceTier ?? "",
+          project.codexSummary ?? "",
+        );
         return { opencodeSessionId: ensured.id, userMessageId: result.userMessageId };
       } catch (error) {
         this.releaseProjectRunLock(projectName, sessionId);

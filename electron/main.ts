@@ -1,7 +1,7 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, protocol, shell, Tray } from "electron";
 import { autoUpdater } from "electron-updater";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { constants, createReadStream, existsSync } from "node:fs";
+import { constants, createReadStream, existsSync, watch, type FSWatcher } from "node:fs";
 import { Readable } from "node:stream";
 import { copyFile, cp, lstat, mkdir, readFile, readdir, realpath, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -148,6 +148,8 @@ function checkCodexExecutable(executable: string, timeoutMs = 15_000): Promise<{
   });
 }
 const children = new Map<string, ChildProcess>();
+let projectFileWatch: { projectName: string; watcher: FSWatcher; timer?: NodeJS.Timeout } | undefined;
+let fileWatchRequest = 0;
 let mainWindow: BrowserWindow | undefined;
 let tray: Tray | undefined;
 let quitting = false;
@@ -163,6 +165,49 @@ function getHost(): OpenCodeHost {
 const loadState = (): Promise<AppState> => getHost().loadState();
 const saveState = (state: AppState): Promise<void> => getHost().saveState(state);
 const publishSyncSnapshot = (): Promise<void> => getHost().publishSyncSnapshot();
+
+function stopProjectFileWatch(): void {
+  if (!projectFileWatch) return;
+  if (projectFileWatch.timer) clearTimeout(projectFileWatch.timer);
+  try {
+    projectFileWatch.watcher.close();
+  } catch { /* already closed */ }
+  projectFileWatch = undefined;
+}
+
+async function startProjectFileWatch(projectName: string): Promise<void> {
+  const request = ++fileWatchRequest;
+  stopProjectFileWatch();
+  const state = await loadState();
+  if (request !== fileWatchRequest) return;
+  if (!state.workspacePath) throw new Error("Choose a projects folder first.");
+  if (!state.projects.some((project) => project.name === projectName)) throw new Error("Project not found.");
+  const root = projectPath(state.workspacePath, projectName);
+  const notify = () => {
+    if (request !== fileWatchRequest || !mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.webContents.send("files:changed", { projectName });
+  };
+  try {
+    const watcher = watch(root, { recursive: true }, (_eventType, filename) => {
+      const relative = filename ? String(filename) : "";
+      const segments = relative.split(/[\\/]+/).filter(Boolean);
+      if (segments.includes(".git")) return;
+      if (!projectFileWatch || projectFileWatch.watcher !== watcher) return;
+      if (projectFileWatch.timer) clearTimeout(projectFileWatch.timer);
+      projectFileWatch.timer = setTimeout(() => {
+        if (projectFileWatch?.watcher === watcher) projectFileWatch.timer = undefined;
+        notify();
+      }, 180);
+    });
+    watcher.on("error", (error) => {
+      appLog(`[files] watcher error project=${projectName}: ${error instanceof Error ? error.message : String(error)}`);
+      if (projectFileWatch?.watcher === watcher) stopProjectFileWatch();
+    });
+    projectFileWatch = { projectName, watcher };
+  } catch (error) {
+    appLog(`[files] could not watch project=${projectName}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
 
 function sendTerminalOutput(
   projectName: string,
@@ -395,6 +440,7 @@ function createTray(): void {
 async function shutdownAll(): Promise<void> {
   if (shutdownStarted) return;
   shutdownStarted = true;
+  stopProjectFileWatch();
   for (const [key, child] of children) {
     try { child.kill(); } catch { /* already gone */ }
     children.delete(key);
@@ -739,6 +785,15 @@ ipcMain.handle("file:list-directory", async (_event, projectName: string, relati
   return getEntries(locationRealPath, relativeDirectory);
 });
 
+ipcMain.handle("file:watch", async (_event, projectName: string | null) => {
+  if (!projectName) {
+    fileWatchRequest += 1;
+    stopProjectFileWatch();
+    return;
+  }
+  await startProjectFileWatch(projectName);
+});
+
 ipcMain.handle("session:create", async (_event, projectName: string, backend?: "opencode" | "codex") => getHost().createSession(projectName, "New session", false, backend));
 
 ipcMain.handle("session:select", async (_event, projectName: string, sessionId: string) => {
@@ -767,6 +822,12 @@ ipcMain.handle("project:set-favorite", async (_event, projectName: string, favor
 
 ipcMain.handle("project:set-codex-effort", async (_event, projectName: string, effort: string) =>
   getHost().setProjectCodexEffort(projectName, effort));
+
+ipcMain.handle("project:set-codex-service-tier", async (_event, projectName: string, tier: string) =>
+  getHost().setProjectCodexServiceTier(projectName, tier));
+
+ipcMain.handle("project:set-codex-summary", async (_event, projectName: string, summary: string) =>
+  getHost().setProjectCodexSummary(projectName, summary));
 
 ipcMain.handle("session:set-group", async (_event, projectName: string, sessionId: string, group: string) =>
   getHost().setSessionGroup(projectName, sessionId, group));

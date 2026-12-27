@@ -167,6 +167,18 @@ test("per-project SBX keep-alive flag persists, clears, and migrates legacy sess
     await host.setProjectCodexEffort("demo", "");
     assert.equal((await host.loadState()).projects[0].codexEffort, undefined);
     await assert.rejects(() => host.setProjectCodexEffort("missing", "low"), /Project not found\./);
+
+    await host.setProjectCodexServiceTier("demo", "fast");
+    assert.equal((await host.loadState()).projects[0].codexServiceTier, "fast");
+    await host.setProjectCodexServiceTier("demo", "");
+    assert.equal((await host.loadState()).projects[0].codexServiceTier, undefined);
+    await assert.rejects(() => host.setProjectCodexServiceTier("missing", "fast"), /Project not found\./);
+
+    await host.setProjectCodexSummary("demo", "concise");
+    assert.equal((await host.loadState()).projects[0].codexSummary, "concise");
+    await host.setProjectCodexSummary("demo", "");
+    assert.equal((await host.loadState()).projects[0].codexSummary, undefined);
+    await assert.rejects(() => host.setProjectCodexSummary("demo", "verbose"), /Unknown Codex reasoning summary/);
   } finally {
     await host.shutdown();
     await rm(dir, { recursive: true, force: true });

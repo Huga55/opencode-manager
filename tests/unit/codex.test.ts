@@ -246,6 +246,12 @@ rl.on("line", (line) => {
           { reasoningEffort: "high", description: "High" },
         ],
         defaultReasoningEffort: "medium",
+        description: "Fake test model",
+        serviceTiers: [{ id: "fast", name: "Fast", description: "Faster responses" }],
+        defaultServiceTier: "fast",
+        inputModalities: ["text", "image"],
+        upgrade: "gpt-next",
+        upgradeInfo: { model: "gpt-next", upgradeCopy: "Upgrade soon" },
         isDefault: true,
       }],
       nextCursor: null,
@@ -290,6 +296,15 @@ test("Codex app-server streams a turn, answers approvals and attributes child us
       id: "gpt-fake",
       variants: ["low", "medium", "high"],
       defaultVariant: "medium",
+      variantDescriptions: { low: "Low", medium: "Medium", high: "High" },
+      displayName: "GPT Fake",
+      description: "Fake test model",
+      serviceTiers: [{ id: "fast", name: "Fast", description: "Faster responses" }],
+      defaultServiceTier: "fast",
+      inputModalities: ["text", "image"],
+      isDefault: true,
+      upgradeModel: "gpt-next",
+      upgradeMessage: "Upgrade soon",
     }]);
     assert.equal(manager.resolveEffort("gpt-fake"), "medium");
     assert.equal(manager.resolveEffort("gpt-fake", "low"), "low");

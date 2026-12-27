@@ -8,7 +8,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  ClipboardPaste,
+  ChevronsDownUp,
   Copy,
   EllipsisVertical,
   ExternalLink,
@@ -60,6 +60,7 @@ import { sortFileEntries } from "./fileSort";
 import { V2ActivityBlock, V2BackgroundJobsCard, V2DelegationCard, V2FeedMessage, V2SessionUsageBadge, V2SubagentList, V2TaskUsageSummary } from "./chatV2View";
 import type { MarkdownLocalMedia } from "./markdownParser";
 import { ModelPicker, ModelVariantPicker } from "./modelPicker";
+import { CodexSettings } from "./codexSettings";
 import {
   buildFormAnswer,
   formCustomDraftKey,
@@ -231,6 +232,10 @@ export default function App() {
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelVariants, setModelVariants] = useState<ModelVariants>({});
   const [modelDefaultVariants, setModelDefaultVariants] = useState<Record<string, string>>({});
+  const [modelEntries, setModelEntries] = useState<Record<string, ModelCatalogEntry>>({});
+  const [floatingPanelPos, setFloatingPanelPos] = useState<{ x: number; y: number } | null>(null);
+  const [floatingPanelDragging, setFloatingPanelDragging] = useState(false);
+  const floatingPanelRef = useRef<HTMLElement | null>(null);
   const [modelsRefresh, setModelsRefresh] = useState(0);
   const [environment, setEnvironment] = useState<EnvironmentCheck | null>(null);
   const [status, setStatus] = useState("");
@@ -545,6 +550,35 @@ export default function App() {
     };
     const handleEnd = () => {
       setSidebarResizing(false);
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleEnd);
+      window.removeEventListener("pointercancel", handleEnd);
+    };
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleEnd);
+    window.addEventListener("pointercancel", handleEnd);
+  };
+  const startFloatingPanelDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("button, input, select, textarea, a")) return;
+    const panel = floatingPanelRef.current;
+    if (!panel) return;
+    event.preventDefault();
+    const rect = panel.getBoundingClientRect();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    setFloatingPanelDragging(true);
+    const handleMove = (moveEvent: PointerEvent) => {
+      const maxX = Math.max(0, window.innerWidth - rect.width);
+      const maxY = Math.max(0, window.innerHeight - rect.height);
+      setFloatingPanelPos({
+        x: Math.min(maxX, Math.max(0, Math.round(rect.left + moveEvent.clientX - startX))),
+        y: Math.min(maxY, Math.max(0, Math.round(rect.top + moveEvent.clientY - startY))),
+      });
+    };
+    const handleEnd = () => {
+      setFloatingPanelDragging(false);
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", handleEnd);
       window.removeEventListener("pointercancel", handleEnd);
@@ -1106,14 +1140,27 @@ export default function App() {
 
   useEffect(() => {
     if (!selectedProject) return;
-    const reload = () => {
-      if (document.visibilityState === "visible") void refreshFileTree();
+    let cancelled = false;
+    let refreshTimer: number | undefined;
+    const scheduleRefresh = () => {
+      if (document.visibilityState !== "visible") return;
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = undefined;
+        if (!cancelled) void refreshFileTree();
+      }, 180);
     };
-    const timer = window.setInterval(reload, 5_000);
-    window.addEventListener("focus", reload);
+    const offFilesChanged = window.opencode.onFilesChanged?.((payload) => {
+      if (payload.projectName === selectedProject) scheduleRefresh();
+    });
+    void window.opencode.watchProjectFiles?.(selectedProject).catch(() => undefined);
+    window.addEventListener("focus", scheduleRefresh);
     return () => {
-      window.clearInterval(timer);
-      window.removeEventListener("focus", reload);
+      cancelled = true;
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+      offFilesChanged?.();
+      window.removeEventListener("focus", scheduleRefresh);
+      void window.opencode.watchProjectFiles?.(null).catch(() => undefined);
     };
   }, [refreshFileTree, selectedProject]);
 
@@ -1236,6 +1283,7 @@ export default function App() {
       setModelsLoading(false);
       setModelVariants({});
       setModelDefaultVariants({});
+      setModelEntries({});
       return;
     }
     let active = true;
@@ -1244,7 +1292,8 @@ export default function App() {
     setModelsLoading(true);
     setModelVariants({});
     setModelDefaultVariants({});
-    const loadModels = async (): Promise<{ models: string[]; variants: ModelVariants; defaults: Record<string, string> }> => {
+    setModelEntries({});
+    const loadModels = async (): Promise<{ models: string[]; variants: ModelVariants; defaults: Record<string, string>; entries: Record<string, ModelCatalogEntry> }> => {
       // Prefer the ACTIVE server: its auth/config decides which models (and variants) actually exist.
       try {
         const catalog = await window.opencode.v2ListModelCatalog(selectedProject, sandbox, activeBackend);
@@ -1253,30 +1302,33 @@ export default function App() {
             models: catalog.map((entry) => entry.id),
             variants: Object.fromEntries(catalog.map((entry) => [entry.id, entry.variants ?? []])),
             defaults: Object.fromEntries(catalog.filter((entry) => entry.defaultVariant).map((entry) => [entry.id, entry.defaultVariant!])),
+            entries: Object.fromEntries(catalog.map((entry) => [entry.id, entry])),
           };
         }
       } catch { /* fall back to the plain list/CLI catalog below */ }
       try {
         const serverModels = await window.opencode.v2ListModels(selectedProject, sandbox, activeBackend);
-        if (serverModels.length) return { models: serverModels, variants: {}, defaults: {} };
+        if (serverModels.length) return { models: serverModels, variants: {}, defaults: {}, entries: {} };
       } catch { /* fall back to the CLI catalog below */ }
-      if (activeBackend === "codex") return { models: [], variants: {}, defaults: {} };
+      if (activeBackend === "codex") return { models: [], variants: {}, defaults: {}, entries: {} };
       // The host CLI catalog describes the HOST install. In SBX it would advertise models the
       // sandbox server does not have (e.g. subscription models before sign-in), which then fail
       // mid-turn with "Model unavailable".
-      if (sandbox) return { models: [], variants: {}, defaults: {} };
-      return { models: await window.opencode.getModels(selectedProject), variants: {}, defaults: {} };
+      if (sandbox) return { models: [], variants: {}, defaults: {}, entries: {} };
+      return { models: await window.opencode.getModels(selectedProject), variants: {}, defaults: {}, entries: {} };
     };
     void loadModels().then((result) => {
       if (!active) return;
       setModels(result.models);
       setModelVariants(result.variants);
       setModelDefaultVariants(result.defaults);
+      setModelEntries(result.entries);
     }).catch((reason: unknown) => {
       if (active) {
         setModels([]);
         setModelVariants({});
         setModelDefaultVariants({});
+        setModelEntries({});
         setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
       }
     }).finally(() => {
@@ -2473,9 +2525,14 @@ export default function App() {
       await window.opencode.setModel(project.name, model, backend);
       setState((current) => current ? {
         ...current,
-        projects: current.projects.map((item) => item.name === project.name
-          ? (backend === "codex" ? { ...item, codexModel: model } : { ...item, model })
-          : item),
+        projects: current.projects.map((item) => {
+          if (item.name !== project.name) return item;
+          if (backend !== "codex") return { ...item, model };
+          const next = { ...item };
+          if (model) next.codexModel = model;
+          else delete next.codexModel;
+          return next;
+        }),
       } : current);
     });
   };
@@ -2491,6 +2548,40 @@ export default function App() {
           const next = { ...item };
           if (effort) next.codexEffort = effort;
           else delete next.codexEffort;
+          return next;
+        }),
+      } : current);
+    });
+  };
+
+  const setCodexServiceTier = async (tier: string) => {
+    if (!project) return;
+    await runAction(async () => {
+      await window.opencode.setProjectCodexServiceTier(project.name, tier);
+      setState((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) => {
+          if (item.name !== project.name) return item;
+          const next = { ...item };
+          if (tier) next.codexServiceTier = tier;
+          else delete next.codexServiceTier;
+          return next;
+        }),
+      } : current);
+    });
+  };
+
+  const setCodexSummary = async (summary: string) => {
+    if (!project) return;
+    await runAction(async () => {
+      await window.opencode.setProjectCodexSummary(project.name, summary);
+      setState((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) => {
+          if (item.name !== project.name) return item;
+          const next = { ...item };
+          if (summary) next.codexSummary = summary;
+          else delete next.codexSummary;
           return next;
         }),
       } : current);
@@ -3668,10 +3759,13 @@ export default function App() {
   const activeModelValue = activeBackend === "codex" ? (project.codexModel ?? "") : project.model;
   const activeModelParts = splitModelVariant(activeModelValue);
   const codexEffectiveModel = project.codexModel || v2SessionState?.model?.id || "";
+  const defaultCodexEntry = Object.values(modelEntries).find((entry) => entry.isDefault);
+  const codexCatalogModelId = codexEffectiveModel || defaultCodexEntry?.id || "";
+  const codexModelEntry = modelEntries[codexCatalogModelId];
   const activeModelVariants = activeBackend === "codex"
-    ? (modelVariants[codexEffectiveModel] ?? [])
+    ? (modelVariants[codexCatalogModelId] ?? [])
     : (modelVariants[activeModelParts.model] ?? []);
-  const codexDefaultEffort = modelDefaultVariants[codexEffectiveModel] ?? "";
+  const codexDefaultEffort = modelDefaultVariants[codexCatalogModelId] ?? "";
   const codexSessionEffort = v2SessionState?.model?.variant ?? "";
   const codexCurrentEffort = project.codexEffort
     || (codexSessionEffort && activeModelVariants.includes(codexSessionEffort) ? codexSessionEffort : "")
@@ -3817,14 +3911,12 @@ export default function App() {
         <div className="panel-title">
           <span>{t("projectFiles")}</span>
           <div className="file-panel-actions">
-            <button className="plain-button" onClick={() => void refreshFileTree()} title={t("refreshFiles")}><RefreshCw size={14} /></button>
             <button
               className="plain-button"
-              onClick={() => void pasteIntoDirectory("", true)}
-              title={t("pasteClipboard")}
-            ><ClipboardPaste size={15} /></button>
-            <button className="plain-button" onClick={() => createFile()} title={t("createFile")}><FilePlus2 size={15} /></button>
-            <button className="plain-button" onClick={() => createFolder()} title={t("createFolder")}><FolderPlus size={15} /></button>
+              onClick={() => { setExpandedFiles(true); setExpandedDirectories({}); }}
+              title={t("collapseAllFiles")}
+              aria-label={t("collapseAllFiles")}
+            ><ChevronsDownUp size={14} /></button>
           </div>
         </div>
         <button
@@ -3841,10 +3933,6 @@ export default function App() {
           {project.files.map((entry) => renderFileEntry(entry))}
           {project.files.length === 0 && <p className="empty-files">{t("noFilesYet")}</p>}
         </div>}
-        <div className="file-add-actions">
-          <button className="file-add-button" onClick={() => createFile()}><Plus size={15} /> {t("newFile")}</button>
-          <button className="file-add-button" onClick={() => createFolder()}><FolderPlus size={14} /> {t("createFolder")}</button>
-        </div>
         <div
           className="files-resize-handle"
           role="separator"
@@ -3943,9 +4031,13 @@ export default function App() {
                   if (activeBackend === "codex") {
                     void (async () => {
                       await setModel(next);
-                      const nextEfforts = modelVariants[next] ?? [];
-                      if (!next || (project.codexEffort && !nextEfforts.includes(project.codexEffort))) {
+                      const nextEntry = next ? modelEntries[next] : defaultCodexEntry;
+                      const nextEfforts = nextEntry?.variants ?? [];
+                      if (project.codexEffort && (!nextEntry || !nextEfforts.includes(project.codexEffort))) {
                         await setCodexEffort("");
+                      }
+                      if (project.codexServiceTier && !(nextEntry?.serviceTiers ?? []).some((tier) => tier.id === project.codexServiceTier)) {
+                        await setCodexServiceTier("");
                       }
                     })();
                     return;
@@ -3962,6 +4054,41 @@ export default function App() {
                   void setModel(keptVariant ? `${next}#${keptVariant}` : next);
                 }}
               />
+              {activeBackend === "codex" && (
+                <CodexSettings
+                  entry={codexModelEntry}
+                  modelLabel={codexEffectiveModel || codexModelEntry?.id || t("defaultCodexModel")}
+                  effort={project.codexEffort ?? ""}
+                  effortVariants={activeModelVariants}
+                  defaultEffort={codexDefaultEffort}
+                  serviceTier={project.codexServiceTier ?? ""}
+                  summary={project.codexSummary ?? ""}
+                  onEffortChange={(effort) => void setCodexEffort(effort)}
+                  onServiceTierChange={(tier) => void setCodexServiceTier(tier)}
+                  onSummaryChange={(summary) => void setCodexSummary(summary)}
+                  labels={{
+                    button: t("codexSettings"),
+                    title: t("codexSettingsTitle"),
+                    model: t("model"),
+                    defaultModel: t("defaultCodexModel"),
+                    catalogDefault: t("codexCatalogDefault"),
+                    upgrade: t("codexUpgrade"),
+                    input: t("codexInput"),
+                    effort: t("modelEffort"),
+                    effortDefault: t("codexEffortDefault"),
+                    speed: t("codexSpeed"),
+                    speedDefault: t("codexSpeedDefault"),
+                    speedActive: t("codexSpeedActive"),
+                    speedOff: t("codexSpeedOff"),
+                    summary: t("codexSummary"),
+                    summaryDefault: t("codexSummaryDefault"),
+                    summaryAuto: t("codexSummaryAuto"),
+                    summaryConcise: t("codexSummaryConcise"),
+                    summaryDetailed: t("codexSummaryDetailed"),
+                    summaryNone: t("codexSummaryNone"),
+                  }}
+                />
+              )}
               {activeBackend === "opencode" && activeModelVariants.length > 0 && (
                 <ModelVariantPicker
                   value={activeModelParts.variant ?? "default"}
@@ -4627,20 +4754,27 @@ export default function App() {
         </div>}
       </main>
       {openFile && (
-        <div className="editor-backdrop">
+        <div className={`editor-layer${floatingPanelDragging ? " dragging" : ""}`}>
           <section
-            className="editor-panel"
+            ref={floatingPanelRef}
+            className={`editor-panel draggable${floatingPanelPos ? " moved" : ""}${floatingPanelDragging ? " dragging" : ""}`}
+            style={floatingPanelPos ? { left: floatingPanelPos.x, top: floatingPanelPos.y } : undefined}
             role="dialog"
-            aria-modal="true"
+            aria-modal="false"
             aria-label={openFile.path}
             onKeyDown={(event) => {
+              if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+                event.preventDefault();
+                if (openFile.editable && openFile.dirty) void saveFile();
+                return;
+              }
               if (openFile.editable && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
                 event.preventDefault();
                 focusFileSearch();
               }
             }}
           >
-            <div className="editor-toolbar">
+            <div className="editor-toolbar editor-drag-handle" title={t("dragFileWindow")} onPointerDown={startFloatingPanelDrag}>
               <div className="editor-name"><span className="file-icon markdown">{openFile.path.split(".").pop()?.slice(0, 3).toUpperCase()}</span>{openFile.path}{openFile.dirty && <span className="dirty-dot" />}</div>
               <div className="editor-actions">
                 {openFile.editable && (
@@ -4747,9 +4881,16 @@ export default function App() {
         </div>
       )}
       {openMedia && (
-        <div className="editor-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setOpenMedia(null); }}>
-          <section className="editor-panel media-panel" role="dialog" aria-modal="true" aria-label={openMedia.path}>
-            <div className="editor-toolbar">
+        <div className={`editor-layer${floatingPanelDragging ? " dragging" : ""}`}>
+          <section
+            ref={floatingPanelRef}
+            className={`editor-panel media-panel draggable${floatingPanelPos ? " moved" : ""}${floatingPanelDragging ? " dragging" : ""}`}
+            style={floatingPanelPos ? { left: floatingPanelPos.x, top: floatingPanelPos.y } : undefined}
+            role="dialog"
+            aria-modal="false"
+            aria-label={openMedia.path}
+          >
+            <div className="editor-toolbar editor-drag-handle" title={t("dragFileWindow")} onPointerDown={startFloatingPanelDrag}>
               <div className="editor-name"><span className="file-icon">{openMedia.kind.slice(0, 3).toUpperCase()}</span>{openMedia.path}</div>
               <div className="editor-actions">
                 <button

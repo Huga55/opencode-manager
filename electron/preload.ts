@@ -38,6 +38,10 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("project:set-favorite", project, favorite),
   setProjectCodexEffort: (project: string, effort: string) =>
     ipcRenderer.invoke("project:set-codex-effort", project, effort),
+  setProjectCodexServiceTier: (project: string, tier: string) =>
+    ipcRenderer.invoke("project:set-codex-service-tier", project, tier),
+  setProjectCodexSummary: (project: string, summary: string) =>
+    ipcRenderer.invoke("project:set-codex-summary", project, summary),
   setSessionGroup: (project: string, sessionId: string, group: string) =>
     ipcRenderer.invoke("session:set-group", project, sessionId, group),
   renameSessionGroup: (project: string, from: string, to: string) =>
@@ -48,6 +52,13 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("file:create-directory", project, name),
   listDirectory: (project: string, path: string) =>
     ipcRenderer.invoke("file:list-directory", project, path),
+  watchProjectFiles: (project: string | null) =>
+    ipcRenderer.invoke("file:watch", project),
+  onFilesChanged: (callback: (payload: { projectName: string }) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: { projectName: string }) => callback(payload);
+    ipcRenderer.on("files:changed", listener);
+    return () => ipcRenderer.removeListener("files:changed", listener);
+  },
   readFile: (project: string, path: string) =>
     ipcRenderer.invoke("file:read", project, path),
   openFileExternally: (project: string, path: string) =>

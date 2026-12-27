@@ -1477,6 +1477,8 @@ export class CodexManager extends EventEmitter {
     _messageId?: string,
     model?: string,
     effort?: string,
+    serviceTier?: string,
+    summary?: string,
   ): Promise<{ userMessageId: string }> {
     const server = await this.ensureServer(projectName, cwd);
     const state = this.ensureThreadState(projectName, threadId, cwd);
@@ -1513,6 +1515,9 @@ export class CodexManager extends EventEmitter {
       cwd,
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
+      // `null` explicitly clears a previously selected speed tier; omission would keep it.
+      ...(serviceTier !== undefined ? { serviceTier: serviceTier.trim() || null } : {}),
+      ...(summary !== undefined ? { summary: summary.trim() || "auto" } : {}),
     }, 60_000).catch((error) => {
       state.pendingLocalEcho = undefined;
       state.pendingTurnTaskId = undefined;
@@ -1608,12 +1613,56 @@ export class CodexManager extends EventEmitter {
       for (const item of data) {
         const id = str(item.id) ?? str(item.model) ?? str(item.displayName);
         if (!id) continue;
+        const variantDescriptions: Record<string, string> = {};
         const variants = arr(item.supportedReasoningEfforts).map((raw) => {
           const option = asObj(raw);
-          return str(option?.reasoningEffort) ?? str(option?.reasoning_effort) ?? str(raw);
+          const effort = str(option?.reasoningEffort) ?? str(option?.reasoning_effort) ?? str(raw);
+          const description = str(option?.description);
+          if (effort && description) variantDescriptions[effort] = description;
+          return effort;
         }).filter((value): value is string => Boolean(value));
         const defaultVariant = str(item.defaultReasoningEffort) ?? str(item.default_reasoning_effort);
-        entries.push({ id, variants: [...new Set(variants)], ...(defaultVariant ? { defaultVariant } : {}) });
+        const rawServiceTiers = arr(item.serviceTiers);
+        const parsedServiceTiers = rawServiceTiers
+          .map((raw) => {
+            const tier = asObj(raw);
+            const tierId = str(tier?.id);
+            if (!tierId) return null;
+            const name = str(tier?.name) ?? tierId;
+            const description = str(tier?.description);
+            return { id: tierId, name, ...(description ? { description } : {}) };
+          })
+          .filter((tier): tier is NonNullable<typeof tier> => Boolean(tier));
+        // Older app-server builds exposed only the id list via `additionalSpeedTiers`.
+        const legacyTiers = arr(item.additionalSpeedTiers ?? item.additional_speed_tiers)
+          .map((raw) => str(raw))
+          .filter((id): id is string => Boolean(id))
+          .map((id) => ({ id, name: id === "fast" ? "Fast" : id }));
+        const serviceTiers = parsedServiceTiers.length ? parsedServiceTiers : legacyTiers;
+        const defaultServiceTier = str(item.defaultServiceTier) ?? str(item.default_service_tier);
+        const description = str(item.description);
+        const displayName = str(item.displayName) ?? str(item.display_name);
+        const inputModalities = arr(item.inputModalities)
+          .map((value) => str(value))
+          .filter((value): value is string => Boolean(value));
+        const upgradeInfo = asObj(item.upgradeInfo) ?? asObj(item.upgrade_info);
+        const upgradeModel = str(item.upgrade) ?? str(upgradeInfo?.model);
+        const upgradeMessage = str(upgradeInfo?.message) ?? str(upgradeInfo?.upgradeCopy) ?? str(upgradeInfo?.upgrade_copy);
+        const isDefault = item.isDefault === true || item.is_default === true;
+        entries.push({
+          id,
+          variants: [...new Set(variants)],
+          ...(defaultVariant ? { defaultVariant } : {}),
+          ...(Object.keys(variantDescriptions).length ? { variantDescriptions } : {}),
+          ...(displayName ? { displayName } : {}),
+          ...(description ? { description } : {}),
+          ...(serviceTiers.length ? { serviceTiers } : {}),
+          ...(defaultServiceTier ? { defaultServiceTier } : {}),
+          ...(inputModalities.length ? { inputModalities } : {}),
+          ...(isDefault ? { isDefault } : {}),
+          ...(upgradeModel ? { upgradeModel } : {}),
+          ...(upgradeMessage ? { upgradeMessage } : {}),
+        });
       }
       if (entries.length) {
         this.modelCatalog = new Map(entries.map((entry) => [entry.id, entry]));
