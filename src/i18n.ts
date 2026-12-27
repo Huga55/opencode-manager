@@ -95,6 +95,7 @@ const en = {
   codexSummaryDetailed: "Detailed",
   codexSummaryNone: "None",
   codexWindowsSandboxError: "Codex could not start its Windows sandbox helper (helper_unknown_error: setup refresh had errors). This is a known Codex issue on Windows: update Codex CLI, or set `[windows] sandbox = \"unelevated\"` in %USERPROFILE%\\.codex\\config.toml, then fully restart Codex and this app.",
+  codexWindowsSandboxUnelevatedError: "Codex cannot prepare its Windows sandbox: the elevated helper failed, and the unelevated fallback cannot enforce deny-read restrictions. Update Codex CLI (for MXC sandbox support), fix elevated sandbox setup, or remove deny-read restrictions, then restart the app.",
   clearCommandOutput: "Clear command output",
   clearAllCommandOutputs: "Clear all command output",
   defaultModel: "Default model",
@@ -518,6 +519,7 @@ const ru: Record<keyof typeof en, string> = {
   codexSummaryDetailed: "Подробно",
   codexSummaryNone: "Без сводки",
   codexWindowsSandboxError: "Codex не смог запустить Windows sandbox helper (helper_unknown_error: setup refresh had errors). Это известная проблема Codex в Windows: обновите Codex CLI или укажите `[windows] sandbox = \"unelevated\"` в %USERPROFILE%\\.codex\\config.toml, затем полностью перезапустите Codex и приложение.",
+  codexWindowsSandboxUnelevatedError: "Codex не смог подготовить Windows sandbox: elevated helper упал, а fallback unelevated не поддерживает deny-read ограничения. Обновите Codex CLI (для поддержки MXC), почините elevated sandbox или уберите deny-read ограничения, затем перезапустите приложение.",
   clearCommandOutput: "Убрать вывод команды",
   clearAllCommandOutputs: "Очистить весь вывод команд",
   defaultModel: "Модель по умолчанию",
@@ -864,6 +866,9 @@ export function translate(
 }
 
 export function localizeError(message: string, language: Language): string {
+  if (/unelevated restricted-token sandbox|failed to prepare (?:fs|Windows) sandbox|refusing to run unsandboxed/i.test(message)) {
+    return translate(language, "codexWindowsSandboxUnelevatedError");
+  }
   if (/helper_unknown_error|setup refresh had errors|windows sandbox failed/i.test(message)) {
     return translate(language, "codexWindowsSandboxError");
   }

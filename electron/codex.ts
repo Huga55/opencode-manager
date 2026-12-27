@@ -214,13 +214,21 @@ export function isMissingCodexThreadError(error: unknown): boolean {
     || /thread\b.*\bnot found\b/.test(message);
 }
 
-/** Known Codex Windows elevated-sandbox regression (`helper_unknown_error` / setup refresh). */
+/** Known Codex Windows sandbox failures where another sandbox implementation may still work. */
 export function isCodexWindowsSandboxError(error: unknown): boolean {
   const message = errorMessageOf(error).toLowerCase();
   return message.includes("helper_unknown_error")
     || message.includes("setup refresh had errors")
-    || message.includes("windows sandbox failed");
+    || message.includes("windows sandbox failed")
+    || message.includes("failed to prepare fs sandbox")
+    || message.includes("failed to prepare windows sandbox")
+    || message.includes("windows unelevated restricted-token sandbox")
+    || message.includes("refusing to run unsandboxed")
+    || message.includes("apply deny-read acls")
+    || /unknown variant.*mxc|mxc.*(?:unavailable|unsupported|not available|not supported)/.test(message);
 }
+
+const WINDOWS_SANDBOX_FALLBACKS = ["mxc", "unelevated"] as const;
 
 function timestampMs(value: unknown): number | undefined {
   const n = num(value);
@@ -376,8 +384,8 @@ export class CodexManager extends EventEmitter {
   private enrichingThreads = new Set<string>();
   private enrichAttempts = new Map<string, number>();
   private pendingRequests = new Map<string, PendingRequest>();
-  /** Projects where Codex's elevated Windows sandbox helper failed; retry with unelevated. */
-  private windowsSandboxUnelevated = new Set<string>();
+  /** Projects whose default Windows sandbox failed; stores the working mode (mxc / unelevated). */
+  private windowsSandboxOverrides = new Map<string, string>();
   private cache?: ChatV2Cache;
   private cacheTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private cachedUsagePromises = new Map<string, Promise<{ usage?: ChatV2SessionUsage; tasks?: ChatV2TaskUsage[] } | undefined>>();
@@ -1238,46 +1246,53 @@ export class CodexManager extends EventEmitter {
     return { id: created.id, ...(created.title ? { title: created.title } : {}) };
   }
 
+  private async withWindowsSandboxFallback<T>(
+    projectName: string,
+    action: string,
+    send: (sandboxMode: string | undefined) => Promise<T>,
+  ): Promise<T> {
+    const preferred = this.windowsSandboxOverrides.get(projectName);
+    const candidates: Array<string | undefined> = preferred
+      ? [preferred, ...WINDOWS_SANDBOX_FALLBACKS.filter((mode) => mode !== preferred)]
+      : [undefined, ...WINDOWS_SANDBOX_FALLBACKS];
+    let lastError: unknown;
+    for (let index = 0; index < candidates.length; index += 1) {
+      const mode = candidates[index];
+      try {
+        const result = await send(mode);
+        if (mode) this.windowsSandboxOverrides.set(projectName, mode);
+        else this.windowsSandboxOverrides.delete(projectName);
+        if (index > 0 && mode) this.log(`${action} succeeded with ${mode} Windows sandbox project=${projectName}`);
+        return result;
+      } catch (error) {
+        lastError = error;
+        if (!isCodexWindowsSandboxError(error)) throw error;
+        const nextMode = candidates[index + 1];
+        if (!nextMode) break;
+        this.log(`${action} Windows sandbox failed with mode=${mode ?? "default"}, retrying with ${nextMode} project=${projectName}: ${errorMessageOf(error)}`);
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  }
+
   private async resumeThread(server: CodexServer, projectName: string, params: Record<string, unknown>): Promise<unknown> {
     const baseConfig = asObj(params.config) ?? {};
-    const useOverride = this.windowsSandboxUnelevated.has(projectName);
-    const send = (unelevated: boolean) => this.request(server, "thread/resume", {
+    return this.withWindowsSandboxFallback(projectName, "thread/resume", (sandboxMode) => this.request(server, "thread/resume", {
       ...params,
-      ...(unelevated ? { config: { ...baseConfig, "windows.sandbox": "unelevated" } } : {}),
-    }, 60_000);
-    try {
-      return await send(useOverride);
-    } catch (error) {
-      if (useOverride || !isCodexWindowsSandboxError(error)) throw error;
-      this.log(`thread/resume Windows sandbox helper failed, retrying with unelevated project=${projectName} thread=${str(params.threadId) ?? "?"}: ${errorMessageOf(error)}`);
-      const result = await send(true);
-      this.windowsSandboxUnelevated.add(projectName);
-      this.log(`thread/resume succeeded with unelevated sandbox project=${projectName}`);
-      return result;
-    }
+      ...(sandboxMode ? { config: { ...baseConfig, "windows.sandbox": sandboxMode } } : {}),
+    }, 60_000));
   }
 
   /** Start a fresh Codex thread; used for new chats and for recovering a lost thread id. */
   private async startThread(projectName: string, cwd: string, title?: string, model?: string): Promise<{ id: string; title?: string }> {
     const server = await this.ensureServer(projectName, cwd);
-    const useOverride = this.windowsSandboxUnelevated.has(projectName);
-    const send = (unelevated: boolean) => this.request(server, "thread/start", {
+    const result = await this.withWindowsSandboxFallback(projectName, "thread/start", (sandboxMode) => this.request(server, "thread/start", {
       cwd,
       ...(model ? { model } : {}),
-      ...(unelevated ? { config: { "windows.sandbox": "unelevated" } } : {}),
+      ...(sandboxMode ? { config: { "windows.sandbox": sandboxMode } } : {}),
       serviceName: "opencode_manager",
       dynamicTools: [OPENCODE_DELEGATE_TOOL],
-    }, 60_000);
-    let result: unknown;
-    try {
-      result = await send(useOverride);
-    } catch (error) {
-      if (useOverride || !isCodexWindowsSandboxError(error)) throw error;
-      this.log(`thread/start Windows sandbox helper failed, retrying with unelevated project=${projectName}: ${errorMessageOf(error)}`);
-      result = await send(true);
-      this.windowsSandboxUnelevated.add(projectName);
-      this.log(`thread/start succeeded with unelevated sandbox project=${projectName}`);
-    }
+    }, 60_000));
     const thread = asObj(asObj(result)?.thread);
     const id = str(thread?.id);
     if (!id) throw new Error("Codex did not return a thread id.");

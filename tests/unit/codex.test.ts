@@ -197,12 +197,25 @@ rl.on("line", (line) => {
       send({ id: msg.id, error: { code: -32000, message: "thread not found: thr_missing" } });
       return;
     }
-    if (msg.params.threadId === "thr_sandbox_broken" && msg.params.config?.["windows.sandbox"] !== "unelevated") {
-      send({ id: msg.id, error: { code: -32000, message: "error resuming thread: failed to load AGENTS.md instructions for environment 'local': fs sandbox helper failed with status exit code: 1: windows sandbox failed: helper_unknown_error: setup refresh had errors" } });
-      return;
+    if (msg.params.threadId === "thr_sandbox_broken") {
+      const mode = msg.params.config?.["windows.sandbox"];
+      if (mode === "mxc") {
+        send({ id: msg.id, error: { code: -32000, message: "windows sandbox failed: mxc is not supported on this device" } });
+        return;
+      }
+      if (mode !== "unelevated") {
+        send({ id: msg.id, error: { code: -32000, message: "error resuming thread: failed to load AGENTS.md instructions for environment 'local': fs sandbox helper failed with status exit code: 1: windows sandbox failed: helper_unknown_error: setup refresh had errors" } });
+        return;
+      }
+    }
+    if (msg.params.threadId === "thr_sandbox_mxc") {
+      if (msg.params.config?.["windows.sandbox"] !== "mxc") {
+        send({ id: msg.id, error: { code: -32000, message: "error resuming thread: failed to load AGENTS.md instructions for environment 'local': fs sandbox helper failed with status exit code: 1: windows sandbox failed: helper_unknown_error: setup refresh had errors" } });
+        return;
+      }
     }
     if (msg.params.threadId === "thr_sandbox_always_broken") {
-      send({ id: msg.id, error: { code: -32000, message: "error resuming thread: failed to load AGENTS.md instructions for environment 'local': fs sandbox helper failed with status exit code: 1: windows sandbox failed: helper_unknown_error: setup refresh had errors" } });
+      send({ id: msg.id, error: { code: -32000, message: "error resuming thread: failed to load AGENTS.md instructions for environment 'local': failed to prepare fs sandbox: failed to prepare Windows sandbox: windows unelevated restricted-token sandbox cannot enforce deny-read restrictions directly; refusing to run unsandboxed" } });
       return;
     }
     if (msg.params.threadId === "thr_stale_history") {
@@ -672,6 +685,19 @@ test("Codex stdout decoding preserves Cyrillic split across pipe chunks", async 
     const text = assistant?.parts.find((part) => part.kind === "text")?.text;
     assert.equal(text, "Привет, мир! Проверка кириллицы.");
     assert.equal(text?.includes("\uFFFD"), false);
+  } finally {
+    await manager.shutdown();
+    await fake.cleanup();
+  }
+});
+
+test("Codex retries the Windows sandbox chain and prefers MXC when available", async () => {
+  const fake = await createFakeCodex();
+  const manager = new CodexManager({ executable: fake.executable, log: () => undefined });
+  try {
+    const cwd = process.cwd();
+    const ensured = await manager.ensureThread(PROJECT, cwd, "thr_sandbox_mxc", "MXC chat", undefined);
+    assert.equal(ensured.id, "thr_sandbox_mxc");
   } finally {
     await manager.shutdown();
     await fake.cleanup();
