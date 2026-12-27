@@ -214,6 +214,14 @@ export function isMissingCodexThreadError(error: unknown): boolean {
     || /thread\b.*\bnot found\b/.test(message);
 }
 
+/** Known Codex Windows elevated-sandbox regression (`helper_unknown_error` / setup refresh). */
+export function isCodexWindowsSandboxError(error: unknown): boolean {
+  const message = errorMessageOf(error).toLowerCase();
+  return message.includes("helper_unknown_error")
+    || message.includes("setup refresh had errors")
+    || message.includes("windows sandbox failed");
+}
+
 function timestampMs(value: unknown): number | undefined {
   const n = num(value);
   if (n === undefined || n <= 0) return undefined;
@@ -368,6 +376,8 @@ export class CodexManager extends EventEmitter {
   private enrichingThreads = new Set<string>();
   private enrichAttempts = new Map<string, number>();
   private pendingRequests = new Map<string, PendingRequest>();
+  /** Projects where Codex's elevated Windows sandbox helper failed; retry with unelevated. */
+  private windowsSandboxUnelevated = new Set<string>();
   private cache?: ChatV2Cache;
   private cacheTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private cachedUsagePromises = new Map<string, Promise<{ usage?: ChatV2SessionUsage; tasks?: ChatV2TaskUsage[] } | undefined>>();
@@ -1205,11 +1215,11 @@ export class CodexManager extends EventEmitter {
       server.threads.add(existingThreadId);
       if (!state.loaded) {
         try {
-          const result = await this.request(server, "thread/resume", {
+          const result = await this.resumeThread(server, projectName, {
             threadId: existingThreadId,
             ...(model ? { model } : {}),
             cwd,
-          }, 60_000);
+          });
           this.applyThreadPayload(state, result, server);
           state.loaded = true;
         } catch (error) {
@@ -1228,15 +1238,46 @@ export class CodexManager extends EventEmitter {
     return { id: created.id, ...(created.title ? { title: created.title } : {}) };
   }
 
+  private async resumeThread(server: CodexServer, projectName: string, params: Record<string, unknown>): Promise<unknown> {
+    const baseConfig = asObj(params.config) ?? {};
+    const useOverride = this.windowsSandboxUnelevated.has(projectName);
+    const send = (unelevated: boolean) => this.request(server, "thread/resume", {
+      ...params,
+      ...(unelevated ? { config: { ...baseConfig, "windows.sandbox": "unelevated" } } : {}),
+    }, 60_000);
+    try {
+      return await send(useOverride);
+    } catch (error) {
+      if (useOverride || !isCodexWindowsSandboxError(error)) throw error;
+      this.log(`thread/resume Windows sandbox helper failed, retrying with unelevated project=${projectName} thread=${str(params.threadId) ?? "?"}: ${errorMessageOf(error)}`);
+      const result = await send(true);
+      this.windowsSandboxUnelevated.add(projectName);
+      this.log(`thread/resume succeeded with unelevated sandbox project=${projectName}`);
+      return result;
+    }
+  }
+
   /** Start a fresh Codex thread; used for new chats and for recovering a lost thread id. */
   private async startThread(projectName: string, cwd: string, title?: string, model?: string): Promise<{ id: string; title?: string }> {
     const server = await this.ensureServer(projectName, cwd);
-    const result = await this.request(server, "thread/start", {
+    const useOverride = this.windowsSandboxUnelevated.has(projectName);
+    const send = (unelevated: boolean) => this.request(server, "thread/start", {
       cwd,
       ...(model ? { model } : {}),
+      ...(unelevated ? { config: { "windows.sandbox": "unelevated" } } : {}),
       serviceName: "opencode_manager",
       dynamicTools: [OPENCODE_DELEGATE_TOOL],
     }, 60_000);
+    let result: unknown;
+    try {
+      result = await send(useOverride);
+    } catch (error) {
+      if (useOverride || !isCodexWindowsSandboxError(error)) throw error;
+      this.log(`thread/start Windows sandbox helper failed, retrying with unelevated project=${projectName}: ${errorMessageOf(error)}`);
+      result = await send(true);
+      this.windowsSandboxUnelevated.add(projectName);
+      this.log(`thread/start succeeded with unelevated sandbox project=${projectName}`);
+    }
     const thread = asObj(asObj(result)?.thread);
     const id = str(thread?.id);
     if (!id) throw new Error("Codex did not return a thread id.");
@@ -1416,11 +1457,11 @@ export class CodexManager extends EventEmitter {
     server.threads.add(threadId);
     if (!state.loaded || !state.historyLoaded) {
       try {
-        const result = await this.request(server, "thread/resume", {
+        const result = await this.resumeThread(server, projectName, {
           threadId,
           ...(state.model?.id ? { model: state.model.id } : {}),
           cwd,
-        }, 60_000);
+        });
         this.applyThreadPayload(state, result, server);
       } catch (error) {
         this.log(`thread/resume failed thread=${threadId}: ${errorMessageOf(error)}`);

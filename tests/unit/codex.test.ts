@@ -197,7 +197,11 @@ rl.on("line", (line) => {
       send({ id: msg.id, error: { code: -32000, message: "thread not found: thr_missing" } });
       return;
     }
-    if (msg.params.threadId === "thr_sandbox_broken") {
+    if (msg.params.threadId === "thr_sandbox_broken" && msg.params.config?.["windows.sandbox"] !== "unelevated") {
+      send({ id: msg.id, error: { code: -32000, message: "error resuming thread: failed to load AGENTS.md instructions for environment 'local': fs sandbox helper failed with status exit code: 1: windows sandbox failed: helper_unknown_error: setup refresh had errors" } });
+      return;
+    }
+    if (msg.params.threadId === "thr_sandbox_always_broken") {
       send({ id: msg.id, error: { code: -32000, message: "error resuming thread: failed to load AGENTS.md instructions for environment 'local': fs sandbox helper failed with status exit code: 1: windows sandbox failed: helper_unknown_error: setup refresh had errors" } });
       return;
     }
@@ -728,6 +732,44 @@ test("host recreates a Codex thread that disappears before turn/start and retrie
   }
 });
 
+test("host retries a Codex resume with an unelevated Windows sandbox and sends the prompt", async () => {
+  const fake = await createFakeCodex();
+  const dir = await mkdtemp(path.join(tmpdir(), "codex-host-sandbox-retry-"));
+  const workspace = path.join(dir, "workspace");
+  await mkdir(path.join(workspace, PROJECT), { recursive: true });
+  const host = new OpenCodeHost({ userDataPath: path.join(dir, "user-data"), codexPath: fake.executable, log: () => undefined });
+  try {
+    await host.saveState({
+      workspacePath: workspace,
+      projects: [{
+        name: PROJECT,
+        model: "opencode/big-pickle",
+        backend: "codex",
+        activeSessionId: "s1",
+        sessions: [{ id: "s1", backend: "codex", codexThreadId: "thr_sandbox_broken", title: "Retry thread", updatedAt: 1, messages: [] }],
+      }],
+      workspaceProjects: {},
+      sandbox: false,
+      sandboxPath: "",
+      syncEnabled: false,
+    });
+    let completed = false;
+    host.on("v2-event", (event: ChatV2Event) => {
+      if (event.type === "session" && event.sessionId === "s1" && event.state.status === "completed") completed = true;
+    });
+    await host.promptV2(PROJECT, "s1", "hello with sandbox fallback", false);
+    for (let attempt = 0; attempt < 100 && !completed; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(completed, true);
+    assert.equal((await host.loadState()).projects[0]?.sessions[0]?.codexThreadId, "thr_sandbox_broken");
+    const snapshot = await host.getV2Snapshot(PROJECT, "s1", false);
+    assert.equal(snapshot.messages.some((message) => message.role === "assistant"), true);
+  } finally {
+    await host.shutdown();
+    await fake.cleanup();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("host opens cached Codex history when the Windows sandbox helper blocks resume", async () => {
   const fake = await createFakeCodex();
   const dir = await mkdtemp(path.join(tmpdir(), "codex-host-sandbox-"));
@@ -739,18 +781,18 @@ test("host opens cached Codex history when the Windows sandbox helper blocks res
   await cache.save({
     projectName: PROJECT,
     mode: "local",
-    sessionId: "thr_sandbox_broken",
+    sessionId: "thr_sandbox_always_broken",
     sessionUpdatedAt: now,
     title: "Cached thread",
     messageCount: 1,
     messages: [{
       id: "cached_assistant",
-      sessionId: "thr_sandbox_broken",
+      sessionId: "thr_sandbox_always_broken",
       role: "assistant",
       status: "completed",
       createdAt: now,
       updatedAt: now,
-      parts: [{ id: "cached_assistant:text:0", messageId: "cached_assistant", sessionId: "thr_sandbox_broken", kind: "text", text: "Cached answer", createdAt: now }],
+      parts: [{ id: "cached_assistant:text:0", messageId: "cached_assistant", sessionId: "thr_sandbox_always_broken", kind: "text", text: "Cached answer", createdAt: now }],
     }],
   });
   const host = new OpenCodeHost({ userDataPath: userData, codexPath: fake.executable, log: () => undefined });
@@ -762,7 +804,7 @@ test("host opens cached Codex history when the Windows sandbox helper blocks res
         model: "opencode/big-pickle",
         backend: "codex",
         activeSessionId: "s1",
-        sessions: [{ id: "s1", backend: "codex", codexThreadId: "thr_sandbox_broken", title: "Lost thread", updatedAt: 1, messages: [] }],
+        sessions: [{ id: "s1", backend: "codex", codexThreadId: "thr_sandbox_always_broken", title: "Lost thread", updatedAt: 1, messages: [] }],
       }],
       workspaceProjects: {},
       sandbox: false,
