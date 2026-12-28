@@ -54,6 +54,8 @@ export type CodexManagerOptions = {
   executable?: string;
   /** Execute a delegated task through the project's OpenCode backend and return its answer. */
   delegateToOpenCode?: (request: CodexDelegationRequest) => Promise<string>;
+  /** Codex cancelled a dynamic tool call without waiting for its response. */
+  onDelegateCancelled?: (projectName: string) => void;
 };
 
 const OPENCODE_DELEGATE_TOOL = {
@@ -63,8 +65,8 @@ const OPENCODE_DELEGATE_TOOL = {
     "Delegate a self-contained subtask to the OpenCode agent running on the same project.",
     "OpenCode uses the user's OpenCode model and quota, works on the same files, and returns its final answer to you.",
     "Use it to save Codex quota on mechanical edits, documentation, test runs, repository searches/summaries, or independent verification.",
-    "Each call starts with empty OpenCode context by default (context: \"fresh\") and discards its temporary session afterwards.",
-    "Use context: \"continue\" when a follow-up task should reuse the same hidden OpenCode conversation from earlier calls by this same Codex thread/subagent; the first \"continue\" call starts that conversation and later ones keep its context. A \"fresh\" call resets any kept conversation for this caller.",
+    "Each call starts with empty OpenCode context by default (context: \"fresh\"), resetting any earlier hidden conversation for this caller; the latest hidden session is kept so follow-up questions (for example, asking what the worker did) can reuse its transcript.",
+    "Use context: \"continue\" when a follow-up task or question should reuse the same hidden OpenCode conversation from earlier calls by this same Codex thread/subagent; the first \"continue\" call starts that conversation and later ones keep its context. A \"fresh\" call resets any kept conversation for this caller.",
     "Never keep a delegation open just to wait or poll: if an external event is not ready, have the worker return a short WAITING status instead of busy-waiting, and do not call this tool repeatedly to poll.",
     "This tool is synchronous and has no later callback: once it returns, OpenCode cannot notify you or resume on its own. Never tell the user you are waiting for a later OpenCode notification; continue now, or call this tool again later (optionally with context: \"continue\") when needed.",
     "Different Codex subagents have separate OpenCode conversations.",
@@ -552,13 +554,24 @@ export class CodexManager extends EventEmitter {
     };
     this.servers.set(projectName, server);
     let stderr = "";
+    let stderrCarry = "";
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
     child.stderr.on("data", (chunk: Buffer) => {
       const text = stderrDecoder.write(chunk);
       stderr = `${stderr}${text}`.slice(-2000);
-      for (const line of text.split(/\r?\n/)) {
+      stderrCarry += text;
+      const lines = stderrCarry.split(/\r?\n/);
+      stderrCarry = lines.pop() ?? "";
+      for (const line of lines) {
         if (line.trim()) this.log(`stderr: ${line.slice(0, 500)}`);
+        if (line.includes("dynamic tool call was cancelled before receiving a response")) {
+          try {
+            this.opts.onDelegateCancelled?.(projectName);
+          } catch (error) {
+            this.log(`onDelegateCancelled failed: ${errorMessageOf(error)}`);
+          }
+        }
       }
     });
     child.stdout.on("data", (chunk: Buffer) => this.handleStdout(server, stdoutDecoder.write(chunk)));

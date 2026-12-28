@@ -964,6 +964,12 @@ export class OpenCodeHost extends EventEmitter {
         log: (message) => this.logLine(message),
         executable: this.codexPath,
         delegateToOpenCode: (request) => this.delegateToOpenCode(request),
+        onDelegateCancelled: (projectName) => {
+          this.cancelDelegations(
+            (delegation) => delegation.projectName === projectName,
+            "Codex cancelled dynamic tool call.",
+          );
+        },
       });
       this.codex.on("runtime", (status: { projectName: string; mode: "local"; state: string; startedAt?: number }) => {
         this.emit("runtime", status);
@@ -1885,14 +1891,14 @@ export class OpenCodeHost extends EventEmitter {
       }
       const activeSessionId = sessionId;
       this.delegatedOpenCodeSessions.add(activeSessionId);
-      if (request.context === "continue") {
-        this.delegatedOpenCodePersistent.set(persistentKey, {
-          projectName: project.name,
-          sessionId: activeSessionId,
-          rootThreadId,
-          callerThreadId: request.threadId,
-        });
-      }
+      // Keep the latest hidden conversation even after a fresh run so a follow-up
+      // `context: "continue"` can ask the same worker what it did. The next fresh call resets it.
+      this.delegatedOpenCodePersistent.set(persistentKey, {
+        projectName: project.name,
+        sessionId: activeSessionId,
+        rootThreadId,
+        callerThreadId: request.threadId,
+      });
       let listener: ((event: V2Event) => void) | undefined;
       let abortListener: (() => void) | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -2055,22 +2061,20 @@ export class OpenCodeHost extends EventEmitter {
           .trim() ?? "";
         if (!text) throw new Error("OpenCode finished without a text response.");
         const result = text.length > 16_000 ? `${text.slice(0, 16_000)}\n…(truncated; ask for a narrower summary if needed)` : text;
-        if (request.context === "continue") keepPersistent = true;
-        this.logLine(`[codex] delegate opencode done project=${project.name} call=${request.callId} context=${request.context}${keepPersistent ? " kept=1" : ""} chars=${result.length}`);
+        keepPersistent = true;
+        this.logLine(`[codex] delegate opencode done project=${project.name} call=${request.callId} context=${request.context} kept=1 chars=${result.length}`);
         return result;
       } catch (error) {
-        if (signal.aborted) {
-          // Keep partial work so a follow-up `context: "continue"` can ask the same hidden worker
-          // what it did instead of spawning a blank session that has no memory of the run.
-          keepPersistent = true;
-          this.delegatedOpenCodePersistent.set(persistentKey, {
-            projectName: project.name,
-            sessionId: activeSessionId,
-            rootThreadId,
-            callerThreadId: request.threadId,
-          });
-          this.logLine(`[codex] delegate opencode cancelled project=${project.name} call=${request.callId} kept=1 reason=${error instanceof Error ? error.message : String(error)}`);
-        }
+        // Keep partial work on cancellation/error so a follow-up `context: "continue"` can ask
+        // the same hidden worker what it did instead of spawning a blank session with no memory.
+        keepPersistent = true;
+        this.delegatedOpenCodePersistent.set(persistentKey, {
+          projectName: project.name,
+          sessionId: activeSessionId,
+          rootThreadId,
+          callerThreadId: request.threadId,
+        });
+        this.logLine(`[codex] delegate opencode ${signal.aborted ? "cancelled" : "failed"} project=${project.name} call=${request.callId} kept=1 reason=${error instanceof Error ? error.message : String(error)}`);
         if (!interrupted) {
           interrupted = true;
           await mgr.interrupt(project.name, cwd, sbx, activeSessionId).catch((interruptError: unknown) => {
