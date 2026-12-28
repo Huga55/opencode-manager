@@ -1154,14 +1154,14 @@ export default function App() {
     const offFilesChanged = window.opencode.onFilesChanged?.((payload) => {
       if (payload.projectName === selectedProject) scheduleRefresh();
     });
-    void window.opencode.watchProjectFiles?.(selectedProject).catch(() => undefined);
+    void window.opencode.watchProjectFiles?.(selectedProject)?.catch(() => undefined);
     window.addEventListener("focus", scheduleRefresh);
     return () => {
       cancelled = true;
       if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
       offFilesChanged?.();
       window.removeEventListener("focus", scheduleRefresh);
-      void window.opencode.watchProjectFiles?.(null).catch(() => undefined);
+      void window.opencode.watchProjectFiles?.(null)?.catch(() => undefined);
     };
   }, [refreshFileTree, selectedProject]);
 
