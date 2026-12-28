@@ -499,6 +499,7 @@ export default function App() {
       return next;
     });
   }, []);
+  const isV2ActivityOpen = useCallback((key: string) => expandedV2Activities.has(key), [expandedV2Activities]);
   // OpenCode runs subagents in background child sessions: the parent execution can already be
   // `completed` while the child keeps working and spending tokens.
   const activeBackgroundJobs = (v2SessionState?.backgroundJobs ?? []).filter((job) => job.status === "running");
@@ -507,7 +508,7 @@ export default function App() {
   // A run is "active" while the prompt request itself is in flight or OpenCode reports progress.
   const v2RunActive = v2Busy || hasRunningSubagents || hasRunningBackgroundJobs || v2SessionState?.status === "running" || v2SessionState?.status === "starting" || v2SessionState?.status === "waiting";
   const backendLocked = !session || v2Loading || !v2Snapshot || (v2Snapshot.messages?.length ?? 0) > 0 || v2RunActive;
-  const t = (key: TranslationKey, values?: Record<string, string | number>) => translate(language, key, values);
+  const t = useCallback((key: TranslationKey, values?: Record<string, string | number>) => translate(language, key, values), [language]);
   const contextTitle = contextPercent === undefined
     ? undefined
     : `${t("contextUsageHint", { percent: contextPercent })}${(contextUsage?.compactionCount ?? 0) > 0
@@ -4252,7 +4253,7 @@ export default function App() {
                         <div key={item.key} className="v2-activity-standalone">
                           <V2ActivityBlock
                             activity={item}
-                            isOpen={(key) => expandedV2Activities.has(key)}
+                            isOpen={isV2ActivityOpen}
                             onToggle={toggleV2Activity}
                             language={language}
                           />

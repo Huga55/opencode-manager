@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from "react";
+import { memo, useMemo, type ReactNode } from "react";
 import {
   parseMarkdown,
   type MarkdownBlock,
@@ -123,7 +123,7 @@ function renderBlocks(blocks: MarkdownBlock[], keyPrefix = "b", context: RenderC
  * Render assistant text as safe Markdown. Parsing errors (or any unexpected AST issue) fall back
  * to the raw preformatted text, so partial streaming output and error-like text never disappear.
  */
-export function ChatMarkdown({ text, className, onOpenMedia }: ChatMarkdownProps) {
+function ChatMarkdownImpl({ text, className, onOpenMedia }: ChatMarkdownProps) {
   const blocks = useMemo(() => {
     try {
       return parseMarkdown(text);
@@ -135,3 +135,5 @@ export function ChatMarkdown({ text, className, onOpenMedia }: ChatMarkdownProps
   const context: RenderContext = onOpenMedia ? { onOpenMedia } : {};
   return <div className={`v2-markdown ${className ?? ""}`.trim()}>{renderBlocks(blocks, "b", context)}</div>;
 }
+
+export const ChatMarkdown = memo(ChatMarkdownImpl);

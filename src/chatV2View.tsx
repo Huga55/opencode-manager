@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { Check, ChevronRight, Copy, LoaderCircle, Terminal } from "lucide-react";
 import {
   buildV2Feed,
@@ -17,7 +17,7 @@ import { ChatMarkdown } from "./chatMarkdown";
 import { rawMarkdownText, type MarkdownLocalMedia } from "./markdownParser";
 
 /** One normalized OpenCode part. Shared by normal messages, activity groups and actions. */
-export function V2PartContent({ part, markdown = false, onOpenMedia }: {
+function V2PartContentImpl({ part, markdown = false, onOpenMedia }: {
   part: ChatV2Part;
   markdown?: boolean;
   onOpenMedia?: (media: MarkdownLocalMedia) => void;
@@ -79,7 +79,7 @@ function ActionRow({ action, isOpen, onToggle, language }: {
   );
 }
 
-export function V2ActivityBlock({ activity, isOpen, onToggle, language }: {
+function V2ActivityBlockImpl({ activity, isOpen, onToggle, language }: {
   activity: ChatV2Activity;
   isOpen: (key: string) => boolean;
   onToggle: (key: string) => void;
@@ -134,7 +134,7 @@ function finishedStatusLabel(language: Language, status: ChatV2Subagent["status"
   return subagentStatusLabel(language, status);
 }
 
-export function V2SubagentList({ subagents, projectName, snapshots, language, renderMarkdown = true, onOpenMedia }: {
+function V2SubagentListImpl({ subagents, projectName, snapshots, language, renderMarkdown = true, onOpenMedia }: {
   subagents: ChatV2Subagent[];
   projectName: string;
   snapshots: Record<string, ChatV2Snapshot | undefined>;
@@ -214,7 +214,7 @@ function backgroundJobPrimary(job: ChatV2BackgroundJob): string {
  * shell/image/video/subagent job is still running and will wake the agent when it completes.
  * Showing this card makes that wait visible instead of looking like a crashed/idle session.
  */
-export function V2BackgroundJobsCard({ jobs, language }: {
+function V2BackgroundJobsCardImpl({ jobs, language }: {
   jobs: ChatV2BackgroundJob[];
   language: Language;
 }) {
@@ -248,7 +248,7 @@ export function V2BackgroundJobsCard({ jobs, language }: {
  * in the background; the parent turn ends immediately, so without this card the chat looks idle
  * while the child keeps working (and spending tokens).
  */
-export function V2SubagentCard({ subagent, snapshot, language, renderMarkdown = true, onOpenMedia }: {
+function V2SubagentCardImpl({ subagent, snapshot, language, renderMarkdown = true, onOpenMedia }: {
   subagent: ChatV2Subagent;
   snapshot?: ChatV2Snapshot;
   language: Language;
@@ -312,7 +312,7 @@ export function V2SubagentCard({ subagent, snapshot, language, renderMarkdown = 
 }
 
 /** Visible subagent-like card for a task Codex delegated to OpenCode. */
-export function V2DelegationCard({ item, language, renderMarkdown = true, onOpenMedia }: {
+function V2DelegationCardImpl({ item, language, renderMarkdown = true, onOpenMedia }: {
   item: ChatV2Delegation;
   language: Language;
   renderMarkdown?: boolean;
@@ -406,7 +406,7 @@ export function V2DelegationCard({ item, language, renderMarkdown = true, onOpen
   );
 }
 
-export function V2FeedMessage({ item, language, sending, renderMarkdown = true, onOpenMedia }: {
+function V2FeedMessageImpl({ item, language, sending, renderMarkdown = true, onOpenMedia }: {
   item: ChatV2FeedMessage;
   language: Language;
   /** The optimistic user row is still being delivered to OpenCode. */
@@ -500,7 +500,7 @@ function UsageRow({ label, usage, language, nested = false, emphasis = false }: 
 }
 
 /** Per-task token/cost summary shown under the answer, expandable to orchestrator/subagents. */
-export function V2TaskUsageSummary({ task, language }: { task: ChatV2TaskUsage; language: Language }) {
+function V2TaskUsageSummaryImpl({ task, language }: { task: ChatV2TaskUsage; language: Language }) {
   if (!hasUsage(task.total)) return null;
   const subagentIds = new Set(task.subagents.map((subagent) => subagent.sessionId));
   return (
@@ -530,7 +530,7 @@ export function V2TaskUsageSummary({ task, language }: { task: ChatV2TaskUsage; 
 }
 
 /** Session-wide total badge in the chat toolbar with orchestrator/subagent breakdown. */
-export function V2SessionUsageBadge({ usage, language }: { usage: ChatV2SessionUsage | undefined; language: Language }) {
+function V2SessionUsageBadgeImpl({ usage, language }: { usage: ChatV2SessionUsage | undefined; language: Language }) {
   if (!usage || !hasUsage(usage.total)) return null;
   const tokens = formatTokenCount(usageTotalTokens(usage.total));
   const cost = formatUsageCost(usage.total.cost);
@@ -555,3 +555,15 @@ export function V2SessionUsageBadge({ usage, language }: { usage: ChatV2SessionU
     </details>
   );
 }
+
+// Keep stable transcript rows from re-rendering while the user types in the composer or edits
+// unrelated UI state. Props are objects owned by the memoized Chat v2 store/feed.
+export const V2PartContent = memo(V2PartContentImpl);
+export const V2ActivityBlock = memo(V2ActivityBlockImpl);
+export const V2SubagentList = memo(V2SubagentListImpl);
+export const V2BackgroundJobsCard = memo(V2BackgroundJobsCardImpl);
+export const V2SubagentCard = memo(V2SubagentCardImpl);
+export const V2DelegationCard = memo(V2DelegationCardImpl);
+export const V2FeedMessage = memo(V2FeedMessageImpl);
+export const V2TaskUsageSummary = memo(V2TaskUsageSummaryImpl);
+export const V2SessionUsageBadge = memo(V2SessionUsageBadgeImpl);
