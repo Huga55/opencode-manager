@@ -2060,7 +2060,7 @@ export class OpenCodeHost extends EventEmitter {
           .join("\n\n")
           .trim() ?? "";
         if (!text) throw new Error("OpenCode finished without a text response.");
-        const result = text.length > 16_000 ? `${text.slice(0, 16_000)}\n…(truncated; ask for a narrower summary if needed)` : text;
+        const result = text.length > 64_000 ? `${text.slice(0, 64_000)}\n…(truncated; ask for a narrower summary or write the rest to a file)` : text;
         keepPersistent = true;
         this.logLine(`[codex] delegate opencode done project=${project.name} call=${request.callId} context=${request.context} kept=1 chars=${result.length}`);
         return result;
