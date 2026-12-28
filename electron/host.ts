@@ -176,6 +176,22 @@ function effectiveV2Status(state: ChatV2SessionState): ChatV2SessionState["statu
     : state.status;
 }
 
+type DelegationQueueItem = {
+  run: (signal: AbortSignal) => Promise<string>;
+  signal: AbortSignal;
+  resolve: (value: string) => void;
+  reject: (error: Error) => void;
+  started: boolean;
+  cleanupAbort?: () => void;
+};
+
+type ActiveDelegation = {
+  projectName: string;
+  threadId: string;
+  rootThreadId: string;
+  cancel: (reason?: string) => void;
+};
+
 const DELEGATED_WORKER_RULES = [
   "[Runtime rules from OpenCode Manager]",
   "This is a synchronous one-shot delegation: Codex will not receive any later callback or notification from you after you answer, so never end with 'I will report later'.",
@@ -279,7 +295,10 @@ export class OpenCodeHost extends EventEmitter {
   private delegatedOpenCodeSessions = new Set<string>();
   /** Kept hidden OpenCode conversations for `context: "continue"` delegations, keyed by project + Codex thread. */
   private delegatedOpenCodePersistent = new Map<string, { projectName: string; sessionId: string; rootThreadId: string; callerThreadId: string }>();
-  private delegationChain: Promise<void> = Promise.resolve();
+  /** Serialized delegated runs per project; separate projects can run in parallel. */
+  private delegatedOpenCodeQueues = new Map<string, { running: boolean; items: DelegationQueueItem[] }>();
+  /** Delegation calls currently queued or running, so Codex interrupts can cancel them. */
+  private activeDelegations = new Map<string, ActiveDelegation>();
   /** One writing agent per project+backend; prevents Codex and OpenCode editing simultaneously. */
   private projectRunLocks = new Map<string, { backend: AgentBackend; sessions: Set<string> }>();
   private v2PartRouter = new V2PartRouter();
@@ -467,6 +486,7 @@ export class OpenCodeHost extends EventEmitter {
     if (!project || sessionIndex < 0) throw new Error("Session not found.");
     const session = project.sessions[sessionIndex];
     if (sessionBackend(session) === "codex") {
+      if (session.codexThreadId) this.cancelCodexDelegations(projectName, session.codexThreadId, "Codex session deleted.");
       if (session.codexThreadId) await this.getCodex().deleteSession(projectName, session.codexThreadId).catch((error) => this.logLine(`[codex] delete failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`));
       if (session.codexThreadId) {
         await this.releaseDelegatedPersistent((entry) => entry.projectName === projectName && entry.rootThreadId === session.codexThreadId)
@@ -956,6 +976,9 @@ export class OpenCodeHost extends EventEmitter {
       this.codex.on("event", (event: V2Event) => {
         this.codexForwardQueue = this.codexForwardQueue
           .then(async () => {
+            if (event.type === "session" && (event.state.status === "cancelled" || event.state.status === "failed")) {
+              this.cancelCodexDelegations(event.projectName, event.sessionId, `Codex session ${event.state.status}.`);
+            }
             const target = await this.resolveLocalCodexSession(event.projectName, event.sessionId);
             const subagent = !target && Boolean(this.codex?.isSubagentThread(event.projectName, event.sessionId));
             let mapped: V2Event = target ? this.mapV2EventToLocalIds(event, target) : (subagent ? { ...event, subagent: true } : event);
@@ -1786,14 +1809,31 @@ export class OpenCodeHost extends EventEmitter {
    * the same project simultaneously.
    */
   private delegateToOpenCode(request: CodexDelegationRequest): Promise<string> {
-    const run = async (): Promise<string> => {
+    const rootThreadId = this.getCodex().rootThreadId(request.projectName, request.threadId);
+    const controller = new AbortController();
+    this.activeDelegations.set(request.callId, {
+      projectName: request.projectName,
+      threadId: request.threadId,
+      rootThreadId,
+      cancel: (reason) => {
+        if (!controller.signal.aborted) controller.abort(new Error(reason ?? "OpenCode delegation cancelled."));
+      },
+    });
+    const cancelError = (signal: AbortSignal) => signal.reason instanceof Error
+      ? signal.reason
+      : new Error(String(signal.reason ?? "OpenCode delegation cancelled."));
+    const throwIfCancelled = (signal: AbortSignal) => {
+      if (signal.aborted) throw cancelError(signal);
+    };
+    const run = async (signal: AbortSignal): Promise<string> => {
+      throwIfCancelled(signal);
       const state = await this.loadState();
+      throwIfCancelled(signal);
       const project = state.projects.find((item) => item.name === request.projectName);
       if (!project) throw new Error("Project not found.");
       if (!state.workspacePath) throw new Error("Choose a projects folder first.");
       const cwd = projectPath(state.workspacePath, project.name);
       const sbx = state.sandbox ? sandboxExecutable(state) : null;
-      const rootThreadId = this.getCodex().rootThreadId(project.name, request.threadId);
       const codexSession = project.sessions.find((session) =>
         sessionBackend(session) === "codex" && session.codexThreadId
         && (session.codexThreadId === rootThreadId || session.codexThreadId === request.threadId));
@@ -1811,6 +1851,7 @@ export class OpenCodeHost extends EventEmitter {
         if (existing) {
           try {
             const ensured = await mgr.ensureSession(project.name, cwd, sbx, existing.sessionId, "Codex delegation", model);
+            throwIfCancelled(signal);
             sessionId = ensured.id || existing.sessionId;
             reusedPersistent = true;
           } catch (error) {
@@ -1833,8 +1874,13 @@ export class OpenCodeHost extends EventEmitter {
           this.delegatedOpenCodeSessions.delete(previous.sessionId);
         }
       }
+      throwIfCancelled(signal);
       if (!sessionId) {
         const ensured = await mgr.ensureSession(project.name, cwd, sbx, undefined, "Codex delegation", model);
+        if (signal.aborted) {
+          await mgr.deleteSession(project.name, cwd, sbx, ensured.id).catch(() => undefined);
+          throw cancelError(signal);
+        }
         sessionId = ensured.id;
       }
       const activeSessionId = sessionId;
@@ -1848,11 +1894,13 @@ export class OpenCodeHost extends EventEmitter {
         });
       }
       let listener: ((event: V2Event) => void) | undefined;
+      let abortListener: (() => void) | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let settleTimer: ReturnType<typeof setTimeout> | undefined;
       const progressMessages = new Map<string, ChatV2Message>();
       let progressTimer: ReturnType<typeof setTimeout> | undefined;
       let keepPersistent = false;
+      let interrupted = false;
       try {
         this.logLine(`[codex] delegate opencode start project=${project.name} thread=${request.threadId} call=${request.callId} model=${model} context=${request.context}${reusedPersistent ? " reused=1" : ""}${contractor ? ` contractor=${contractor.id}` : ""} chars=${request.prompt.length}`);
         let resolveDone: (() => void) | undefined;
@@ -1970,6 +2018,18 @@ export class OpenCodeHost extends EventEmitter {
           else rejectCompletion(new Error(sessionState.error || `OpenCode session ${sessionState.status}`));
         };
         mgr.on("event", listener);
+        abortListener = () => {
+          const error = cancelError(signal);
+          rejectCompletion(error);
+          if (!interrupted) {
+            interrupted = true;
+            void mgr.interrupt(project.name, cwd, sbx, activeSessionId).catch((interruptError: unknown) => {
+              this.logLine(`[codex] delegate interrupt failed project=${project.name} call=${request.callId}: ${interruptError instanceof Error ? interruptError.message : String(interruptError)}`);
+            });
+          }
+        };
+        if (signal.aborted) abortListener();
+        else signal.addEventListener("abort", abortListener, { once: true });
         timer = setTimeout(() => rejectCompletion(new Error("OpenCode delegation timed out after 15 minutes.")), 15 * 60 * 1000);
         timer.unref?.();
         await mgr.prompt(
@@ -1981,8 +2041,11 @@ export class OpenCodeHost extends EventEmitter {
           undefined,
           model,
         );
+        throwIfCancelled(signal);
         await completion;
+        throwIfCancelled(signal);
         const snap = await mgr.getSnapshot(project.name, cwd, sbx, activeSessionId);
+        throwIfCancelled(signal);
         const assistant = [...snap.messages].reverse().find((message) =>
           message.role === "assistant" && message.parts.some((part) => part.kind === "text" && part.text?.trim()));
         const text = assistant?.parts
@@ -1996,12 +2059,28 @@ export class OpenCodeHost extends EventEmitter {
         this.logLine(`[codex] delegate opencode done project=${project.name} call=${request.callId} context=${request.context}${keepPersistent ? " kept=1" : ""} chars=${result.length}`);
         return result;
       } catch (error) {
-        await mgr.interrupt(project.name, cwd, sbx, activeSessionId).catch((interruptError: unknown) => {
-          this.logLine(`[codex] delegate interrupt failed: ${interruptError instanceof Error ? interruptError.message : String(interruptError)}`);
-        });
+        if (signal.aborted) {
+          // Keep partial work so a follow-up `context: "continue"` can ask the same hidden worker
+          // what it did instead of spawning a blank session that has no memory of the run.
+          keepPersistent = true;
+          this.delegatedOpenCodePersistent.set(persistentKey, {
+            projectName: project.name,
+            sessionId: activeSessionId,
+            rootThreadId,
+            callerThreadId: request.threadId,
+          });
+          this.logLine(`[codex] delegate opencode cancelled project=${project.name} call=${request.callId} kept=1 reason=${error instanceof Error ? error.message : String(error)}`);
+        }
+        if (!interrupted) {
+          interrupted = true;
+          await mgr.interrupt(project.name, cwd, sbx, activeSessionId).catch((interruptError: unknown) => {
+            this.logLine(`[codex] delegate interrupt failed: ${interruptError instanceof Error ? interruptError.message : String(interruptError)}`);
+          });
+        }
         throw error;
       } finally {
         if (listener) mgr.off("event", listener);
+        if (abortListener) signal.removeEventListener("abort", abortListener);
         if (timer) clearTimeout(timer);
         if (settleTimer) clearTimeout(settleTimer);
         if (progressTimer) clearTimeout(progressTimer);
@@ -2022,9 +2101,86 @@ export class OpenCodeHost extends EventEmitter {
         }
       }
     };
-    const result = this.delegationChain.then(run, run);
-    this.delegationChain = result.then(() => undefined, () => undefined);
-    return result;
+    const result = this.enqueueDelegation(request.projectName, controller.signal, (signal) => run(signal));
+    return result.finally(() => {
+      this.activeDelegations.delete(request.callId);
+    });
+  }
+
+  private enqueueDelegation(
+    projectName: string,
+    signal: AbortSignal,
+    run: (signal: AbortSignal) => Promise<string>,
+  ): Promise<string> {
+    return new Promise((resolve, reject) => {
+      let queue = this.delegatedOpenCodeQueues.get(projectName);
+      if (!queue) {
+        queue = { running: false, items: [] };
+        this.delegatedOpenCodeQueues.set(projectName, queue);
+      }
+      const item: DelegationQueueItem = { run, signal, resolve, reject, started: false };
+      const onAbort = () => {
+        if (item.started) return;
+        const index = queue!.items.indexOf(item);
+        if (index >= 0) queue!.items.splice(index, 1);
+        item.cleanupAbort?.();
+        reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? "OpenCode delegation cancelled.")));
+        if (!queue!.running && !queue!.items.length) this.delegatedOpenCodeQueues.delete(projectName);
+      };
+      item.cleanupAbort = () => signal.removeEventListener("abort", onAbort);
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+      queue.items.push(item);
+      void this.pumpDelegationQueue(projectName);
+    });
+  }
+
+  private async pumpDelegationQueue(projectName: string): Promise<void> {
+    const queue = this.delegatedOpenCodeQueues.get(projectName);
+    if (!queue || queue.running) return;
+    const item = queue.items.shift();
+    if (!item) {
+      this.delegatedOpenCodeQueues.delete(projectName);
+      return;
+    }
+    item.started = true;
+    item.cleanupAbort?.();
+    queue.running = true;
+    try {
+      if (item.signal.aborted) {
+        throw item.signal.reason instanceof Error ? item.signal.reason : new Error("OpenCode delegation cancelled.");
+      }
+      const result = await item.run(item.signal);
+      item.resolve(result);
+    } catch (error) {
+      item.reject(error instanceof Error ? error : new Error(String(error)));
+    } finally {
+      queue.running = false;
+      if (queue.items.length) void this.pumpDelegationQueue(projectName);
+      else this.delegatedOpenCodeQueues.delete(projectName);
+    }
+  }
+
+  private cancelDelegations(filter: (delegation: ActiveDelegation) => boolean, reason: string): number {
+    let count = 0;
+    for (const [callId, delegation] of [...this.activeDelegations]) {
+      if (!filter(delegation)) continue;
+      count += 1;
+      this.logLine(`[codex] delegate cancel call=${callId} project=${delegation.projectName} thread=${delegation.threadId} reason=${reason}`);
+      delegation.cancel(reason);
+    }
+    return count;
+  }
+
+  private cancelCodexDelegations(projectName: string, threadId: string, reason: string): number {
+    return this.cancelDelegations(
+      (delegation) => delegation.projectName === projectName
+        && (delegation.threadId === threadId || delegation.rootThreadId === threadId),
+      reason,
+    );
   }
 
   /** Best-effort cleanup of kept hidden OpenCode conversations for deleted Codex sessions or shutdown. */
@@ -2333,6 +2489,7 @@ export class OpenCodeHost extends EventEmitter {
       const threadId = session.codexThreadId;
       if (!threadId) return;
       this.rememberCodexThreadId(projectName, threadId, session.id);
+      this.cancelCodexDelegations(projectName, threadId, "Codex turn interrupted.");
       await this.getCodex().interrupt(projectName, cwd, threadId);
       return;
     }
@@ -2397,6 +2554,7 @@ export class OpenCodeHost extends EventEmitter {
   async shutdown(): Promise<void> {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
+    this.cancelDelegations(() => true, "Host shutting down.");
     if (this.syncPublishTimer) {
       clearTimeout(this.syncPublishTimer);
       this.syncPublishTimer = undefined;

@@ -764,6 +764,80 @@ test("host recreates a Codex thread that disappears before turn/start and retrie
   }
 });
 
+test("delegation queue drops cancelled calls and frees the project slot", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "delegation-queue-"));
+  const host = new OpenCodeHost({ userDataPath: dir });
+  try {
+    const internals = host as unknown as {
+      enqueueDelegation(projectName: string, signal: AbortSignal, run: (signal: AbortSignal) => Promise<string>): Promise<string>;
+    };
+    const firstController = new AbortController();
+    let started = 0;
+    const first = internals.enqueueDelegation("demo", firstController.signal, (signal) => {
+      started += 1;
+      return new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const secondController = new AbortController();
+    let secondRan = false;
+    const second = internals.enqueueDelegation("demo", secondController.signal, async () => {
+      secondRan = true;
+      return "second";
+    });
+    secondController.abort(new Error("cancelled queued"));
+    await assert.rejects(second, /cancelled queued/);
+    assert.equal(secondRan, false, "a cancelled queued delegation never starts");
+    firstController.abort(new Error("cancelled running"));
+    await assert.rejects(first, /cancelled running/);
+    const third = await internals.enqueueDelegation("demo", new AbortController().signal, async () => "next");
+    assert.equal(third, "next");
+    assert.equal(started, 1);
+  } finally {
+    await host.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("interrupting a Codex session cancels its active delegations immediately", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "delegation-cancel-"));
+  const workspace = path.join(dir, "workspace");
+  await mkdir(path.join(workspace, PROJECT), { recursive: true });
+  const host = new OpenCodeHost({ userDataPath: path.join(dir, "user-data"), log: () => undefined });
+  try {
+    await host.saveState({
+      workspacePath: workspace,
+      projects: [{
+        name: PROJECT,
+        model: "opencode/big-pickle",
+        backend: "codex",
+        activeSessionId: "s1",
+        sessions: [{ id: "s1", backend: "codex", codexThreadId: "thr_root", title: "Codex", updatedAt: 1, messages: [] }],
+      }],
+      workspaceProjects: {},
+      sandbox: false,
+      sandboxPath: "",
+      syncEnabled: false,
+    });
+    const internals = host as unknown as {
+      activeDelegations: Map<string, { projectName: string; threadId: string; rootThreadId: string; cancel: (reason?: string) => void }>;
+    };
+    let cancelled = "";
+    internals.activeDelegations.set("call-child", {
+      projectName: PROJECT,
+      threadId: "thr_child",
+      rootThreadId: "thr_root",
+      cancel: (reason) => { cancelled = reason ?? ""; },
+    });
+    await host.interruptV2(PROJECT, "s1", false);
+    assert.match(cancelled, /interrupted/);
+  } finally {
+    await host.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("host honors an explicit no-sandbox Codex project setting to bypass a broken sandbox", async () => {
   const fake = await createFakeCodex();
   const dir = await mkdtemp(path.join(tmpdir(), "codex-host-full-access-"));
