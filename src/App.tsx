@@ -94,6 +94,13 @@ const MEDIA_EXTENSIONS: Record<string, MediaKind> = {
 function mediaKind(fileName: string): MediaKind | null {
   return MEDIA_EXTENSIONS[fileName.split(".").pop()?.toLowerCase() ?? ""] ?? null;
 }
+/** Containers Chromium cannot decode even when recognized as video; hand them to the OS player. */
+const SYSTEM_PLAYER_EXTENSIONS = new Set(["avi"]);
+function prefersSystemPlayer(filePath: string): boolean {
+  const clean = filePath.split(/[?#]/)[0] ?? filePath;
+  const ext = clean.split(".").pop()?.toLowerCase() ?? "";
+  return SYSTEM_PLAYER_EXTENSIONS.has(ext);
+}
 
 function formatSessionBytes(bytes: number, language: Language): string {
   const unit = language === "ru" ? "МБ" : "MB";
@@ -2403,13 +2410,18 @@ export default function App() {
       setError(t("saveFileBeforePreview"));
       return;
     }
+    if (prefersSystemPlayer(media.path)) {
+      void window.opencode.openFileExternally(project.name, media.path)
+        .catch((reason: unknown) => setError(localizeError(reason instanceof Error ? reason.message : String(reason), language)));
+      return;
+    }
     setOpenFile(null);
     setOpenMedia({
       path: media.path,
       kind: media.kind,
       url: `ocfile://media?project=${encodeURIComponent(project.name)}&path=${encodeURIComponent(media.path)}`,
     });
-  }, [project, openFile?.dirty, t]);
+  }, [project, openFile?.dirty, t, language]);
 
   const openEntry = async (entry: FileEntry) => {
     if (!project || entry.directory) return;
@@ -2417,6 +2429,12 @@ export default function App() {
     if (kind) {
       if (openFile?.dirty) {
         setError(t("saveFileBeforePreview"));
+        return;
+      }
+      if (prefersSystemPlayer(entry.name)) {
+        await runAction(async () => {
+          await window.opencode.openFileExternally(project.name, entry.path);
+        });
         return;
       }
       setOpenFile(null);
