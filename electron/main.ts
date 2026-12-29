@@ -796,14 +796,8 @@ ipcMain.handle("file:watch", async (_event, projectName: string | null) => {
 
 ipcMain.handle("session:create", async (_event, projectName: string, backend?: "opencode" | "codex") => getHost().createSession(projectName, "New session", false, backend));
 
-ipcMain.handle("session:select", async (_event, projectName: string, sessionId: string) => {
-  const state = await loadState();
-  const project = state.projects.find((item) => item.name === projectName);
-  if (!project?.sessions.some((session) => session.id === sessionId)) throw new Error("Session not found.");
-  project.activeSessionId = sessionId;
-  await saveState(state);
-  publishSyncSnapshot();
-});
+ipcMain.handle("session:select", async (_event, projectName: string, sessionId: string) =>
+  getHost().selectSession(projectName, sessionId));
 
 ipcMain.handle("session:delete", async (_event, projectName: string, sessionId: string) =>
   getHost().deleteSession(projectName, sessionId));

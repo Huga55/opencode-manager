@@ -594,6 +594,24 @@ test("Codex dynamic tool delegates a task to OpenCode and returns its answer", a
     const toolAfterProgress = snapAfterProgress.messages.find((message) => message.id === "item_delegate_1");
     const progress = toolAfterProgress?.parts[0]?.metadata?.delegationMessages;
     assert.equal(Array.isArray(progress) ? progress.length : -1, 1, "delegation progress is attached to the tool card");
+    const relayed = snapAfterProgress.messages.find((message) => message.id === "delegation:item_delegate_1:hidden_msg_1");
+    assert.equal(relayed?.role, "assistant");
+    assert.equal(relayed?.parts[0]?.text, "OpenCode intermediate step", "a short worker message appears immediately in the parent Codex chat");
+    assert.equal(relayed?.parts[0]?.metadata?.delegationRelay, true);
+
+    manager.updateDelegationProgress(PROJECT, "thr_test", "item_delegate_1", [{
+      id: "hidden_msg_1",
+      sessionId: "hidden_session",
+      role: "assistant",
+      parts: [{ id: "hidden_part_1", messageId: "hidden_msg_1", sessionId: "hidden_session", kind: "text", text: "OpenCode intermediate step" }],
+    }, {
+      id: "hidden_msg_long",
+      sessionId: "hidden_session",
+      role: "assistant",
+      parts: [{ id: "hidden_part_long", messageId: "hidden_msg_long", sessionId: "hidden_session", kind: "text", text: "x".repeat(1001) }],
+    }]);
+    const snapAfterLong = await manager.getSnapshot(PROJECT, cwd, "thr_test");
+    assert.equal(snapAfterLong.messages.some((message) => message.id === "delegation:item_delegate_1:hidden_msg_long"), false, "long worker reports stay only in the delegation card");
   } finally {
     await manager.shutdown();
     await fake.cleanup();
@@ -987,17 +1005,8 @@ test("host routes a Codex session and publishes backend, usage and tasks to mobi
     });
 
     const internals = host as unknown as {
-      claimProjectRunLock(projectName: string, backend: "opencode" | "codex", sessionId: string): void;
-      releaseProjectRunLock(projectName: string, sessionId: string): void;
       buildSyncSnapshot(): Promise<{ projects: Array<Record<string, any>> }>;
     };
-    internals.claimProjectRunLock(PROJECT, "opencode", "other-session");
-    await assert.rejects(
-      host.promptV2(PROJECT, "s1", "needs approval", false),
-      /already working on this project/,
-      "Codex must not start while OpenCode is writing the same project",
-    );
-    internals.releaseProjectRunLock(PROJECT, "other-session");
 
     let replied = false;
     const completed = new Promise<void>((resolve, reject) => {

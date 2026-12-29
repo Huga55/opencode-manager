@@ -299,8 +299,10 @@ export class OpenCodeHost extends EventEmitter {
   private delegatedOpenCodeQueues = new Map<string, { running: boolean; items: DelegationQueueItem[] }>();
   /** Delegation calls currently queued or running, so Codex interrupts can cancel them. */
   private activeDelegations = new Map<string, ActiveDelegation>();
-  /** One writing agent per project+backend; prevents Codex and OpenCode editing simultaneously. */
-  private projectRunLocks = new Map<string, { backend: AgentBackend; sessions: Set<string> }>();
+  /** Latest desktop session selection per project; stale async saves must not revert it. */
+  private sessionSelections = new Map<string, { sessionId: string; version: number }>();
+  private stateVersion = 0;
+  private stateLoadVersions = new WeakMap<AppState, number>();
   private v2PartRouter = new V2PartRouter();
   private codexPartRouter = new V2PartRouter();
   private v2SyncAnnounced = new Set<string>();
@@ -327,6 +329,10 @@ export class OpenCodeHost extends EventEmitter {
   // ---------------------------------------------------------------------------------------
 
   async loadState(): Promise<AppState> {
+    // Wait for queued writes so a read cannot observe an older state.json than a selection
+    // that was just saved. Version each loaded object so stale async mutations can be detected.
+    const version = ++this.stateVersion;
+    await this.saveStateChain.catch(() => undefined);
     try {
       const parsed = JSON.parse(await readFile(this.statePath, "utf8")) as Partial<AppState>;
       const workspaceProjects: Record<string, StoredProject[]> = {};
@@ -349,10 +355,11 @@ export class OpenCodeHost extends EventEmitter {
       };
       this.applyProjectSandboxLimits(state);
       this.applyHistoryPageSizes(state);
+      this.stateLoadVersions.set(state, version);
       return state;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      return {
+      const state: AppState = {
         workspacePath: "",
         projects: [],
         workspaceProjects: {},
@@ -364,6 +371,8 @@ export class OpenCodeHost extends EventEmitter {
         historyOlderPageSize: DEFAULT_HISTORY_OLDER_PAGE_SIZE,
         syncEnabled: false,
       };
+      this.stateLoadVersions.set(state, version);
+      return state;
     }
   }
 
@@ -404,7 +413,25 @@ export class OpenCodeHost extends EventEmitter {
     return { memory: normalizedMemory, cpus: normalizedCpus };
   }
 
+  /** Record an intentional active-session change. */
+  private rememberSelection(projectName: string, sessionId: string): void {
+    if (sessionId) this.sessionSelections.set(projectName, { sessionId, version: ++this.stateVersion });
+    else this.sessionSelections.delete(projectName);
+  }
+
   async saveState(state: AppState): Promise<void> {
+    // Never let a slow operation that loaded an older snapshot revert the session the user is
+    // currently viewing; only a selection recorded after that snapshot wins.
+    const loadedVersion = this.stateLoadVersions.get(state) ?? this.stateVersion;
+    for (const project of state.projects) {
+      const selection = this.sessionSelections.get(project.name);
+      if (!selection || selection.version <= loadedVersion) continue;
+      if (!project.sessions.some((session) => session.id === selection.sessionId)) {
+        this.sessionSelections.delete(project.name);
+        continue;
+      }
+      project.activeSessionId = selection.sessionId;
+    }
     // Snapshot immediately so callers that mutate `state` after calling saveState cannot change
     // what is being written, and serialize writes so Windows never sees two temp files racing
     // to replace state.json at once (which surfaces as EPERM/EBUSY on rename).
@@ -457,11 +484,23 @@ export class OpenCodeHost extends EventEmitter {
     };
     project.sessions.unshift(session);
     project.activeSessionId = session.id;
+    this.rememberSelection(projectName, session.id);
     this.sessionTitles.set(`${projectName}::${session.id}`, session.title);
     await this.saveState(state);
     if (waitForSync) await this.publishSyncSnapshot();
     else void this.publishSyncSnapshot();
     return session;
+  }
+
+  async selectSession(projectName: string, sessionId: string, waitForSync = false): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project?.sessions.some((session) => session.id === sessionId)) throw new Error("Session not found.");
+    project.activeSessionId = sessionId;
+    this.rememberSelection(projectName, sessionId);
+    await this.saveState(state);
+    if (waitForSync) await this.publishSyncSnapshot();
+    else void this.publishSyncSnapshot();
   }
 
   async renameSession(projectName: string, sessionId: string, title: string, waitForSync = false): Promise<void> {
@@ -493,7 +532,6 @@ export class OpenCodeHost extends EventEmitter {
           .catch((error: unknown) => this.logLine(`[codex] persistent cleanup failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`));
       }
       this.codexLocalIds.delete(session.codexThreadId ?? "");
-      this.releaseProjectRunLock(projectName, sessionId);
     } else {
       for (const codexSession of project.sessions) {
         if (codexSession.codexContractorSessionId !== sessionId) continue;
@@ -511,6 +549,7 @@ export class OpenCodeHost extends EventEmitter {
     this.syncHistoryErrors.delete(`codex::${projectName}::${sessionId}`);
     if (project.activeSessionId === sessionId) {
       project.activeSessionId = project.sessions[0]?.id ?? "";
+      this.rememberSelection(projectName, project.activeSessionId);
     }
     await this.saveState(state);
     if (waitForSync) await this.publishSyncSnapshot();
@@ -764,7 +803,10 @@ export class OpenCodeHost extends EventEmitter {
         || (unchanged && codexSession.codexContractorModel)
         || project.model
         || DEFAULT_MODEL;
-      if (project.activeSessionId === id) project.activeSessionId = codexSession.id;
+      if (project.activeSessionId === id) {
+        project.activeSessionId = codexSession.id;
+        this.rememberSelection(projectName, codexSession.id);
+      }
     }
     await this.saveState(state);
     void this.publishSyncSnapshot();
@@ -934,23 +976,6 @@ export class OpenCodeHost extends EventEmitter {
     return null;
   }
 
-  private claimProjectRunLock(projectName: string, backend: AgentBackend, sessionId: string): void {
-    const existing = this.projectRunLocks.get(projectName);
-    if (existing && existing.backend !== backend) {
-      const other = existing.backend === "codex" ? "Codex" : "OpenCode";
-      throw new Error(`${other} is already working on this project. Wait for it to finish or stop it before starting the other agent.`);
-    }
-    if (!existing) this.projectRunLocks.set(projectName, { backend, sessions: new Set([sessionId]) });
-    else existing.sessions.add(sessionId);
-  }
-
-  private releaseProjectRunLock(projectName: string, sessionId: string): void {
-    const lock = this.projectRunLocks.get(projectName);
-    if (!lock) return;
-    lock.sessions.delete(sessionId);
-    if (!lock.sessions.size) this.projectRunLocks.delete(projectName);
-  }
-
   setCodexPath(path?: string): void {
     this.codexPath = path?.trim() || undefined;
     this.codex?.setExecutable(this.codexPath);
@@ -995,10 +1020,6 @@ export class OpenCodeHost extends EventEmitter {
                 (mapped.state.status === "completed" || mapped.state.status === "failed" || mapped.state.status === "cancelled");
               if (terminal || mapped.type === "question" || mapped.type === "permission") {
                 await this.recordSessionActivity(target.projectName, target.sessionId);
-              }
-              if (terminal && mapped.type === "session"
-                && !mapped.state.subagents?.some((item) => item.status === "running" || item.status === "waiting")) {
-                this.releaseProjectRunLock(target.projectName, target.sessionId);
               }
               this.publishV2EventToSync(mapped, "codex");
             } else if (!subagent) {
@@ -1049,11 +1070,6 @@ export class OpenCodeHost extends EventEmitter {
                 (mapped.state.status === "completed" || mapped.state.status === "failed" || mapped.state.status === "cancelled");
               if (terminal || mapped.type === "question" || mapped.type === "permission") {
                 await this.recordSessionActivity(target.projectName, target.sessionId);
-              }
-              if (terminal && mapped.type === "session"
-                && !mapped.state.subagents?.some((item) => item.status === "running" || item.status === "waiting")
-                && !mapped.state.backgroundJobs?.some((job) => job.status === "running")) {
-                this.releaseProjectRunLock(target.projectName, target.sessionId);
               }
               this.publishV2EventToSync(mapped, "opencode");
             } else if (!subagent) {
@@ -2227,7 +2243,6 @@ export class OpenCodeHost extends EventEmitter {
     const mgr = this.getChatV2();
     let earlyOcId: string | undefined;
     let earlyMessageId: string | undefined;
-    let lockClaimed = false;
     try {
       const state = await this.loadState();
       const { session } = requireProjectSession(state, projectName, sessionId);
@@ -2238,8 +2253,6 @@ export class OpenCodeHost extends EventEmitter {
           throw new Error("The agent is still working in this session. Wait for it to finish or stop it first.");
         }
       }
-      this.claimProjectRunLock(projectName, "opencode", sessionId);
-      lockClaimed = true;
       // Echo the user's message immediately — before the idle probe, session verification or model
       // check round-trips (each can take seconds, especially through `sbx exec`). The desktop and
       // the phone both learn about the row from this event/snapshot.
@@ -2253,15 +2266,8 @@ export class OpenCodeHost extends EventEmitter {
         return await this.promptV2Unlocked(projectName, sessionId, prompt, sandbox, earlyOcId, earlyMessageId, delivery);
       } catch (error) {
         if (earlyOcId && earlyMessageId) mgr.dropPrompt(projectName, earlyOcId, earlyMessageId, true);
-        if (lockClaimed) {
-          this.releaseProjectRunLock(projectName, sessionId);
-          lockClaimed = false;
-        }
         throw error;
       }
-    } catch (error) {
-      if (lockClaimed) this.releaseProjectRunLock(projectName, sessionId);
-      throw error;
     } finally {
       this.pendingPrompts.delete(lockKey);
     }
@@ -2284,7 +2290,6 @@ export class OpenCodeHost extends EventEmitter {
           throw new Error("The agent is still working in this session. Wait for it to finish or stop it first.");
         }
       }
-      this.claimProjectRunLock(projectName, "codex", sessionId);
       try {
         if (!session.titleLocked && session.title === "New session") {
           session.title = prompt.slice(0, 48) || "New session";
@@ -2328,7 +2333,6 @@ export class OpenCodeHost extends EventEmitter {
         }
         return { opencodeSessionId: ensured.id, userMessageId: result.userMessageId };
       } catch (error) {
-        this.releaseProjectRunLock(projectName, sessionId);
         const message = error instanceof Error ? error.message : String(error);
         this.logLine(`[codex] prompt failed project=${projectName} localSession=${sessionId}: ${message}`);
         throw new Error(`Codex prompt failed (project=${projectName}, session=${sessionId}): ${message}`);

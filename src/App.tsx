@@ -1107,7 +1107,22 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     const fresh = await window.opencode.getState();
-    setState(fresh);
+    setState((current) => {
+      if (!current) return fresh;
+      // A background refresh racing with the user opening another chat must not yank the
+      // already-open project back to whatever activeSessionId the server had in its snapshot.
+      const preserved = selectedProject ? current.projects.find((item) => item.name === selectedProject) : undefined;
+      if (!preserved?.activeSessionId) return fresh;
+      return {
+        ...fresh,
+        projects: fresh.projects.map((item) => {
+          if (item.name !== selectedProject) return item;
+          if (item.activeSessionId === preserved.activeSessionId) return item;
+          if (!item.sessions.some((session) => session.id === preserved.activeSessionId)) return item;
+          return { ...item, activeSessionId: preserved.activeSessionId };
+        }),
+      };
+    });
     setSandbox(fresh.sandbox);
     if (selectedProject && !fresh.projects.some((item) => item.name === selectedProject)) {
       setSelectedProject(null);

@@ -191,6 +191,45 @@ test("per-project SBX keep-alive flag persists, clears, and migrates legacy sess
   }
 });
 
+test("a stale state save cannot revert the session selected on the desktop", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "opencode-host-"));
+  const host = new OpenCodeHost({ userDataPath: dir });
+  try {
+    await host.saveState({
+      workspacePath: "/tmp/workspace",
+      projects: [{
+        name: "demo",
+        model: "opencode/big-pickle",
+        activeSessionId: "s1",
+        sessions: [
+          { id: "s1", title: "OpenCode chat", updatedAt: 1000, messages: [] },
+          { id: "s2", backend: "codex", title: "Codex chat", updatedAt: 900, messages: [] },
+        ],
+      }],
+      workspaceProjects: {},
+      sandbox: false,
+      sandboxPath: "",
+      syncEnabled: false,
+    });
+
+    const stale = await host.loadState();
+    await host.selectSession("demo", "s2");
+    assert.equal((await host.loadState()).projects[0].activeSessionId, "s2");
+
+    // Simulate an async OpenCode activity/seen update that loaded state before the user clicked
+    // the Codex chat and saves it afterwards.
+    stale.projects[0].sessions[0].seenAt = 123;
+    await host.saveState(stale);
+    const loaded = await host.loadState();
+    assert.equal(loaded.projects[0].activeSessionId, "s2", "the newer desktop selection wins over stale saves");
+    assert.equal(loaded.projects[0].sessions[0].seenAt, 123, "the unrelated stale field still persists");
+    await assert.rejects(() => host.selectSession("demo", "missing"), /Session not found\./);
+  } finally {
+    await host.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("initialize and shutdown are idempotent (single host, no double registration)", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "opencode-host-"));
   const host = new OpenCodeHost({ userDataPath: dir });

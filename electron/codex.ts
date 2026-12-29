@@ -232,6 +232,9 @@ export function isCodexWindowsSandboxError(error: unknown): boolean {
 
 const WINDOWS_SANDBOX_FALLBACKS = ["mxc", "unelevated"] as const;
 
+/** Worker messages up to this size are relayed live into the parent Codex chat. */
+const DELEGATION_RELAY_MAX_CHARS = 1000;
+
 function timestampMs(value: unknown): number | undefined {
   const n = num(value);
   if (n === undefined || n <= 0) return undefined;
@@ -392,6 +395,7 @@ export class CodexManager extends EventEmitter {
   private projectSandboxModes = new Map<string, string>();
   private cache?: ChatV2Cache;
   private cacheTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private cacheWrites = new Set<Promise<void>>();
   private cachedUsagePromises = new Map<string, Promise<{ usage?: ChatV2SessionUsage; tasks?: ChatV2TaskUsage[] } | undefined>>();
   private shellEnv: ShellEnvResolver;
   private executable: string;
@@ -1576,6 +1580,53 @@ export class CodexManager extends EventEmitter {
       metadata: { ...metadata, delegationMessages: messages },
       updatedAt: this.now(),
     });
+    this.relayDelegationMessages(state, callId, messages);
+  }
+
+  /**
+   * Surface short finalized OpenCode worker messages directly in the parent Codex chat while the
+   * delegation is still running, instead of hiding them inside the collapsed work log.
+   */
+  private relayDelegationMessages(state: CodexThreadState, callId: string, messages: ChatV2Message[]): void {
+    const now = this.now();
+    for (const workerMessage of messages) {
+      if (workerMessage.role !== "assistant" || workerMessage.status === "streaming") continue;
+      const textPart = (workerMessage.parts ?? []).find((part) =>
+        part.kind === "text" && part.status !== "streaming" && Boolean(part.text?.trim()));
+      if (!textPart) continue;
+      const text = textPart.text?.trim() ?? "";
+      if (text.length > DELEGATION_RELAY_MAX_CHARS) continue;
+      const relayId = `delegation:${callId}:${workerMessage.id}`;
+      const existing = state.messages.get(relayId);
+      if (existing?.status === "completed" && existing.parts[0]?.text === text) continue;
+      const createdAt = workerMessage.createdAt ?? textPart.createdAt ?? existing?.createdAt ?? now;
+      const updatedAt = textPart.updatedAt ?? workerMessage.updatedAt ?? createdAt;
+      const partId = `${relayId}:text:0`;
+      this.emitMessage(state, {
+        id: relayId,
+        sessionId: state.threadId,
+        role: "assistant",
+        status: "completed",
+        createdAt,
+        updatedAt,
+        source: "delegation",
+        parts: [{
+          id: partId,
+          messageId: relayId,
+          sessionId: state.threadId,
+          kind: "text",
+          text,
+          status: "completed",
+          metadata: {
+            delegationRelay: true,
+            delegationCallId: callId,
+            delegationWorkerMessageId: workerMessage.id,
+          },
+          createdAt,
+          updatedAt,
+        }],
+      });
+    }
   }
 
   private seedCachedUsage(state: CodexThreadState, entry: ChatV2CacheEntry): void {
@@ -2405,7 +2456,15 @@ export class CodexManager extends EventEmitter {
     state.pendingQuestions = [];
     state.pendingRequests.clear();
     this.emitSession(state, completedAt);
-    void this.saveCache(state).catch((error) => this.log(`cache save failed thread=${threadId}: ${errorMessageOf(error)}`));
+    void this.trackCacheSave(state).catch((error) => this.log(`cache save failed thread=${threadId}: ${errorMessageOf(error)}`));
+  }
+
+  private trackCacheSave(state: CodexThreadState): Promise<void> {
+    const task = this.saveCache(state).finally(() => {
+      this.cacheWrites.delete(task);
+    });
+    this.cacheWrites.add(task);
+    return task;
   }
 
   private finalizeLingeringSubagents(root: CodexThreadState, outcome: ChatV2TurnOutcome, at: number): void {
@@ -3039,7 +3098,7 @@ export class CodexManager extends EventEmitter {
     if (existing) clearTimeout(existing);
     const timer = setTimeout(() => {
       this.cacheTimers.delete(key);
-      void this.saveCache(state).catch((error) => this.log(`cache save failed thread=${state.threadId}: ${errorMessageOf(error)}`));
+      void this.trackCacheSave(state).catch((error) => this.log(`cache save failed thread=${state.threadId}: ${errorMessageOf(error)}`));
     }, 600);
     timer.unref?.();
     this.cacheTimers.set(key, timer);
@@ -3108,6 +3167,7 @@ export class CodexManager extends EventEmitter {
     for (const timer of this.cacheTimers.values()) clearTimeout(timer);
     this.cacheTimers.clear();
     for (const server of [...this.servers.values()]) this.stopServer(server, "shutdown");
+    await Promise.allSettled([...this.cacheWrites]);
     for (const state of this.threads.values()) {
       if (state.ledger.tasks.size) await this.saveCache(state).catch(() => undefined);
     }
