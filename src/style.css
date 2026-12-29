@@ -679,6 +679,8 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .v2-delegation .v2-subagent-summary:hover { background:#1b1710; }
 .v2-delegation .v2-subagent-title { color:#f0d99a; }
 .v2-delegation .v2-subagent-agent { color:#d9b86c; border-color:#584821; background:#1d1a12; }
+.v2-delegation-copy { flex:0 0 auto; margin-left:auto; color:var(--meta); }
+.v2-delegation-copy + .v2-subagent-time, .v2-delegation-copy ~ .v2-subagent-time { margin-left:0; }
 .v2-delegation-context { flex:0 0 auto; padding:1px 6px; border:1px solid #2a3038; border-radius:999px; color:var(--meta); font-size:var(--fs-xs); white-space:nowrap; }
 .v2-delegation-context.continue { color:#b7c6d7; border-color:#315272; background:#141d27; }
 .v2-delegation-section { display:flex; flex-direction:column; gap:4px; }

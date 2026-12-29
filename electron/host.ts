@@ -197,6 +197,7 @@ const DELEGATED_WORKER_RULES = [
   "This is a synchronous one-shot delegation: Codex will not receive any later callback or notification from you after you answer, so never end with 'I will report later'.",
   "Do not wait actively or poll for external events: never run repeated status checks, sleep/check loops, or extra model turns just to see whether something changed.",
   "If you start background work, wait for it and include the final result before answering; if an external event is not ready, either wait inside one blocking shell command in a single call, or stop now and reply with a concise WAITING status describing what is pending and how to resume.",
+  "Stay inside the delegated task's scope: use the exact paths, identifiers and commands in the prompt; do not recursively scan the repository or read unrelated AGENTS/instruction files, scripts, registries or .opencode unless the task explicitly requires them.",
   "Otherwise finish the task and return the final result.",
 ].join(" ");
 
@@ -214,10 +215,10 @@ function compactDelegationMessages(messages: Map<string, ChatV2Message>): ChatV2
     const parts: ChatV2Part[] = [];
     for (const part of message.parts ?? []) {
       if (part.kind !== "text" && part.kind !== "tool" && part.kind !== "status" && part.kind !== "error" && part.kind !== "patch") continue;
-      const text = clipForDelegation(part.text, part.kind === "text" ? 2500 : 1000);
-      const input = clipForDelegation(part.input, 800);
-      const output = clipForDelegation(part.output, 2000);
-      const error = clipForDelegation(part.error, 1000);
+      const text = clipForDelegation(part.text, part.kind === "text" ? 6000 : 2000);
+      const input = clipForDelegation(part.input, 3000);
+      const output = clipForDelegation(part.output, 12_000);
+      const error = clipForDelegation(part.error, 4000);
       if (!text && !input && !output && !error && !part.toolName && !part.toolState) continue;
       parts.push({
         id: part.id,
@@ -246,7 +247,7 @@ function compactDelegationMessages(messages: Map<string, ChatV2Message>): ChatV2
       parts,
     });
   }
-  return out.slice(-30);
+  return out.slice(-120);
 }
 
 type V2Target = { projectName: string; sessionId: string };

@@ -314,6 +314,39 @@ function V2SubagentCardImpl({ subagent, snapshot, language, renderMarkdown = tru
   );
 }
 
+function formatDelegationLog(
+  part: ChatV2Part,
+  prompt: string,
+  progressParts: ChatV2Part[],
+  language: Language,
+): string {
+  const sections: string[] = [];
+  if (prompt) sections.push(`## ${translate(language, "delegationPrompt")}\n${prompt}`);
+  if (progressParts.length) {
+    const work: string[] = [];
+    for (const progressPart of progressParts) {
+      if (progressPart.kind === "text" && progressPart.text) {
+        work.push(progressPart.text);
+      } else if (progressPart.kind === "tool") {
+        const header = `[${progressPart.toolName ?? "tool"} · ${progressPart.toolState ?? progressPart.status ?? "completed"}]`;
+        const lines = [header];
+        if (progressPart.input) lines.push(`Input:\n${progressPart.input}`);
+        if (progressPart.output) lines.push(`Output:\n${progressPart.output}`);
+        if (progressPart.error) lines.push(`Error:\n${progressPart.error}`);
+        work.push(lines.join("\n"));
+      } else if (progressPart.kind === "status" && progressPart.text) {
+        work.push(progressPart.text);
+      } else if (progressPart.kind === "error") {
+        work.push(progressPart.error ?? progressPart.text ?? "");
+      }
+    }
+    if (work.length) sections.push(`## ${translate(language, "delegationWork")}\n${work.join("\n\n")}`);
+  }
+  if (part.output) sections.push(`## ${translate(language, "delegationResult")}\n${part.output}`);
+  if (part.error) sections.push(`## Error\n${part.error}`);
+  return sections.join("\n\n");
+}
+
 /** Visible subagent-like card for a task Codex delegated to OpenCode. */
 function V2DelegationCardImpl({ item, language, renderMarkdown = true, onOpenMedia }: {
   item: ChatV2Delegation;
@@ -331,6 +364,7 @@ function V2DelegationCardImpl({ item, language, renderMarkdown = true, onOpenMed
         : "completed";
   const running = status === "running" || status === "waiting";
   const [expanded, setExpanded] = useState(running);
+  const [copied, setCopied] = useState(false);
   useEffect(() => { if (running) setExpanded(true); }, [running]);
   const prompt = typeof part.metadata?.prompt === "string" ? part.metadata.prompt : (part.input ?? "");
   const summary = part.input ?? prompt.split(/\r?\n/).find((line) => line.trim()) ?? "";
@@ -352,6 +386,17 @@ function V2DelegationCardImpl({ item, language, renderMarkdown = true, onOpenMed
         return true;
       });
   }, [part.metadata, part.output]);
+  const copyLog = async () => {
+    const text = formatDelegationLog(part, prompt, progressParts, language);
+    if (!text) return;
+    try {
+      await window.opencode.copyText(text);
+    } catch {
+      try { await navigator.clipboard.writeText(text); } catch { /* clipboard unavailable */ }
+    }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1600);
+  };
   return (
     <details
       className={`v2-subagent v2-delegation ${status}`}
@@ -371,6 +416,19 @@ function V2DelegationCardImpl({ item, language, renderMarkdown = true, onOpenMed
         <span className={`v2-subagent-status ${status}`}>{subagentStatusLabel(language, status)}</span>
         {summary && <span className="v2-subagent-last" title={summary}>{summary}</span>}
         {time && <span className="v2-subagent-time">{time}</span>}
+        <button
+          type="button"
+          className={`copy-answer-button v2-delegation-copy ${copied ? "copied" : ""}`}
+          title={translate(language, "copyDelegationLog")}
+          aria-label={translate(language, "copyDelegationLog")}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            void copyLog();
+          }}
+        >
+          {copied ? <Check size={13} /> : <Copy size={13} />}
+        </button>
       </summary>
       <div className="v2-subagent-body v2-delegation-body">
         {prompt && (
