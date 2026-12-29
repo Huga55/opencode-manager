@@ -1827,7 +1827,7 @@ export class ChatV2Manager extends EventEmitter {
       }
     }
     if (eventSessionId && (type === "session.step.ended"
-      || type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted"
+      || type === "session.execution.started" || type === "session.execution.succeeded" || type === "session.execution.failed" || type === "session.execution.interrupted"
       || type === "session.compaction.ended" || type === "session.compaction.failed")) {
       this.refreshContextUsage(server, projectNameHint, eventSessionId);
     }

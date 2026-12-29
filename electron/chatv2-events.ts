@@ -1549,7 +1549,45 @@ export class V2EventAdapter {
     if (same) return;
     if (usage) state.contextUsage = usage;
     else delete state.contextUsage;
+    if (usage && previous && (usage.compactionCount ?? 0) > (previous.compactionCount ?? 0)) {
+      // The server confirmed a completed compaction, but the SSE ended event may have been lost
+      // across a reconnect. Never leave the old compaction status spinning forever.
+      this.settleRunningCompactions(projectName, sessionId);
+    }
     if (emit) this.emit({ type: "session", projectName, sessionId, state: this.stateSnapshot(projectName, sessionId) });
+  }
+
+  /** Mark any running compaction status as finished (used when the server confirms via usage). */
+  settleRunningCompactions(projectName: string, sessionId: string, status: "completed" | "error" = "completed", reason?: string): boolean {
+    const key = this.sessionKey(projectName, sessionId);
+    const prefix = `${key}::`;
+    const messageIds = new Set<string>();
+    for (const [partKey, part] of this.parts) {
+      if (partKey.startsWith(prefix) && part.id.endsWith(":compaction") && part.status === "running") messageIds.add(part.messageId);
+    }
+    const tracked = this.compactionMessages.get(key);
+    if (tracked) messageIds.add(tracked);
+    this.compactionMessages.delete(key);
+    let changed = false;
+    for (const messageId of messageIds) {
+      const partId = `${messageId}:compaction`;
+      const part = this.parts.get(this.partKey(projectName, sessionId, partId));
+      if (part?.status === "running") {
+        this.upsertPart(projectName, sessionId, messageId, {
+          id: partId,
+          kind: "status",
+          text: status === "error" ? `Compaction failed${reason ? `: ${reason}` : ""}` : "Conversation compacted",
+          status,
+        });
+        changed = true;
+      }
+      const row = this.messages.get(messageId);
+      if (row && row.status === "streaming") {
+        this.updateMessage(projectName, { ...row, status: status === "error" ? "error" : "completed", updatedAt: this.now() });
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   /** Mirror the model the session is actually configured with (TUI model indicator). */
@@ -2366,8 +2404,10 @@ export class V2EventAdapter {
       }
       if (!messageId) return;
       const message = this.ensureMessage(projectName, sessionId, messageId, "assistant");
+      const failure = asObj(payload.error);
+      const failureText = str(payload.error) ?? str(failure?.message) ?? short(payload.error, 300);
       const text = type === "session.compaction.started" ? "Compacting conversation…"
-        : type === "session.compaction.failed" ? `Compaction failed${str(payload.error) ? `: ${str(payload.error)}` : ""}`
+        : type === "session.compaction.failed" ? `Compaction failed${failureText ? `: ${failureText}` : ""}`
           : "Conversation compacted";
       this.upsertPart(projectName, sessionId, messageId, {
         id: `${messageId}:compaction`,

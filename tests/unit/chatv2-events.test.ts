@@ -67,6 +67,18 @@ test("compaction ended/failed settles the running status even when the event has
   assert.equal(adapter.sessionMessages(SESSION).some((item) => item.parts.some((part) => part.kind === "status" && part.status === "running")), false);
 });
 
+test("a missed compaction ended event settles when context usage reports a new compaction", () => {
+  const { send, adapter } = createAdapter();
+  adapter.setContextUsage(PROJECT, SESSION, { used: 120_000, limit: 1_000_000, compactionCount: 0 }, false);
+  send("session.compaction.started", { reason: "manual", inputID: "msg_compact_lost" });
+  assert.equal(adapter.sessionMessages(SESSION)[0]?.parts.find((part) => part.id.endsWith(":compaction"))?.status, "running");
+  // The SSE connection dropped the ended event, but the next snapshot/usage probe sees the result.
+  adapter.setContextUsage(PROJECT, SESSION, { used: 25_000, limit: 1_000_000, compactionCount: 1 }, false);
+  const message = adapter.sessionMessages(SESSION).find((item) => item.id === "msg_compact_lost");
+  assert.equal(message?.parts.find((part) => part.id === "msg_compact_lost:compaction")?.status, "completed");
+  assert.equal(message?.parts.find((part) => part.id === "msg_compact_lost:compaction")?.text, "Conversation compacted");
+});
+
 test("replayed SSE events with the same event id are ignored", () => {
   const { events, adapter } = createAdapter();
   const event = {
