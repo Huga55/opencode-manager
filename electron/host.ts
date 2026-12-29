@@ -2593,6 +2593,10 @@ export class OpenCodeHost extends EventEmitter {
     } catch (error) {
       this.logLine(`[host] codex shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
     }
+    // Let queued event forwarding and state writes finish before the caller deletes user-data.
+    await this.v2ForwardQueue.catch(() => undefined);
+    await this.codexForwardQueue.catch(() => undefined);
+    await this.saveStateChain.catch(() => undefined);
   }
 
   get isShuttingDown(): boolean {

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyV2Event, contextUsageLevel, mergeV2Snapshot, emptySessionState, emptySnapshot, sessionWeight, SESSION_WEIGHT_DANGER_BYTES, SESSION_WEIGHT_WARN_BYTES } from "../../src/chatV2Store";
+import { applyV2Event, compactReminderLevel, contextUsageLevel, mergeV2Snapshot, emptySessionState, emptySnapshot, sessionWeight, SESSION_WEIGHT_DANGER_BYTES, SESSION_WEIGHT_WARN_BYTES } from "../../src/chatV2Store";
 import type { ChatV2Event, ChatV2Message, ChatV2Part, ChatV2Snapshot } from "../../src/types";
 
 const PROJECT = "demo";
@@ -447,6 +447,16 @@ test("context usage badge levels follow pale green, bright green, yellow and red
   assert.equal(contextUsageLevel(79), "warn");
   assert.equal(contextUsageLevel(80), "danger");
   assert.equal(contextUsageLevel(100), "danger");
+});
+
+test("compact reminders use absolute token bands as well as percentage bands", () => {
+  assert.equal(compactReminderLevel(undefined), undefined);
+  assert.equal(compactReminderLevel({ used: 10_000, limit: 1_000_000 }), undefined);
+  assert.equal(compactReminderLevel({ used: 100_000, limit: 1_000_000 }), "warning", "100k tokens warns even on a 1M window");
+  assert.equal(compactReminderLevel({ used: 200_000, limit: 1_000_000 }), "urgent", "200k tokens is urgent even on a 1M window");
+  assert.equal(compactReminderLevel({ used: 58_000, limit: 128_000 }), "warning", "45% of a 128k window warns");
+  assert.equal(compactReminderLevel({ used: 15_000, limit: 32_000 }), undefined, "small absolute context does not warn just because of percent");
+  assert.equal(compactReminderLevel({ used: 20_000, limit: 32_000 }), "warning", "enough tokens + high percent warns");
 });
 
 test("merging a cache snapshot keeps live context usage and background jobs until the server answers", () => {

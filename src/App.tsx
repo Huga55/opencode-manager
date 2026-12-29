@@ -38,6 +38,7 @@ import {
   Search,
   Send,
   Settings2,
+  Shrink,
   Smartphone,
   Square,
   Star,
@@ -51,7 +52,7 @@ import { formatTokenCount, formatUsageBreakdown, formatUsageCost, formatUsageSum
 import { CHAT_COMMANDS, commandDescription, commandTitle, parseSlashCommand, resolveSlashCommand, slashCommandSuggestions, type ChatCommandDef } from "./chatCommands";
 import type { SyncStatus } from "./types";
 import { localizeError, localizeProbeDiagnostic, localizeUpdateStatus, translate, type Language, type TranslationKey } from "./i18n";
-import { applyV2Event, contextUsageLevel, mergeV2Snapshot, sessionWeight, v2Key as chatV2Key } from "./chatV2Store";
+import { applyV2Event, compactReminderLevel, contextUsageLevel, mergeV2Snapshot, sessionWeight, v2Key as chatV2Key } from "./chatV2Store";
 import { buildV2Sections, formatDurationMs } from "./chatV2Feed";
 import { mergeSessionUpdatedAt, sortSessionsByActivity } from "./sessionOrder";
 import { directoryCacheEntriesForProject, directoryCacheEntry, directoryCacheKey } from "./directoryCache";
@@ -322,6 +323,15 @@ export default function App() {
   const [sbxDetailsOpen, setSbxDetailsOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
   const [keepAliveDialog, setKeepAliveDialog] = useState(false);
+  const [compactDialog, setCompactDialog] = useState<{
+    projectName: string;
+    sessionId: string;
+    sandbox: boolean;
+    level: "normal" | "warning" | "urgent";
+    used: number;
+    percent: number;
+  } | null>(null);
+  const [compactingSession, setCompactingSession] = useState<string | null>(null);
   const [deletingSessions, setDeletingSessions] = useState<Set<string>>(new Set());
   const [sendingDraft, setSendingDraft] = useState<{ key: string; text: string } | null>(null);
   const [commandOutputs, setCommandOutputs] = useState<Record<string, Array<{ id: string; title: string; text: string; createdAt: number }>>>({});
@@ -509,6 +519,23 @@ export default function App() {
   const v2RunActive = v2Busy || hasRunningSubagents || hasRunningBackgroundJobs || v2SessionState?.status === "running" || v2SessionState?.status === "starting" || v2SessionState?.status === "waiting";
   const backendLocked = !session || v2Loading || !v2Snapshot || (v2Snapshot.messages?.length ?? 0) > 0 || v2RunActive;
   const t = useCallback((key: TranslationKey, values?: Record<string, string | number>) => translate(language, key, values), [language]);
+  const compactSessionKey = project && session ? `${project.name}::${session.id}` : "";
+  const compactStatusRunning = useMemo(() => (v2Snapshot?.messages ?? []).some((message) =>
+    message.parts.some((part) => part.kind === "status" && part.status === "running" && /^Compacting/.test(part.text ?? ""))), [v2Snapshot?.messages]);
+  const compactingCurrent = Boolean((compactingSession && compactingSession === compactSessionKey) || compactStatusRunning);
+  const compactAwaitingInput = Boolean(v2SessionState?.pendingPermissions?.length || v2SessionState?.pendingQuestions?.length || v2SessionState?.status === "needs-input");
+  const compactBlocked = v2RunActive || compactAwaitingInput;
+  const compactReminder = compactReminderLevel(contextUsage);
+  const compactTokensText = formatTokenCount(contextUsage?.used ?? 0);
+  const compactPercentText = contextPercent ?? 0;
+  const compactLevelHint = compactReminder
+    ? t(compactReminder === "urgent" ? "compactContextUrgentHint" : "compactContextWarningHint", { tokens: compactTokensText, percent: compactPercentText })
+    : t("compactContextHint", { tokens: compactTokensText, percent: compactPercentText });
+  const compactButtonTitle = compactingCurrent
+    ? t("compactContextInProgress")
+    : compactBlocked
+      ? `${t("compactContextBlockedHint")}${compactReminder ? ` ${compactLevelHint}` : ""}`
+      : compactLevelHint;
   const contextTitle = contextPercent === undefined
     ? undefined
     : `${t("contextUsageHint", { percent: contextPercent })}${(contextUsage?.compactionCount ?? 0) > 0
@@ -2803,6 +2830,67 @@ export default function App() {
       ? t(sandbox ? "stoppingSandbox" : "stoppingServer")
       : "";
   const sessionLoadingLabel = runtimeLabel || t(v2SlowLoading ? "loadingSessionSlow" : "loadingSession");
+  const confirmCompact = async () => {
+    const target = compactDialog;
+    if (!target) return;
+    setCompactDialog(null);
+    const key = `${target.projectName}::${target.sessionId}`;
+    setCompactingSession(key);
+    setV2Error("");
+    try {
+      await window.opencode.compactSession(target.projectName, target.sessionId, target.sandbox);
+      setStatus(t("compactContextRequested"));
+    } catch (reason) {
+      setV2Error(localizeError(reason instanceof Error ? reason.message : String(reason), language));
+    } finally {
+      setCompactingSession((current) => current === key ? null : current);
+    }
+  };
+  const compactDialogContent = compactDialog && (
+    <div
+      className="name-dialog-backdrop compact-dialog-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) setCompactDialog(null);
+      }}
+    >
+      <form
+        className="name-dialog compact-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="compact-dialog-title"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void confirmCompact();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") setCompactDialog(null);
+        }}
+      >
+        <div className={`name-dialog-icon compact-dialog-icon ${compactDialog.level}`}><Shrink size={19} /></div>
+        <h2 id="compact-dialog-title">{t("compactDialogTitle")}</h2>
+        <p>{t("compactDialogBody")}</p>
+        {compactDialog.level !== "normal" && (
+          <p className={`compact-dialog-level ${compactDialog.level}`}>
+            {t(compactDialog.level === "urgent" ? "compactDialogUrgent" : "compactDialogWarning", {
+              tokens: formatTokenCount(compactDialog.used),
+              percent: compactDialog.percent,
+            })}
+          </p>
+        )}
+        <p className="name-dialog-hint compact-dialog-note">{t("compactDialogNote")}</p>
+        <div className="name-dialog-actions">
+          <button type="button" className="secondary-button" onClick={() => setCompactDialog(null)}>{t("cancel")}</button>
+          <button
+            type="submit"
+            className={`primary-button${compactDialog.level === "urgent" ? " compact-confirm-urgent" : ""}`}
+            disabled={compactBlocked || compactingCurrent}
+          >
+            {t("compactDialogConfirm")}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
   const nameDialogContent = nameDialog && (
     <div
       className="name-dialog-backdrop"
@@ -4763,6 +4851,26 @@ export default function App() {
                   {backendLocked && <Lock size={11} />}
                   <span>{activeBackend === "codex" ? "Codex" : "OpenCode"}</span>
                 </span>
+                <button
+                  type="button"
+                  className={`icon-button compact-context-button${compactReminder ? ` compact-${compactReminder}` : ""}${compactBlocked ? " compact-working" : ""}${compactingCurrent ? " compacting" : ""}`}
+                  title={compactButtonTitle}
+                  aria-label={compactButtonTitle}
+                  disabled={!project || !session || compactBlocked || compactingCurrent}
+                  onClick={() => {
+                    if (!project || !session || compactBlocked || compactingCurrent) return;
+                    setCompactDialog({
+                      projectName: project.name,
+                      sessionId: session.id,
+                      sandbox: activeBackend === "opencode" && sandbox,
+                      level: compactReminder ?? "normal",
+                      used: contextUsage?.used ?? 0,
+                      percent: contextPercent ?? 0,
+                    });
+                  }}
+                >
+                  {compactingCurrent ? <LoaderCircle className="spin" size={14} /> : <Shrink size={14} />}
+                </button>
                 <span className="composer-model-hint" title={footerModelLabel}>{footerModelLabel}</span>
                 <span className="composer-command-hint">{t("chatCommandsHint")}</span>
               </div>
@@ -5142,6 +5250,7 @@ export default function App() {
         </div>
       )}
       {nameDialogContent}
+      {compactDialogContent}
       {renameDialogContent}
       {sessionGroupDialogContent}
       {sessionCreateDialogContent}

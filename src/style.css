@@ -501,6 +501,14 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .danger-button:disabled { opacity: .5; cursor: not-allowed; }
 .name-dialog .name-dialog-warning { margin: -6px 0 14px; padding: 8px 10px; border: 1px solid #583733; border-radius: 6px; color: #e4b0a8; background: #221817; }
 .name-dialog .name-dialog-hint { margin: 8px 0 0; font-size: var(--fs-xs); }
+.compact-dialog { width: min(440px, 100%); }
+.compact-dialog-icon.warning { border-color: #6a5727; color: #f0cf7a; background: #231e13; }
+.compact-dialog-icon.urgent { border-color: #9a4a43; color: #ffb1a8; background: #321b1a; }
+.name-dialog p.compact-dialog-level { margin: -6px 0 14px; padding: 8px 10px; border: 1px solid #6a5727; border-radius: 7px; color: #f0cf7a; background: #231e13; font-size: var(--fs-sm); line-height: 1.45; }
+.name-dialog p.compact-dialog-level.urgent { border-color: #9a4a43; color: #ffc1b8; background: #321b1a; }
+.name-dialog .compact-dialog-note { margin: 0; }
+.compact-dialog .primary-button.compact-confirm-urgent { border-color: #9a4a43; color: #ffd8d2; background: #5b211d; }
+.compact-dialog .primary-button.compact-confirm-urgent:hover { background: #742a25; }
 .sync-backdrop { overflow-y: auto; }
 .sync-dialog { width: min(690px, 100%); max-height: calc(100vh - 40px); overflow-y: auto; padding: 22px; border: 1px solid #34383e; border-radius: 12px; background: #15181d; box-shadow: 0 24px 80px #0009; }
 .sync-dialog-header, .sync-dialog-heading, .sync-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -883,6 +891,22 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .composer-backend-locked { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 5px; font-family: var(--mono); font-size: 10px; letter-spacing: .3px; text-transform: uppercase; }
 .composer-backend-locked.codex { color: #b9dcff; background: #17283a; border: 1px solid #315272; }
 .composer-backend-locked.opencode { color: #cfe3b4; background: #1a2117; border: 1px solid #39482c; }
+.compact-context-button { position: relative; flex: 0 0 auto; width: 24px; height: 22px; padding: 0; border: 1px solid #30343b; border-radius: 5px; background: #14171b; color: #8d96a2; }
+.compact-context-button:hover:not(:disabled) { color: #dce2ea; border-color: #4a515b; background: #1d2127; }
+.compact-context-button.compact-warning { color: #f0cf7a; border-color: #6a5727; background: #231e13; animation: compact-warning-breathe 2.6s ease-in-out infinite; }
+.compact-context-button.compact-warning::after,
+.compact-context-button.compact-urgent::after { content: ""; position: absolute; inset: -1px; border-radius: 6px; pointer-events: none; animation: compact-border-wave 2.6s ease-out infinite; }
+.compact-context-button.compact-warning::after { border: 1px solid #e2bc58; }
+.compact-context-button.compact-urgent { color: #ffc1b8; border-color: #9a4a43; background: #3a1c1a; animation: compact-urgent-breathe 1.7s ease-in-out infinite; }
+.compact-context-button.compact-urgent::after { border: 1px solid #ff8378; animation-duration: 1.7s; }
+.compact-context-button.compact-working { opacity: .45; cursor: not-allowed; }
+.compact-context-button.compacting { opacity: .8; cursor: progress; }
+@keyframes compact-warning-breathe { 0%, 100% { box-shadow: 0 0 0 0 #e2bc5800; } 50% { box-shadow: 0 0 9px #e2bc5844; color: #ffe4a3; } }
+@keyframes compact-urgent-breathe { 0%, 100% { box-shadow: 0 0 0 0 #ff837800; } 50% { box-shadow: 0 0 11px #ff837866; color: #ffd8d2; } }
+@keyframes compact-border-wave { 0% { box-shadow: 0 0 0 0 currentColor; opacity: .7; } 70% { opacity: 0; } 100% { box-shadow: 0 0 0 4px transparent; opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .compact-context-button.compact-warning, .compact-context-button.compact-urgent, .compact-context-button::after { animation: none; }
+}
 .composer-backend-locked em { font-style: normal; opacity: .65; text-transform: none; }
 .composer-backend-switch { display: inline-flex; align-items: center; gap: 0; border: 1px solid #3a4048; border-radius: 6px; overflow: hidden; background: #12151a; }
 .composer-backend-label { padding: 0 8px; color: var(--meta); font-size: 10px; text-transform: uppercase; letter-spacing: .4px; }

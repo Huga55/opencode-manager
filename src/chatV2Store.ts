@@ -1,5 +1,6 @@
 import type {
   ChatV2BackgroundJob,
+  ChatV2ContextUsage,
   ChatV2Event,
   ChatV2Message,
   ChatV2Part,
@@ -61,6 +62,25 @@ export function contextUsageLevel(percent: number): ContextUsageLevel {
   if (percent >= 60) return "warn";
   if (percent >= 30) return "good";
   return "low";
+}
+
+export type CompactReminderLevel = "warning" | "urgent";
+
+/** Absolute token thresholds catch huge-window models before a percentage looks scary. */
+export const COMPACT_WARNING_TOKENS = 100_000;
+export const COMPACT_URGENT_TOKENS = 200_000;
+/** Percentage bands only apply after a meaningful absolute size. */
+export const COMPACT_PERCENT_MIN_TOKENS = 20_000;
+export const COMPACT_WARNING_PERCENT = 45;
+export const COMPACT_URGENT_PERCENT = 75;
+
+/** Context size at which the compact button starts hinting or turns red. */
+export function compactReminderLevel(usage?: Pick<ChatV2ContextUsage, "used" | "limit"> | null): CompactReminderLevel | undefined {
+  if (!usage || !Number.isFinite(usage.used) || !Number.isFinite(usage.limit) || usage.limit <= 0 || usage.used <= 0) return undefined;
+  const percent = (usage.used / usage.limit) * 100;
+  if (usage.used >= COMPACT_URGENT_TOKENS || (usage.used >= COMPACT_PERCENT_MIN_TOKENS && percent >= COMPACT_URGENT_PERCENT)) return "urgent";
+  if (usage.used >= COMPACT_WARNING_TOKENS || (usage.used >= COMPACT_PERCENT_MIN_TOKENS && percent >= COMPACT_WARNING_PERCENT)) return "warning";
+  return undefined;
 }
 
 /** Rough serialized-history thresholds used by the toolbar badge (not exact token counts). */
