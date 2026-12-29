@@ -4288,6 +4288,7 @@ export default function App() {
                           language={language}
                           renderMarkdown={renderMarkdown}
                           onOpenMedia={openLocalMediaLink}
+                          backend={activeBackend}
                           sending={v2SessionState?.status === "starting" && item.message.role === "user" && item.message.status === "pending"}
                         />
                       );
@@ -4311,6 +4312,7 @@ export default function App() {
                     language={language}
                     renderMarkdown={renderMarkdown}
                     onOpenMedia={openLocalMediaLink}
+                    backend={activeBackend}
                   />
                 ) : null}
                 {(commandOutputs[v2Key] ?? []).length > 0 && (

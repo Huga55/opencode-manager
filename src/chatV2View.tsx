@@ -12,7 +12,7 @@ import {
 } from "./chatV2Feed";
 import { translate, type Language } from "./i18n";
 import { formatTokenCount, formatUsageBreakdown, formatUsageCost, formatUsageSummary, hasUsage, taskUsageSubagentLabel, usageTotalTokens } from "./usage";
-import type { ChatV2BackgroundJob, ChatV2Message, ChatV2Part, ChatV2SessionUsage, ChatV2Snapshot, ChatV2Subagent, ChatV2TaskUsage, ChatV2Usage } from "./types";
+import type { AgentBackend, ChatV2BackgroundJob, ChatV2Message, ChatV2Part, ChatV2SessionUsage, ChatV2Snapshot, ChatV2Subagent, ChatV2TaskUsage, ChatV2Usage } from "./types";
 import { ChatMarkdown } from "./chatMarkdown";
 import { rawMarkdownText, type MarkdownLocalMedia } from "./markdownParser";
 
@@ -134,13 +134,14 @@ function finishedStatusLabel(language: Language, status: ChatV2Subagent["status"
   return subagentStatusLabel(language, status);
 }
 
-function V2SubagentListImpl({ subagents, projectName, snapshots, language, renderMarkdown = true, onOpenMedia }: {
+function V2SubagentListImpl({ subagents, projectName, snapshots, language, renderMarkdown = true, onOpenMedia, backend = "opencode" }: {
   subagents: ChatV2Subagent[];
   projectName: string;
   snapshots: Record<string, ChatV2Snapshot | undefined>;
   language: Language;
   renderMarkdown?: boolean;
   onOpenMedia?: (media: MarkdownLocalMedia) => void;
+  backend?: AgentBackend;
 }) {
   const active = subagents.filter((subagent) => subagent.status === "running" || subagent.status === "waiting");
   const finished = subagents.filter((subagent) => subagent.status !== "running" && subagent.status !== "waiting");
@@ -158,6 +159,7 @@ function V2SubagentListImpl({ subagents, projectName, snapshots, language, rende
       language={language}
       renderMarkdown={renderMarkdown}
       onOpenMedia={onOpenMedia}
+      backend={backend}
     />
   );
   return (
@@ -248,12 +250,13 @@ function V2BackgroundJobsCardImpl({ jobs, language }: {
  * in the background; the parent turn ends immediately, so without this card the chat looks idle
  * while the child keeps working (and spending tokens).
  */
-function V2SubagentCardImpl({ subagent, snapshot, language, renderMarkdown = true, onOpenMedia }: {
+function V2SubagentCardImpl({ subagent, snapshot, language, renderMarkdown = true, onOpenMedia, backend = "opencode" }: {
   subagent: ChatV2Subagent;
   snapshot?: ChatV2Snapshot;
   language: Language;
   renderMarkdown?: boolean;
   onOpenMedia?: (media: MarkdownLocalMedia) => void;
+  backend?: AgentBackend;
 }) {
   const running = subagent.status === "running" || subagent.status === "waiting";
   const [expanded, setExpanded] = useState(running);
@@ -303,7 +306,7 @@ function V2SubagentCardImpl({ subagent, snapshot, language, renderMarkdown = tru
           ) : item.kind === "delegation" ? (
             <V2DelegationCard key={item.key} item={item} language={language} renderMarkdown={renderMarkdown} onOpenMedia={onOpenMedia} />
           ) : (
-            <V2FeedMessage key={item.key} item={item} language={language} renderMarkdown={renderMarkdown} onOpenMedia={onOpenMedia} />
+            <V2FeedMessage key={item.key} item={item} language={language} renderMarkdown={renderMarkdown} onOpenMedia={onOpenMedia} backend={backend} />
           )
         ))}
       </div>
@@ -406,7 +409,7 @@ function V2DelegationCardImpl({ item, language, renderMarkdown = true, onOpenMed
   );
 }
 
-function V2FeedMessageImpl({ item, language, sending, renderMarkdown = true, onOpenMedia }: {
+function V2FeedMessageImpl({ item, language, sending, renderMarkdown = true, onOpenMedia, backend = "opencode" }: {
   item: ChatV2FeedMessage;
   language: Language;
   /** The optimistic user row is still being delivered to OpenCode. */
@@ -414,9 +417,18 @@ function V2FeedMessageImpl({ item, language, sending, renderMarkdown = true, onO
   /** Render assistant text as Markdown; false shows raw Markdown source for exact copying. */
   renderMarkdown?: boolean;
   onOpenMedia?: (media: MarkdownLocalMedia) => void;
+  /** Agent that owns this chat session; delegated OpenCode relays keep the OpenCode label. */
+  backend?: AgentBackend;
 }) {
   const { message } = item;
-  const label = message.role === "user" ? translate(language, "you") : message.role === "assistant" ? translate(language, "openCode") : message.role;
+  const delegationRelay = message.role === "assistant"
+    && item.parts.some((part) => part.metadata?.delegationRelay === true);
+  const isCodex = message.role === "assistant" && !delegationRelay && backend === "codex";
+  const label = message.role === "user"
+    ? translate(language, "you")
+    : message.role === "assistant"
+      ? translate(language, isCodex ? "codex" : "openCode")
+      : message.role;
   const time = formatMessageTime(language, message.createdAt);
   const [copied, setCopied] = useState(false);
   const copySource = rawMarkdownText(item.parts);
@@ -432,8 +444,8 @@ function V2FeedMessageImpl({ item, language, sending, renderMarkdown = true, onO
   };
   if (!item.parts.length) return null;
   return (
-    <article className={`message ${message.role === "user" ? "user" : "assistant"} v2-message ${sending ? "pending" : ""}`}>
-      <div className="message-avatar">{message.role === "user" ? "Y" : <Terminal size={14} />}</div>
+    <article className={`message ${message.role === "user" ? "user" : "assistant"}${isCodex ? " codex" : ""} v2-message ${sending ? "pending" : ""}`}>
+      <div className="message-avatar">{message.role === "user" ? "Y" : isCodex ? "C" : <Terminal size={14} />}</div>
       <div className="message-body">
         <div className="message-heading">
           <div className="message-label">{label}</div>

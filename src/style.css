@@ -367,6 +367,8 @@ button:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1p
 .message { display: flex; gap: 13px; align-items: flex-start; }
 .message-avatar { width: 28px; height: 28px; flex: 0 0 28px; display: grid; place-items: center; border: 1px solid #34383f; border-radius: 8px; color: #b0b8a2; background: #1b1f18; font-size: var(--fs-xs); font-weight: var(--fw-semibold); }
 .message.user .message-avatar { color: #d2d8e2; background: #1d222a; border-color: #353b45; }
+.message.codex .message-avatar { color: #9cc3f2; background: #172231; border-color: #314965; }
+.message.codex .message-label { color: #9cc3f2; }
 .message-heading { display: flex; align-items: center; gap: 6px; min-height: 20px; margin-bottom: 5px; }
 .message-label { margin: 2px 0; color: var(--meta); font-family: var(--mono); font-size: var(--fs-micro); font-weight: var(--fw-semibold); letter-spacing: .8px; }
 .copy-answer-button { display: inline-flex; align-items: center; justify-content: center; padding: 3px; border: 0; border-radius: 4px; color: var(--meta); background: transparent; cursor: pointer; opacity: .75; }
