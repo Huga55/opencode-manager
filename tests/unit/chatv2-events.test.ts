@@ -48,6 +48,25 @@ test("text streaming accumulates one part and ends with the authoritative value"
   assert.deepEqual(partUpserts("msg_a1:text:0").map((event) => event.part.text), ["", "Hel", "Hello", "Hello"]);
 });
 
+test("compaction ended/failed settles the running status even when the event has no message id", () => {
+  const { send, events, adapter } = createAdapter();
+  send("session.compaction.started", { reason: "manual", inputID: "msg_compact_manual" });
+  send("session.compaction.ended", { reason: "manual", text: "summary", tokens: { input: 1000, output: 100, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0 });
+  let message = adapter.sessionMessages(SESSION).find((item) => item.id === "msg_compact_manual");
+  assert.equal(message?.parts.find((part) => part.id === "msg_compact_manual:compaction")?.status, "completed");
+  assert.equal(message?.parts.find((part) => part.id === "msg_compact_manual:compaction")?.text, "Conversation compacted");
+  assert.equal(message?.status, "completed");
+
+  send("session.compaction.started", { reason: "auto" });
+  const autoRunning = events.filter((event): event is Extract<ChatV2Event, { type: "part-upsert" }> =>
+    event.type === "part-upsert" && event.part.id.endsWith(":compaction") && event.part.status === "running").at(-1);
+  assert.ok(autoRunning, "auto compaction is shown even without an input id");
+  send("session.compaction.ended", { reason: "auto", text: "auto summary" });
+  const autoMessage = adapter.sessionMessages(SESSION).find((item) => item.id === autoRunning?.messageId);
+  assert.equal(autoMessage?.parts.find((part) => part.id.endsWith(":compaction"))?.status, "completed");
+  assert.equal(adapter.sessionMessages(SESSION).some((item) => item.parts.some((part) => part.kind === "status" && part.status === "running")), false);
+});
+
 test("replayed SSE events with the same event id are ignored", () => {
   const { events, adapter } = createAdapter();
   const event = {

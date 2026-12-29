@@ -348,6 +348,9 @@ export class V2EventAdapter {
   private states = new Map<string, ChatV2SessionState>();
   private parts = new Map<string, ChatV2Part>();
   private messages = new Map<string, ChatV2Message>();
+  /** Running compaction message per session so an id-less ended/failed event can settle it. */
+  private compactionMessages = new Map<string, string>();
+  private compactionSeq = 0;
   /** Locally echoed user messages that are not confirmed by OpenCode history yet. */
   private localEcho = new Map<string, ChatV2Message>();
   /** Sessions with an `execution.started` that has not reached a terminal execution event yet. */
@@ -1793,6 +1796,14 @@ export class V2EventAdapter {
     return next;
   }
 
+  private findRunningCompactionMessage(projectName: string, sessionId: string): string | undefined {
+    const prefix = `${this.sessionKey(projectName, sessionId)}::`;
+    for (const [key, part] of this.parts) {
+      if (key.startsWith(prefix) && part.id.endsWith(":compaction") && part.status === "running") return part.messageId;
+    }
+    return undefined;
+  }
+
   /** Resolve the assistant message that owns a tool call id (shell events omit the message id). */
   private messageIdForCall(sessionId: string, callId: string): string | undefined {
     for (const part of this.parts.values()) {
@@ -2338,13 +2349,23 @@ export class V2EventAdapter {
 
     // ---- Compaction -----------------------------------------------------------------------
     if (type === "session.compaction.started" || type === "session.compaction.ended" || type === "session.compaction.failed") {
-      const messageId = str(payload.inputID) ?? str(payload.assistantMessageID);
+      const key = this.sessionKey(projectName, sessionId);
+      let messageId = str(payload.inputID) ?? str(payload.assistantMessageID) ?? str(payload.messageID);
+      if (type === "session.compaction.started") {
+        messageId ??= this.compactionMessages.get(key) ?? `msg_compaction_${++this.compactionSeq}`;
+        this.compactionMessages.set(key, messageId);
+      } else {
+        // OpenCode's `session.compaction.ended` carries no message id; settle the message whose
+        // started event was tracked (or the last running compaction status after a reconnect).
+        messageId ??= this.compactionMessages.get(key) ?? this.findRunningCompactionMessage(projectName, sessionId);
+        if (messageId) this.compactionMessages.delete(key);
+      }
       if (type === "session.compaction.ended" || type === "session.compaction.failed") {
         const compactionUsage = parseOpenCodeUsage(payload.tokens, num(payload.cost));
         if (compactionUsage) this.noteIncrementalUsage(projectName, sessionId, compactionUsage);
       }
       if (!messageId) return;
-      this.ensureMessage(projectName, sessionId, messageId, "assistant");
+      const message = this.ensureMessage(projectName, sessionId, messageId, "assistant");
       const text = type === "session.compaction.started" ? "Compacting conversation…"
         : type === "session.compaction.failed" ? `Compaction failed${str(payload.error) ? `: ${str(payload.error)}` : ""}`
           : "Conversation compacted";
@@ -2354,6 +2375,14 @@ export class V2EventAdapter {
         text,
         status: type === "session.compaction.started" ? "running" : type === "session.compaction.failed" ? "error" : "completed",
       });
+      if (type !== "session.compaction.started") {
+        const row = this.messages.get(messageId) ?? message;
+        this.updateMessage(projectName, {
+          ...row,
+          status: type === "session.compaction.failed" ? "error" : "completed",
+          updatedAt: this.now(),
+        });
+      }
       return;
     }
     if (type === "session.compaction.delta") return;
@@ -2435,6 +2464,7 @@ export class V2EventAdapter {
     }
     this.executing.delete(sessionKey);
     this.turnStarts.delete(sessionKey);
+    this.compactionMessages.delete(sessionKey);
     for (const ownedId of ownedSessions) {
       const ownedKey = this.sessionKey(projectName, ownedId);
       this.usageLedgers.delete(ownedKey);
