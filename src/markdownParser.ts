@@ -26,7 +26,7 @@ export type MarkdownInline =
 const MEDIA_EXTENSIONS: Record<string, MarkdownMediaKind> = {
   png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", bmp: "image", svg: "image",
   avif: "image", ico: "image", heic: "image", heif: "image",
-  mp4: "video", webm: "video", ogv: "video", mov: "video", m4v: "video", mkv: "video", "3gp": "video",
+  mp4: "video", webm: "video", ogv: "video", mov: "video", m4v: "video", mkv: "video", "3gp": "video", avi: "video",
   mp3: "audio", wav: "audio", ogg: "audio", m4a: "audio", aac: "audio", flac: "audio", opus: "audio",
 };
 

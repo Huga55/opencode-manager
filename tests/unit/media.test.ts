@@ -11,6 +11,8 @@ test("media kinds and MIME types cover common photos and videos", () => {
   assert.equal(mediaKind("sound.mp3"), "audio");
   assert.equal(mediaKind("notes.txt"), null);
   assert.equal(mediaMime("clip.webm"), "video/webm");
+  assert.equal(mediaKind("clip.avi"), "video");
+  assert.equal(mediaMime("clip.avi"), "video/x-msvideo");
   assert.equal(mediaMime("unknown.bin"), "application/octet-stream");
 });
 

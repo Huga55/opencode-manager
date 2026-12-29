@@ -81,6 +81,8 @@ test("local media links are parsed for desktop viewing but website URLs stay ord
     "",
     "![Видео](output/demo.mp4)",
     "",
+    "[Смотреть S02](<E:/my/agent-job/all jobs/prof-video-creator/joggerstreet_jogger_gpt_2026-12-25_22-14/06_video/generations/s02-previs-local-v4.avi>)",
+    "",
     "ocfile://media?project=demo&path=renders%2Fshot.png",
     "",
     "[site](https://example.com/photo.png)",
@@ -99,13 +101,19 @@ test("local media links are parsed for desktop viewing but website URLs stay ord
 
   assert.equal(blocks[2]?.kind, "paragraph");
   if (blocks[2]?.kind !== "paragraph") return;
-  const ocfile = blocks[2].children.find((node) => node.kind === "link");
-  assert.equal(ocfile?.kind === "link" ? ocfile.localMedia?.project : undefined, "demo");
-  assert.equal(ocfile?.kind === "link" ? ocfile.localMedia?.path : undefined, "renders/shot.png");
+  const avi = blocks[2].children.find((node) => node.kind === "link");
+  assert.equal(avi?.kind === "link" ? avi.localMedia?.kind : undefined, "video");
+  assert.equal(avi?.kind === "link" ? avi.localMedia?.path : undefined, "E:/my/agent-job/all jobs/prof-video-creator/joggerstreet_jogger_gpt_2026-12-25_22-14/06_video/generations/s02-previs-local-v4.avi");
 
   assert.equal(blocks[3]?.kind, "paragraph");
   if (blocks[3]?.kind !== "paragraph") return;
-  const website = blocks[3].children.find((node) => node.kind === "link");
+  const ocfile = blocks[3].children.find((node) => node.kind === "link");
+  assert.equal(ocfile?.kind === "link" ? ocfile.localMedia?.project : undefined, "demo");
+  assert.equal(ocfile?.kind === "link" ? ocfile.localMedia?.path : undefined, "renders/shot.png");
+
+  assert.equal(blocks[4]?.kind, "paragraph");
+  if (blocks[4]?.kind !== "paragraph") return;
+  const website = blocks[4].children.find((node) => node.kind === "link");
   assert.equal(website?.kind === "link" ? website.localMedia : undefined, undefined);
   assert.equal(website?.kind === "link" ? website.href : undefined, "https://example.com/photo.png");
 });

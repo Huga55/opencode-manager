@@ -38,6 +38,7 @@ export const MEDIA_MIME: Record<string, string> = {
   ".m4v": "video/mp4",
   ".mkv": "video/x-matroska",
   ".3gp": "video/3gpp",
+  ".avi": "video/x-msvideo",
   ".mp3": "audio/mpeg",
   ".wav": "audio/wav",
   ".ogg": "audio/ogg",

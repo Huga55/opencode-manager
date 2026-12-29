@@ -88,7 +88,7 @@ function splitModelVariant(value: string): { model: string; variant?: string } {
 }
 const MEDIA_EXTENSIONS: Record<string, MediaKind> = {
   png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", bmp: "image", svg: "image", avif: "image", ico: "image",
-  mp4: "video", webm: "video", ogv: "video", mov: "video", m4v: "video",
+  mp4: "video", webm: "video", ogv: "video", mov: "video", m4v: "video", avi: "video",
   mp3: "audio", wav: "audio", ogg: "audio", m4a: "audio", aac: "audio", flac: "audio", opus: "audio",
 };
 function mediaKind(fileName: string): MediaKind | null {
@@ -270,6 +270,7 @@ export default function App() {
   const [deleteDialog, setDeleteDialog] = useState<DeleteDialog | null>(null);
   const [openFile, setOpenFile] = useState<OpenFile | null>(null);
   const [openMedia, setOpenMedia] = useState<OpenMedia | null>(null);
+  const [mediaPreviewFailed, setMediaPreviewFailed] = useState(false);
   const [fileSearchOpen, setFileSearchOpen] = useState(false);
   const [fileSearchQuery, setFileSearchQuery] = useState("");
   const [fileSearchIndex, setFileSearchIndex] = useState(0);
@@ -979,6 +980,10 @@ export default function App() {
     const selectionEnd = !fileRename.directory && dot > 0 ? dot : fileRename.name.length;
     input.setSelectionRange(0, selectionEnd);
   }, [fileRename]);
+
+  useEffect(() => {
+    setMediaPreviewFailed(false);
+  }, [openMedia?.url]);
 
   useEffect(() => {
     if (!openMedia || openMedia.kind !== "image" || !project || mediaPhotos.length < 2 || mediaPhotoIndex < 0) return;
@@ -5055,8 +5060,16 @@ export default function App() {
             </div>
             <div className="media-view">
               {openMedia.kind === "image" && <img src={openMedia.url} alt={openMedia.path} />}
-              {openMedia.kind === "video" && <video src={openMedia.url} controls playsInline />}
-              {openMedia.kind === "audio" && <audio src={openMedia.url} controls />}
+              {openMedia.kind === "video" && !mediaPreviewFailed && <video src={openMedia.url} controls playsInline onError={() => setMediaPreviewFailed(true)} />}
+              {openMedia.kind === "audio" && !mediaPreviewFailed && <audio src={openMedia.url} controls onError={() => setMediaPreviewFailed(true)} />}
+              {openMedia.kind !== "image" && mediaPreviewFailed && (
+                <div className="media-preview-fallback">
+                  <p>{t("mediaPlaybackUnsupported")}</p>
+                  <button type="button" className="primary-button" onClick={() => void openFileWithSystem(openMedia.path)}>
+                    <ExternalLink size={14} /> {t("openWithSystem")}
+                  </button>
+                </div>
+              )}
             </div>
             {openMedia.kind === "image" && mediaPhotos.length > 1 && mediaPhotoIndex >= 0 && (
               <>

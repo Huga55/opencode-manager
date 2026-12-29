@@ -816,6 +816,8 @@ kbd { padding: 2px 4px; border: 1px solid #353940; border-radius: 3px; color: va
 .media-view { flex: 1; min-height: 0; display: grid; place-items: center; overflow: auto; padding: 18px; background: #0b0d10; }
 .media-view img, .media-view video { max-width: 100%; max-height: calc(100vh - 150px); border-radius: 8px; background: #000; }
 .media-view audio { width: min(620px, 100%); }
+.media-preview-fallback { display: flex; flex-direction: column; align-items: center; gap: 12px; max-width: 360px; padding: 22px; color: var(--muted); text-align: center; }
+.media-preview-fallback p { margin: 0; font-size: var(--fs-sm); line-height: 1.55; }
 .media-nav { position: absolute; z-index: 2; top: 50%; transform: translateY(-50%); width: 38px; height: 54px; display: grid; place-items: center; border: 1px solid #343a42; border-radius: 8px; color: #e6ebf2; background: #0b0d10cc; cursor: pointer; backdrop-filter: blur(4px); }
 .media-nav:hover { color: var(--accent); border-color: #556840; background: #151b12e6; }
 .media-nav-prev { left: 24px; }
