@@ -785,7 +785,9 @@ server.listen(0, "127.0.0.1", () => {
   await chmod(fakeOpencode, 0o755);
   await writeFile(path.join(home, ".bashrc"), `export PATH=${JSON.stringify(`${bin}:`)}"$PATH"\n`, "utf8");
 
-  const manager = new ChatV2Manager({ gitBashPath: BASH });
+  const cacheDir = path.join(root, "cache");
+  const manager = new ChatV2Manager({ gitBashPath: BASH, cacheDir });
+  let reopened: ChatV2Manager | undefined;
   try {
     await withHome(home, async () => {
       const initial = await manager.getSnapshot("p", workspace, null, "ses_lazy");
@@ -816,11 +818,25 @@ server.listen(0, "127.0.0.1", () => {
       const refreshed = await manager.getSnapshot("p", workspace, null, "ses_lazy");
       assert.equal(refreshed.messages.length, 120);
       assert.equal(refreshed.hasOlderHistory, false);
+
+      // A fresh process/reopen must start lazy again even though the cache saw loaded older pages.
+      manager.shutdown();
+      reopened = new ChatV2Manager({ gitBashPath: BASH, cacheDir });
+      const cacheSnapshots: number[] = [];
+      reopened.on("event", (event) => {
+        if (event.type === "snapshot" && event.source === "cache") cacheSnapshots.push(event.snapshot.messages.length);
+      });
+      const reopenedSnap = await reopened.getSnapshot("p", workspace, null, "ses_lazy");
+      assert.equal(reopenedSnap.messages.length, 20, "reopening the chat loads only the newest page again");
+      assert.equal(reopenedSnap.messages[0]?.id, "msg_101");
+      assert.equal(reopenedSnap.hasOlderHistory, true);
+      assert.ok(cacheSnapshots.every((count) => count <= 20), "the cache-first snapshot is also limited to the newest page");
     });
     const allRequests = (await readFile(requests, "utf8")).trim().split(/\r?\n/).filter((line) => line.includes("/message?"));
     assert.ok(allRequests.length >= 2, "load-older issued a separate request");
     assert.ok(allRequests.some((line) => /cursor=older%3A100/.test(line)), "older request uses the opaque cursor from the first page");
   } finally {
+    reopened?.shutdown();
     manager.shutdown();
     await new Promise((resolve) => setTimeout(resolve, 300));
     await rm(root, { recursive: true, force: true }).catch(() => undefined);

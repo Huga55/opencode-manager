@@ -2501,7 +2501,10 @@ export class ChatV2Manager extends EventEmitter {
         this.adapter.seedUsageFromCache(projectName, sessionId, cached.usage, cached.tasks);
       }
       if (cached?.messages.length) {
-        this.log(`snapshot cache hit mode=${mode} sessionId=${sessionId} messages=${cached.messages.length} ageMs=${Date.now() - cached.savedAt}`);
+        const cachedMessages = cached.messages.length > this.historyInitialPageSize
+          ? cached.messages.slice(-this.historyInitialPageSize)
+          : cached.messages;
+        this.log(`snapshot cache hit mode=${mode} sessionId=${sessionId} messages=${cachedMessages.length}/${cached.messages.length} ageMs=${Date.now() - cached.savedAt}`);
         const cachedUsage = this.adapter.stateSnapshot(projectName, sessionId);
         this.emit("event", {
           type: "snapshot",
@@ -2512,8 +2515,8 @@ export class ChatV2Manager extends EventEmitter {
             projectName,
             sessionId,
             session: { id: sessionId, title: cached.title, updatedAt: cached.sessionUpdatedAt, ...(cached.model ? { model: cached.model } : {}) },
-            messages: cached.messages,
-            hasOlderHistory: cached.historyComplete === false,
+            messages: cachedMessages,
+            hasOlderHistory: cached.messages.length > cachedMessages.length || cached.historyComplete === false,
             state: {
               sessionId,
               status: "stale",
@@ -2734,7 +2737,10 @@ export class ChatV2Manager extends EventEmitter {
       previousCache = await this.cache.load(cacheKey).catch(() => undefined);
       if (previousCache?.messages.length) {
         if (previousCache.preserveLocal) preserveLocal = true;
-        if (!historyComplete || loadedOlder || preserveLocal) {
+        // A fresh open/restart shows only the newest window. Older cached rows are carried only
+        // when the user already loaded them in this process, when the history request failed, or
+        // for a locally preserved transcript that the server no longer has.
+        if ((historyOk && loadedOlder) || !historyOk || preserveLocal) {
           const known = new Set(messages.map((message) => message.id));
           carried = previousCache.messages.filter((message) => !known.has(message.id)).map((message) => ({
             ...message,
