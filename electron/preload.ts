@@ -14,16 +14,16 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("project:recreate-sandbox", project, memory, cpus),
   createProject: (name: string) => ipcRenderer.invoke("project:create", name),
   openProject: (name: string) => ipcRenderer.invoke("project:open", name),
-  setProjectBackend: (project: string, backend: "opencode" | "codex") =>
+  setProjectBackend: (project: string, backend: "opencode" | "codex" | "gemini") =>
     ipcRenderer.invoke("project:set-backend", project, backend),
-  setSessionBackend: (project: string, sessionId: string, backend: "opencode" | "codex") =>
+  setSessionBackend: (project: string, sessionId: string, backend: "opencode" | "codex" | "gemini") =>
     ipcRenderer.invoke("session:set-backend", project, sessionId, backend),
   setCodexContractor: (project: string, codexSessionId: string, contractorSessionId: string, model?: string) =>
     ipcRenderer.invoke("session:set-codex-contractor", project, codexSessionId, contractorSessionId, model),
   compactSession: (project: string, sessionId: string, sandbox: boolean) =>
     ipcRenderer.invoke("session:compact", project, sessionId, sandbox),
   getProjectDiff: (project: string) => ipcRenderer.invoke("project:git-diff", project),
-  createSession: (project: string, backend?: "opencode" | "codex") => ipcRenderer.invoke("session:create", project, backend),
+  createSession: (project: string, backend?: "opencode" | "codex" | "gemini") => ipcRenderer.invoke("session:create", project, backend),
   selectSession: (project: string, sessionId: string) =>
     ipcRenderer.invoke("session:select", project, sessionId),
   deleteSession: (project: string, sessionId: string) =>
@@ -44,6 +44,14 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("project:set-codex-summary", project, summary),
   setProjectCodexSandbox: (project: string, sandbox: string) =>
     ipcRenderer.invoke("project:set-codex-sandbox", project, sandbox),
+  setProjectGeminiMode: (project: string, mode: string) =>
+    ipcRenderer.invoke("project:set-gemini-mode", project, mode),
+  setProjectGeminiEffort: (project: string, effort: string) =>
+    ipcRenderer.invoke("project:set-gemini-effort", project, effort),
+  setProjectGeminiSandbox: (project: string, enabled: boolean) =>
+    ipcRenderer.invoke("project:set-gemini-sandbox", project, enabled),
+  setProjectGeminiAutoCompact: (project: string, value: string) =>
+    ipcRenderer.invoke("project:set-gemini-auto-compact", project, value),
   setSessionGroup: (project: string, sessionId: string, group: string) =>
     ipcRenderer.invoke("session:set-group", project, sessionId, group),
   renameSessionGroup: (project: string, from: string, to: string) =>
@@ -85,7 +93,7 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("opencode:models", project),
   getSbxInfo: (project: string) => ipcRenderer.invoke("sbx:info", project),
   checkEnvironment: () => ipcRenderer.invoke("opencode:check"),
-  setModel: (project: string, model: string, backend?: "opencode" | "codex") =>
+  setModel: (project: string, model: string, backend?: "opencode" | "codex" | "gemini") =>
     ipcRenderer.invoke("project:set-model", project, model, backend),
   v2EnsureSession: (project: string, sessionId: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:ensure-session", project, sessionId, sandbox),
@@ -93,12 +101,12 @@ contextBridge.exposeInMainWorld("opencode", {
     ipcRenderer.invoke("opencode:v2:get-snapshot", project, sessionId, sandbox),
   v2LoadOlderHistory: (project: string, sessionId: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:load-older-history", project, sessionId, sandbox),
-  v2ListModels: (project: string, sandbox: boolean, backend?: "opencode" | "codex") =>
+  v2ListModels: (project: string, sandbox: boolean, backend?: "opencode" | "codex" | "gemini") =>
     ipcRenderer.invoke("opencode:v2:models", project, sandbox, backend),
-  v2ListModelCatalog: (project: string, sandbox: boolean, backend?: "opencode" | "codex") =>
+  v2ListModelCatalog: (project: string, sandbox: boolean, backend?: "opencode" | "codex" | "gemini") =>
     ipcRenderer.invoke("opencode:v2:model-catalog", project, sandbox, backend),
-  v2AuthInfo: (project: string, sandbox: boolean) =>
-    ipcRenderer.invoke("opencode:v2:auth-info", project, sandbox),
+  v2AuthInfo: (project: string, sandbox: boolean, backend?: "opencode" | "codex" | "gemini") =>
+    ipcRenderer.invoke("opencode:v2:auth-info", project, sandbox, backend),
   v2Restart: (project: string, sandbox: boolean) =>
     ipcRenderer.invoke("opencode:v2:restart", project, sandbox),
   v2SendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean, delivery?: "steer" | "queue") =>

@@ -320,8 +320,10 @@ function formatDelegationLog(
   progressParts: ChatV2Part[],
   language: Language,
 ): string {
+  const workerCodex = part.metadata?.delegateBackend === "codex" || part.toolName === "codex";
+  const callerGemini = part.metadata?.callerBackend === "gemini";
   const sections: string[] = [];
-  if (prompt) sections.push(`## ${translate(language, "delegationPrompt")}\n${prompt}`);
+  if (prompt) sections.push(`## ${translate(language, callerGemini ? "delegationPromptGemini" : "delegationPrompt")}\n${prompt}`);
   if (progressParts.length) {
     const work: string[] = [];
     for (const progressPart of progressParts) {
@@ -340,9 +342,9 @@ function formatDelegationLog(
         work.push(progressPart.error ?? progressPart.text ?? "");
       }
     }
-    if (work.length) sections.push(`## ${translate(language, "delegationWork")}\n${work.join("\n\n")}`);
+    if (work.length) sections.push(`## ${translate(language, workerCodex ? "delegationWorkCodex" : "delegationWork")}\n${work.join("\n\n")}`);
   }
-  if (part.output) sections.push(`## ${translate(language, "delegationResult")}\n${part.output}`);
+  if (part.output) sections.push(`## ${translate(language, workerCodex ? "delegationResultCodex" : "delegationResult")}\n${part.output}`);
   if (part.error) sections.push(`## Error\n${part.error}`);
   return sections.join("\n\n");
 }
@@ -355,6 +357,9 @@ function V2DelegationCardImpl({ item, language, renderMarkdown = true, onOpenMed
   onOpenMedia?: (media: MarkdownLocalMedia) => void;
 }) {
   const { part } = item;
+  const workerCodex = part.metadata?.delegateBackend === "codex" || part.toolName === "codex";
+  const callerGemini = part.metadata?.callerBackend === "gemini";
+  const workerTitle = workerCodex ? "Codex" : "OpenCode";
   const status: ChatV2Subagent["status"] = part.toolState === "error"
     ? "failed"
     : part.toolState === "running"
@@ -405,8 +410,8 @@ function V2DelegationCardImpl({ item, language, renderMarkdown = true, onOpenMed
     >
       <summary className="v2-subagent-summary">
         {running && <LoaderCircle className="spin" size={12} />}
-        <span className="v2-subagent-title">OpenCode</span>
-        <span className="v2-subagent-agent">{translate(language, "delegationBadge")}</span>
+        <span className="v2-subagent-title">{workerTitle}</span>
+        <span className="v2-subagent-agent">{translate(language, callerGemini ? "delegationBadgeGemini" : "delegationBadge")}</span>
         <span
           className={`v2-delegation-context ${contextMode}`}
           title={translate(language, contextMode === "continue" ? "delegationContinueHint" : "delegationFreshHint")}
@@ -419,8 +424,8 @@ function V2DelegationCardImpl({ item, language, renderMarkdown = true, onOpenMed
         <button
           type="button"
           className={`copy-answer-button v2-delegation-copy ${copied ? "copied" : ""}`}
-          title={translate(language, "copyDelegationLog")}
-          aria-label={translate(language, "copyDelegationLog")}
+          title={translate(language, workerCodex ? "copyDelegationLogCodex" : "copyDelegationLog")}
+          aria-label={translate(language, workerCodex ? "copyDelegationLogCodex" : "copyDelegationLog")}
           onClick={(event) => {
             event.preventDefault();
             event.stopPropagation();
@@ -433,13 +438,13 @@ function V2DelegationCardImpl({ item, language, renderMarkdown = true, onOpenMed
       <div className="v2-subagent-body v2-delegation-body">
         {prompt && (
           <section className="v2-delegation-section">
-            <div className="v2-delegation-label">{translate(language, "delegationPrompt")}</div>
+            <div className="v2-delegation-label">{translate(language, callerGemini ? "delegationPromptGemini" : "delegationPrompt")}</div>
             <pre>{prompt}</pre>
           </section>
         )}
         {progressParts.length > 0 && (
           <section className="v2-delegation-section">
-            <div className="v2-delegation-label">{translate(language, "delegationWork")}</div>
+            <div className="v2-delegation-label">{translate(language, workerCodex ? "delegationWorkCodex" : "delegationWork")}</div>
             <div className="v2-delegation-log">
               {progressParts.map((progressPart, index) => (
                 <V2PartContent
@@ -454,12 +459,12 @@ function V2DelegationCardImpl({ item, language, renderMarkdown = true, onOpenMed
         )}
         {part.output && (
           <section className="v2-delegation-section">
-            <div className="v2-delegation-label">{translate(language, "delegationResult")}</div>
+            <div className="v2-delegation-label">{translate(language, workerCodex ? "delegationResultCodex" : "delegationResult")}</div>
             <pre>{part.output}</pre>
           </section>
         )}
         {!part.output && running && (
-          <div className="v2-subagent-empty">{translate(language, "delegationWaiting")}</div>
+          <div className="v2-subagent-empty">{translate(language, workerCodex ? "delegationWaitingCodex" : "delegationWaiting")}</div>
         )}
         {part.error && <div className="v2-tool-error"><pre>{part.error}</pre></div>}
       </div>
@@ -482,10 +487,11 @@ function V2FeedMessageImpl({ item, language, sending, renderMarkdown = true, onO
   const delegationRelay = message.role === "assistant"
     && item.parts.some((part) => part.metadata?.delegationRelay === true);
   const isCodex = message.role === "assistant" && !delegationRelay && backend === "codex";
+  const isGemini = message.role === "assistant" && !delegationRelay && backend === "gemini";
   const label = message.role === "user"
     ? translate(language, "you")
     : message.role === "assistant"
-      ? translate(language, isCodex ? "codex" : "openCode")
+      ? translate(language, isCodex ? "codex" : isGemini ? "gemini" : "openCode")
       : message.role;
   const time = formatMessageTime(language, message.createdAt);
   const [copied, setCopied] = useState(false);
@@ -502,8 +508,8 @@ function V2FeedMessageImpl({ item, language, sending, renderMarkdown = true, onO
   };
   if (!item.parts.length) return null;
   return (
-    <article className={`message ${message.role === "user" ? "user" : "assistant"}${isCodex ? " codex" : ""} v2-message ${sending ? "pending" : ""}`}>
-      <div className="message-avatar">{message.role === "user" ? "Y" : isCodex ? "C" : <Terminal size={14} />}</div>
+    <article className={`message ${message.role === "user" ? "user" : "assistant"}${isCodex ? " codex" : isGemini ? " gemini" : ""} v2-message ${sending ? "pending" : ""}`}>
+      <div className="message-avatar">{message.role === "user" ? "Y" : isCodex ? "C" : isGemini ? "G" : <Terminal size={14} />}</div>
       <div className="message-body">
         <div className="message-heading">
           <div className="message-label">{label}</div>

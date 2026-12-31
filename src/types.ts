@@ -1,7 +1,7 @@
 export type FileEntry = { name: string; path: string; directory: boolean };
 export type DroppedFile = { file: File; relativePath: string };
 export type ImportedFile = { sourcePath: string; relativePath: string };
-export type AgentBackend = "opencode" | "codex";
+export type AgentBackend = "opencode" | "codex" | "gemini";
 export type Session = {
   id: string;
   title: string;
@@ -14,6 +14,8 @@ export type Session = {
   codexContractorSessionId?: string;
   /** OpenCode model/variant pinned when the contractor was bound. */
   codexContractorModel?: string;
+  /** Antigravity conversation id for Gemini sessions. */
+  geminiSessionId?: string;
   messages?: ChatMessage[];
 };
 export type Project = {
@@ -31,6 +33,16 @@ export type Project = {
   codexSummary?: string;
   /** Windows sandbox mode override for Codex (`mxc`, `elevated`, `unelevated`, `none`; empty = auto). */
   codexSandbox?: string;
+  /** Model selected for Gemini sessions (Antigravity CLI). */
+  geminiModel?: string;
+  /** Reasoning effort override for Gemini sessions (empty = model default). */
+  geminiEffort?: string;
+  /** Antigravity execution mode (`default`, `accept-edits`, `auto`, `plan`; empty = agent default). */
+  geminiMode?: string;
+  /** Run Antigravity sessions with the terminal sandbox enabled. */
+  geminiSandbox?: boolean;
+  /** Optional auto-compaction threshold override (`80%`, `800K`, token count). */
+  geminiAutoCompact?: string;
   /** Favorite projects are shown at the top of the sidebar list. */
   favorite?: boolean;
   sessions: Session[];
@@ -64,9 +76,12 @@ export type EnvironmentCheck = {
   opencode: boolean;
   sandbox: boolean;
   codex?: boolean;
+  gemini?: boolean;
+  geminiSignedIn?: boolean;
   opencodeDiagnostic?: string;
   sandboxDiagnostic?: string;
   codexDiagnostic?: string;
+  geminiDiagnostic?: string;
 };
 export type TerminalOutput = {
   projectName: string;
@@ -398,12 +413,12 @@ export type OpenCodeBridge = {
   recreateProjectSandbox: (project: string, memory: string, cpus: number) => Promise<void>;
   createProject: (name: string) => Promise<Project>;
   openProject: (name: string) => Promise<Project>;
-  setProjectBackend: (project: string, backend: "opencode" | "codex") => Promise<void>;
-  setSessionBackend: (project: string, sessionId: string, backend: "opencode" | "codex") => Promise<Session>;
+  setProjectBackend: (project: string, backend: AgentBackend) => Promise<void>;
+  setSessionBackend: (project: string, sessionId: string, backend: AgentBackend) => Promise<Session>;
   setCodexContractor: (project: string, codexSessionId: string, contractorSessionId: string, model?: string) => Promise<void>;
   compactSession: (project: string, sessionId: string, sandbox: boolean) => Promise<void>;
   getProjectDiff: (project: string) => Promise<string>;
-  createSession: (project: string, backend?: "opencode" | "codex") => Promise<Session>;
+  createSession: (project: string, backend?: AgentBackend) => Promise<Session>;
   selectSession: (project: string, sessionId: string) => Promise<void>;
   deleteSession: (project: string, sessionId: string) => Promise<void>;
   markSessionSeen: (project: string, sessionId: string) => Promise<number | null>;
@@ -414,6 +429,10 @@ export type OpenCodeBridge = {
   setProjectCodexServiceTier: (project: string, tier: string) => Promise<void>;
   setProjectCodexSummary: (project: string, summary: string) => Promise<void>;
   setProjectCodexSandbox: (project: string, sandbox: string) => Promise<void>;
+  setProjectGeminiMode: (project: string, mode: string) => Promise<void>;
+  setProjectGeminiEffort: (project: string, effort: string) => Promise<void>;
+  setProjectGeminiSandbox: (project: string, enabled: boolean) => Promise<void>;
+  setProjectGeminiAutoCompact: (project: string, value: string) => Promise<void>;
   setSessionGroup: (project: string, sessionId: string, group: string) => Promise<void>;
   renameSessionGroup: (project: string, from: string, to: string) => Promise<void>;
   createFile: (project: string, name: string) => Promise<{ path: string; content: string }>;
@@ -435,17 +454,17 @@ export type OpenCodeBridge = {
   getModels: (project: string) => Promise<string[]>;
   getSbxInfo: (project: string) => Promise<{ ok: boolean; name: string; output: string; error?: string }>;
   checkEnvironment: () => Promise<EnvironmentCheck>;
-  setModel: (project: string, model: string, backend?: "opencode" | "codex") => Promise<void>;
+  setModel: (project: string, model: string, backend?: AgentBackend) => Promise<void>;
   v2EnsureSession: (project: string, sessionId: string, sandbox: boolean) => Promise<{ opencodeSessionId: string; title: string }>;
   v2GetSnapshot: (project: string, sessionId: string, sandbox: boolean) => Promise<ChatV2Snapshot>;
   v2LoadOlderHistory: (project: string, sessionId: string, sandbox: boolean) => Promise<ChatV2Snapshot>;
-  v2ListModels: (project: string, sandbox: boolean, backend?: "opencode" | "codex") => Promise<string[]>;
-  v2ListModelCatalog: (project: string, sandbox: boolean, backend?: "opencode" | "codex") => Promise<ModelCatalogEntry[]>;
+  v2ListModels: (project: string, sandbox: boolean, backend?: AgentBackend) => Promise<string[]>;
+  v2ListModelCatalog: (project: string, sandbox: boolean, backend?: AgentBackend) => Promise<ModelCatalogEntry[]>;
   v2SendPrompt: (project: string, sessionId: string, prompt: string, sandbox: boolean, delivery?: ChatV2Delivery) => Promise<{ opencodeSessionId: string; userMessageId: string }>;
   v2Interrupt: (project: string, sessionId: string, sandbox: boolean) => Promise<void>;
   v2ReplyPermission: (project: string, sessionId: string, requestId: string, reply: "once" | "always" | "reject", sandbox: boolean) => Promise<void>;
   v2ReplyQuestion: (project: string, sessionId: string, questionId: string, answer: unknown, sandbox: boolean) => Promise<void>;
-  v2AuthInfo: (project: string, sandbox: boolean) => Promise<OpenCodeAuthInfo>;
+  v2AuthInfo: (project: string, sandbox: boolean, backend?: AgentBackend) => Promise<OpenCodeAuthInfo>;
   v2Restart: (project: string, sandbox: boolean) => Promise<void>;
   onV2Event: (callback: (event: ChatV2Event) => void) => () => void;
   onV2Runtime: (callback: (status: V2RuntimeStatus) => void) => () => void;

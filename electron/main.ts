@@ -147,6 +147,106 @@ function checkCodexExecutable(executable: string, timeoutMs = 15_000): Promise<{
     });
   });
 }
+/** Locate the Antigravity CLI (`agy`) on Windows; AGY_PATH overrides discovery. */
+function findAgyExecutable(): string | undefined {
+  const explicit = process.env.AGY_PATH?.trim();
+  if (explicit) return explicit;
+  if (process.platform !== "win32") return undefined;
+  const candidates: string[] = [];
+  for (const name of ["agy", "agy.exe", "agy.cmd"]) {
+    try {
+      const result = spawnSync("where.exe", [name], { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+      if (result.status === 0) {
+        for (const line of (result.stdout ?? "").split(/\r?\n/)) {
+          const value = line.trim();
+          if (value) candidates.push(value);
+        }
+      }
+    } catch { /* where.exe unavailable */ }
+  }
+  const env = process.env;
+  if (env.LOCALAPPDATA) {
+    candidates.push(
+      path.join(env.LOCALAPPDATA, "agy", "bin", "agy.exe"),
+      path.join(env.LOCALAPPDATA, "Programs", "Antigravity", "agy.exe"),
+      path.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe"),
+    );
+  }
+  if (env.APPDATA) {
+    candidates.push(path.join(env.APPDATA, "npm", "agy.cmd"), path.join(env.APPDATA, "npm", "agy.exe"), path.join(env.APPDATA, "npm", "agy"));
+  }
+  if (env.USERPROFILE) {
+    candidates.push(
+      path.join(env.USERPROFILE, ".local", "bin", "agy.exe"),
+      path.join(env.USERPROFILE, ".antigravity", "bin", "agy.exe"),
+    );
+  }
+  const existing = [...new Set(candidates)].filter((candidate) => existsSync(candidate));
+  return existing.find((candidate) => /\.(?:exe|cmd|bat)$/i.test(candidate)) ?? existing[0];
+}
+
+function runExecutableCapture(executable: string, args: string[], timeoutMs = 15_000): Promise<{ code: number | null; stdout: string; stderr: string; error?: string }> {
+  return new Promise((resolve) => {
+    let child: ChildProcess;
+    try {
+      child = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(executable)
+        ? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `""${executable}" ${args.map((arg) => `"${arg.replace(/"/g, '""')}"`).join(" ")}`], {
+          windowsHide: true, windowsVerbatimArguments: true, stdio: ["ignore", "pipe", "pipe"],
+        })
+        : spawn(executable, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (error) {
+      resolve({ code: null, stdout: "", stderr: "", error: diagnosticText(error) });
+      return;
+    }
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (result: { code: number | null; stdout: string; stderr: string; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* gone */ }
+      finish({ code: null, stdout, stderr, error: `${executable} ${args.join(" ")} timed out` });
+    }, timeoutMs);
+    child.stdout?.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
+    child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+    child.once("error", (error) => finish({ code: null, stdout, stderr, error: diagnosticText(error) }));
+    child.once("close", (code) => finish({ code, stdout, stderr }));
+  });
+}
+
+async function checkAgyExecutable(executable: string, timeoutMs = 15_000): Promise<{ ok: boolean; signedIn?: boolean; diagnostic: string }> {
+  const version = await runExecutableCapture(executable, ["--version"], timeoutMs);
+  if (version.error || version.code !== 0) {
+    const text = (version.stdout.trim() || version.stderr.trim()).slice(0, 1000);
+    return { ok: false, diagnostic: `${executable}: ${version.error ?? text ?? `exit ${version.code ?? "unknown"}`}` };
+  }
+  const versionText = (version.stdout.trim() || version.stderr.trim()).slice(0, 500);
+  const status = await runExecutableCapture(executable, ["login", "--status"], Math.min(timeoutMs, 10_000));
+  let signedIn: boolean | undefined;
+  let authText = "";
+  if (!status.error) {
+    const statusOutput = (status.stdout.trim() || status.stderr.trim());
+    if (status.code === 0) {
+      signedIn = true;
+      authText = statusOutput.slice(0, 300) || "signed in";
+    } else if (/unknown|unrecognized|unsupported|invalid.*(?:flag|argument|option|command).*status/i.test(statusOutput)) {
+      signedIn = undefined;
+    } else {
+      signedIn = false;
+      authText = statusOutput.slice(0, 300) || "not signed in";
+    }
+  }
+  return {
+    ok: true,
+    ...(signedIn !== undefined ? { signedIn } : {}),
+    diagnostic: [versionText, authText].filter(Boolean).join(" · "),
+  };
+}
+
 const children = new Map<string, ChildProcess>();
 let projectFileWatch: { projectName: string; watcher: FSWatcher; timer?: NodeJS.Timeout } | undefined;
 let fileWatchRequest = 0;
@@ -469,6 +569,7 @@ app.whenReady().then(async () => {
     log: (message) => appLog(message),
     createMediaPreview,
     codexPath: findCodexExecutable() ?? process.env.CODEX_PATH,
+    geminiPath: findAgyExecutable() ?? process.env.AGY_PATH,
   });
   protocol.handle("ocfile", async (request) => {
     try {
@@ -794,7 +895,7 @@ ipcMain.handle("file:watch", async (_event, projectName: string | null) => {
   await startProjectFileWatch(projectName);
 });
 
-ipcMain.handle("session:create", async (_event, projectName: string, backend?: "opencode" | "codex") => getHost().createSession(projectName, "New session", false, backend));
+ipcMain.handle("session:create", async (_event, projectName: string, backend?: "opencode" | "codex" | "gemini") => getHost().createSession(projectName, "New session", false, backend));
 
 ipcMain.handle("session:select", async (_event, projectName: string, sessionId: string) =>
   getHost().selectSession(projectName, sessionId));
@@ -825,6 +926,18 @@ ipcMain.handle("project:set-codex-summary", async (_event, projectName: string, 
 
 ipcMain.handle("project:set-codex-sandbox", async (_event, projectName: string, sandbox: string) =>
   getHost().setProjectCodexSandbox(projectName, sandbox));
+
+ipcMain.handle("project:set-gemini-mode", async (_event, projectName: string, mode: string) =>
+  getHost().setProjectGeminiMode(projectName, mode));
+
+ipcMain.handle("project:set-gemini-effort", async (_event, projectName: string, effort: string) =>
+  getHost().setProjectGeminiEffort(projectName, effort));
+
+ipcMain.handle("project:set-gemini-sandbox", async (_event, projectName: string, enabled: boolean) =>
+  getHost().setProjectGeminiSandbox(projectName, enabled));
+
+ipcMain.handle("project:set-gemini-auto-compact", async (_event, projectName: string, value: string) =>
+  getHost().setProjectGeminiAutoCompact(projectName, value));
 
 ipcMain.handle("session:set-group", async (_event, projectName: string, sessionId: string, group: string) =>
   getHost().setSessionGroup(projectName, sessionId, group));
@@ -1339,11 +1452,11 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle("project:set-model", async (_event, projectName: string, model: string, backend?: "opencode" | "codex") =>
+ipcMain.handle("project:set-model", async (_event, projectName: string, model: string, backend?: "opencode" | "codex" | "gemini") =>
   getHost().setProjectModel(projectName, model, false, backend));
-ipcMain.handle("project:set-backend", async (_event, projectName: string, backend: "opencode" | "codex") =>
+ipcMain.handle("project:set-backend", async (_event, projectName: string, backend: "opencode" | "codex" | "gemini") =>
   getHost().setProjectBackend(projectName, backend));
-ipcMain.handle("session:set-backend", async (_event, projectName: string, sessionId: string, backend: "opencode" | "codex") =>
+ipcMain.handle("session:set-backend", async (_event, projectName: string, sessionId: string, backend: "opencode" | "codex" | "gemini") =>
   getHost().setSessionBackend(projectName, sessionId, backend));
 ipcMain.handle("session:set-codex-contractor", async (_event, projectName: string, codexSessionId: string, contractorSessionId: string, model?: string) =>
   getHost().setCodexContractor(projectName, codexSessionId, contractorSessionId, model));
@@ -1388,9 +1501,10 @@ ipcMain.handle("opencode:models", async (_event, projectName: string) => {
 ipcMain.handle("opencode:check", async () => {
   const state = await loadState();
   if (!state.workspacePath) throw new Error("Choose a projects folder first.");
-  if (!gitBashPath) return { opencode: false, sandbox: false, codex: false, codexDiagnostic: "Git Bash is not installed." };
+  if (!gitBashPath) return { opencode: false, sandbox: false, codex: false, gemini: false, geminiDiagnostic: "Git Bash is not installed.", codexDiagnostic: "Git Bash is not installed." };
   const root = state.workspacePath;
   const discoveredCodex = findCodexExecutable();
+  const discoveredAgy = findAgyExecutable();
   const checkCodex = async (): Promise<{ ok: boolean; diagnostic: string; executable?: string }> => {
     if (discoveredCodex && (path.isAbsolute(discoveredCodex) || /[\\/]/.test(discoveredCodex))) {
       const direct = await checkCodexExecutable(discoveredCodex);
@@ -1405,21 +1519,42 @@ ipcMain.handle("opencode:check", async () => {
     return runBash("codex --version || codex.exe --version || codex.cmd --version", root, undefined, 15_000)
       .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) }));
   };
-  const [opencodeResult, sandboxResult, codexResult] = await Promise.all([
+  const checkGemini = async (): Promise<{ ok: boolean; signedIn?: boolean; diagnostic: string; executable?: string }> => {
+    if (discoveredAgy && (path.isAbsolute(discoveredAgy) || /[\\/]/.test(discoveredAgy))) {
+      const direct = await checkAgyExecutable(discoveredAgy);
+      if (direct.ok) return { ...direct, executable: discoveredAgy };
+      const viaBash = await runBash("agy --version || agy.exe --version || agy.cmd --version", root, undefined, 15_000)
+        .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) }));
+      if (viaBash.ok) return viaBash;
+      return { ok: false, diagnostic: `${direct.diagnostic} | ${viaBash.diagnostic}` };
+    }
+    return runBash("agy --version || agy.exe --version || agy.cmd --version", root, undefined, 15_000)
+      .then(async (output) => {
+        const status = await runBash("agy login --status || agy.exe login --status", root, undefined, 10_000)
+          .then((text) => ({ signedIn: true, text: text.trim() }), (error: unknown) => ({ signedIn: false, text: diagnosticText(error) }));
+        return { ok: true, signedIn: status.signedIn, diagnostic: [output.trim(), status.text].filter(Boolean).join(" · ") };
+      }, (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) }));
+  };
+  const [opencodeResult, sandboxResult, codexResult, geminiResult] = await Promise.all([
     runBash("command -v opencode && opencode --version", root, undefined, 15_000)
       .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) })),
     runBash(`${sandboxCommand(state)} --help`, root, undefined, 15_000, true)
       .then((output) => ({ ok: true, diagnostic: output.trim() }), (error: unknown) => ({ ok: false, diagnostic: diagnosticText(error) })),
     checkCodex(),
+    checkGemini(),
   ]);
   if (codexResult.ok) host?.setCodexPath(codexResult.executable);
+  if (geminiResult.ok) host?.setGeminiPath(geminiResult.executable);
   return {
     opencode: opencodeResult.ok,
     sandbox: sandboxResult.ok,
     codex: codexResult.ok,
+    gemini: geminiResult.ok,
+    ...(geminiResult.signedIn !== undefined ? { geminiSignedIn: geminiResult.signedIn } : {}),
     opencodeDiagnostic: opencodeResult.diagnostic,
     sandboxDiagnostic: sandboxResult.diagnostic,
     codexDiagnostic: codexResult.diagnostic,
+    geminiDiagnostic: geminiResult.diagnostic,
   };
 });
 
@@ -1498,12 +1633,12 @@ ipcMain.handle("opencode:v2:get-snapshot", async (_event, projectName: string, s
 ipcMain.handle("opencode:v2:load-older-history", async (_event, projectName: string, sessionId: string, sandbox: boolean) =>
   getHost().loadOlderV2History(projectName, sessionId, sandbox));
 
-ipcMain.handle("opencode:v2:models", async (_event, projectName: string, sandbox: boolean, backend?: "opencode" | "codex") =>
+ipcMain.handle("opencode:v2:models", async (_event, projectName: string, sandbox: boolean, backend?: "opencode" | "codex" | "gemini") =>
   getHost().listV2Models(projectName, sandbox, backend));
-ipcMain.handle("opencode:v2:model-catalog", async (_event, projectName: string, sandbox: boolean, backend?: "opencode" | "codex") =>
+ipcMain.handle("opencode:v2:model-catalog", async (_event, projectName: string, sandbox: boolean, backend?: "opencode" | "codex" | "gemini") =>
   getHost().listV2ModelCatalog(projectName, sandbox, backend));
-ipcMain.handle("opencode:v2:auth-info", async (_event, projectName: string, sandbox: boolean) =>
-  getHost().getV2AuthInfo(projectName, sandbox));
+ipcMain.handle("opencode:v2:auth-info", async (_event, projectName: string, sandbox: boolean, backend?: "opencode" | "codex" | "gemini") =>
+  getHost().getV2AuthInfo(projectName, sandbox, backend));
 ipcMain.handle("opencode:v2:restart", async (_event, projectName: string, sandbox: boolean) =>
   getHost().restartV2Server(projectName, sandbox));
 

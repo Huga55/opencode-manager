@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { ChatV2Manager, DEFAULT_HISTORY_INITIAL_PAGE_SIZE, DEFAULT_HISTORY_OLDER_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE, MIN_HISTORY_PAGE_SIZE, isMissingSessionMessage, isV2SessionMissingError, type V2Event, type V2RuntimeStatus } from "./chatv2";
 import { CodexManager, isMissingCodexThreadError, type CodexDelegationRequest } from "./codex";
+import { GeminiManager, isMissingGeminiSessionError, type GeminiDelegationRequest } from "./gemini";
 import type { AgentBackend, ChatV2Delivery, ChatV2SessionUsage, ChatV2TaskUsage } from "../src/types";
 import { type ChatV2Message, type ChatV2Part, type ChatV2SessionState, type ChatV2Snapshot } from "../src/types";
 import { DesktopSyncServer, type SyncBackgroundJob, type SyncCommand, type SyncContextUsage, type SyncLastTurn, type SyncPermission, type SyncQuestion, type SyncSnapshot, type SyncStatus, type SyncSubagent } from "./sync";
@@ -40,6 +41,7 @@ export type StoredSession = {
   opencodeV2Id?: string;
   sandboxOpencodeV2Id?: string;
   codexThreadId?: string;
+  geminiSessionId?: string;
   title: string;
   /** Set when the user renamed the session, so OpenCode auto-titles can never overwrite it. */
   titleLocked?: boolean;
@@ -71,6 +73,16 @@ export type StoredProject = {
   codexSummary?: string;
   /** Windows sandbox override for Codex (`mxc`, `elevated`, `unelevated`, `none`; empty = auto). */
   codexSandbox?: string;
+  /** Model selected for Gemini sessions (Antigravity CLI). */
+  geminiModel?: string;
+  /** Reasoning effort override for Gemini sessions (empty = model default). */
+  geminiEffort?: string;
+  /** Antigravity execution mode (`default`, `accept-edits`, `auto`, `plan`; empty = agent default). */
+  geminiMode?: string;
+  /** Run Antigravity sessions with the terminal sandbox enabled. */
+  geminiSandbox?: boolean;
+  /** Optional auto-compaction threshold override (`80%`, `800K`, token count). */
+  geminiAutoCompact?: string;
   /** Favorite projects are shown at the top of the sidebar list. */
   favorite?: boolean;
   sessions: StoredSession[];
@@ -140,11 +152,11 @@ export function requireProjectSession(state: AppState, projectName: string, sess
 }
 
 export function sessionBackend(session: StoredSession): AgentBackend {
-  return session.backend === "codex" ? "codex" : "opencode";
+  return session.backend === "codex" ? "codex" : session.backend === "gemini" ? "gemini" : "opencode";
 }
 
 export function projectBackend(project: StoredProject): AgentBackend {
-  return project.backend === "codex" ? "codex" : "opencode";
+  return project.backend === "codex" ? "codex" : project.backend === "gemini" ? "gemini" : "opencode";
 }
 
 /** Codex session that reserved this OpenCode session as its contractor, if any. */
@@ -186,6 +198,7 @@ type DelegationQueueItem = {
 };
 
 type ActiveDelegation = {
+  source: "codex" | "gemini";
   projectName: string;
   threadId: string;
   rootThreadId: string;
@@ -194,7 +207,7 @@ type ActiveDelegation = {
 
 const DELEGATED_WORKER_RULES = [
   "[Runtime rules from OpenCode Manager]",
-  "This is a synchronous one-shot delegation: Codex will not receive any later callback or notification from you after you answer, so never end with 'I will report later'.",
+  "This is a synchronous one-shot delegation: the delegating agent will not receive any later callback or notification from you after you answer, so never end with 'I will report later'.",
   "Do not wait actively or poll for external events: never run repeated status checks, sleep/check loops, or extra model turns just to see whether something changed.",
   "If you start background work, wait for it and include the final result before answering; if an external event is not ready, either wait inside one blocking shell command in a single call, or stop now and reply with a concise WAITING status describing what is pending and how to resume.",
   "Stay inside the delegated task's scope: use the exact paths, identifiers and commands in the prompt; do not recursively scan the repository or read unrelated AGENTS/instruction files, scripts, registries or .opencode unless the task explicitly requires them.",
@@ -259,6 +272,8 @@ export type OpenCodeHostOptions = {
   createMediaPreview?: MediaPreviewFactory;
   /** Codex executable for host-only MVP (default: CODEX_PATH or "codex" via Git Bash). */
   codexPath?: string;
+  /** Antigravity CLI executable for Gemini sessions (default: AGY_PATH or "agy"). */
+  geminiPath?: string;
 };
 
 export class OpenCodeHost extends EventEmitter {
@@ -269,9 +284,11 @@ export class OpenCodeHost extends EventEmitter {
   private readonly log?: (message: string) => void;
   private readonly createMediaPreview?: MediaPreviewFactory;
   private codexPath?: string;
+  private geminiPath?: string;
 
   private chatV2?: ChatV2Manager;
   private codex?: CodexManager;
+  private gemini?: GeminiManager;
   private syncServer?: DesktopSyncServer;
   private sandboxMemory = "";
   private sandboxCpus = 0;
@@ -290,12 +307,18 @@ export class OpenCodeHost extends EventEmitter {
   private initialized = false;
   private v2LocalIds = new Map<string, V2Target>();
   private codexLocalIds = new Map<string, V2Target>();
+  private geminiLocalIds = new Map<string, V2Target>();
   private v2ForwardQueue: Promise<void> = Promise.resolve();
   private codexForwardQueue: Promise<void> = Promise.resolve();
+  private geminiForwardQueue: Promise<void> = Promise.resolve();
   /** Internal OpenCode sessions created only for Codex dynamic-tool delegation; hidden from UI/sync. */
   private delegatedOpenCodeSessions = new Set<string>();
-  /** Kept hidden OpenCode conversations for `context: "continue"` delegations, keyed by project + Codex thread. */
-  private delegatedOpenCodePersistent = new Map<string, { projectName: string; sessionId: string; rootThreadId: string; callerThreadId: string }>();
+  /** Kept hidden OpenCode conversations for `context: "continue"` delegations, keyed by project + caller thread. */
+  private delegatedOpenCodePersistent = new Map<string, { projectName: string; sessionId: string; rootThreadId: string; callerThreadId: string; source: "codex" | "gemini" }>();
+  /** Hidden Codex threads created for Gemini `codex_delegate` calls; excluded from UI/sync. */
+  private delegatedCodexThreads = new Set<string>();
+  /** Kept hidden Codex threads for `context: "continue"` delegations from Gemini sessions. */
+  private delegatedCodexPersistent = new Map<string, { projectName: string; threadId: string; rootThreadId: string; callerThreadId: string }>();
   /** Serialized delegated runs per project; separate projects can run in parallel. */
   private delegatedOpenCodeQueues = new Map<string, { running: boolean; items: DelegationQueueItem[] }>();
   /** Delegation calls currently queued or running, so Codex interrupts can cancel them. */
@@ -306,6 +329,7 @@ export class OpenCodeHost extends EventEmitter {
   private stateLoadVersions = new WeakMap<AppState, number>();
   private v2PartRouter = new V2PartRouter();
   private codexPartRouter = new V2PartRouter();
+  private geminiPartRouter = new V2PartRouter();
   private v2SyncAnnounced = new Set<string>();
   /** App-owned session titles. OpenCode titles are never mirrored into the UI. */
   private sessionTitles = new Map<string, string>();
@@ -319,6 +343,7 @@ export class OpenCodeHost extends EventEmitter {
     this.log = opts.log;
     this.createMediaPreview = opts.createMediaPreview;
     this.codexPath = opts.codexPath;
+    this.geminiPath = opts.geminiPath;
   }
 
   private logLine(message: string) {
@@ -525,14 +550,25 @@ export class OpenCodeHost extends EventEmitter {
     const sessionIndex = project?.sessions.findIndex((session) => session.id === sessionId) ?? -1;
     if (!project || sessionIndex < 0) throw new Error("Session not found.");
     const session = project.sessions[sessionIndex];
-    if (sessionBackend(session) === "codex") {
+    const backend = sessionBackend(session);
+    if (backend === "codex") {
       if (session.codexThreadId) this.cancelCodexDelegations(projectName, session.codexThreadId, "Codex session deleted.");
       if (session.codexThreadId) await this.getCodex().deleteSession(projectName, session.codexThreadId).catch((error) => this.logLine(`[codex] delete failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`));
       if (session.codexThreadId) {
-        await this.releaseDelegatedPersistent((entry) => entry.projectName === projectName && entry.rootThreadId === session.codexThreadId)
+        await this.releaseDelegatedPersistent((entry) => entry.source === "codex" && entry.projectName === projectName && entry.rootThreadId === session.codexThreadId)
           .catch((error: unknown) => this.logLine(`[codex] persistent cleanup failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`));
       }
       this.codexLocalIds.delete(session.codexThreadId ?? "");
+    } else if (backend === "gemini") {
+      if (session.geminiSessionId) this.cancelGeminiDelegations(projectName, session.geminiSessionId, "Gemini session deleted.");
+      if (session.geminiSessionId) await this.getGemini().deleteSession(projectName, session.geminiSessionId).catch((error) => this.logLine(`[gemini] delete failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`));
+      if (session.geminiSessionId) {
+        await this.releaseDelegatedPersistent((entry) => entry.source === "gemini" && entry.projectName === projectName && entry.rootThreadId === session.geminiSessionId)
+          .catch((error: unknown) => this.logLine(`[gemini] persistent OpenCode cleanup failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`));
+        await this.releaseDelegatedCodexPersistent((entry) => entry.projectName === projectName && entry.rootThreadId === session.geminiSessionId)
+          .catch((error: unknown) => this.logLine(`[gemini] persistent Codex cleanup failed session=${sessionId}: ${error instanceof Error ? error.message : String(error)}`));
+      }
+      this.geminiLocalIds.delete(session.geminiSessionId ?? "");
     } else {
       for (const codexSession of project.sessions) {
         if (codexSession.codexContractorSessionId !== sessionId) continue;
@@ -548,6 +584,7 @@ export class OpenCodeHost extends EventEmitter {
     this.syncHistoryErrors.delete(this.syncHistoryKey(projectName, sessionId, false));
     this.syncHistoryErrors.delete(this.syncHistoryKey(projectName, sessionId, true));
     this.syncHistoryErrors.delete(`codex::${projectName}::${sessionId}`);
+    this.syncHistoryErrors.delete(`gemini::${projectName}::${sessionId}`);
     if (project.activeSessionId === sessionId) {
       project.activeSessionId = project.sessions[0]?.id ?? "";
       this.rememberSelection(projectName, project.activeSessionId);
@@ -636,6 +673,58 @@ export class OpenCodeHost extends EventEmitter {
     else delete project.codexSandbox;
     await this.saveState(state);
     this.codex?.setProjectSandboxMode(projectName, normalized);
+  }
+
+  async setProjectGeminiMode(projectName: string, mode: string): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project) throw new Error("Project not found.");
+    const normalized = mode.trim().toLowerCase();
+    if (normalized && !["default", "accept-edits", "auto", "plan"].includes(normalized)) {
+      throw new Error("Unknown Gemini mode.");
+    }
+    if (normalized) project.geminiMode = normalized;
+    else delete project.geminiMode;
+    await this.saveState(state);
+    this.syncGeminiProjectConfig(project);
+    this.gemini?.configureProject(projectName, { mode: normalized });
+  }
+
+  async setProjectGeminiEffort(projectName: string, effort: string): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project) throw new Error("Project not found.");
+    const normalized = effort.trim().toLowerCase();
+    if (normalized && !["low", "medium", "high", "xhigh", "max"].includes(normalized)) {
+      throw new Error("Unknown Gemini reasoning effort.");
+    }
+    if (normalized) project.geminiEffort = normalized;
+    else delete project.geminiEffort;
+    await this.saveState(state);
+  }
+
+  async setProjectGeminiSandbox(projectName: string, enabled: boolean): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project) throw new Error("Project not found.");
+    if (enabled) project.geminiSandbox = true;
+    else delete project.geminiSandbox;
+    await this.saveState(state);
+    this.gemini?.configureProject(projectName, { sandbox: enabled });
+  }
+
+  async setProjectGeminiAutoCompact(projectName: string, value: string): Promise<void> {
+    const state = await this.loadState();
+    const project = state.projects.find((item) => item.name === projectName);
+    if (!project) throw new Error("Project not found.");
+    const normalized = value.trim();
+    if (normalized && !/^(?:\d+(?:\.\d+)?(?:[kKmM])?|\d+(?:\.\d+)?%)$/.test(normalized)) {
+      throw new Error("Enter an auto-compaction threshold like 80%, 800K, or a token count.");
+    }
+    if (normalized) project.geminiAutoCompact = normalized;
+    else delete project.geminiAutoCompact;
+    await this.saveState(state);
+    this.gemini?.configureProject(projectName, { autoCompact: normalized });
   }
 
   private normalizeSessionGroup(value: string): string {
@@ -734,7 +823,7 @@ export class OpenCodeHost extends EventEmitter {
     const state = await this.loadState();
     const project = state.projects.find((item) => item.name === projectName);
     if (!project) throw new Error("Project not found.");
-    if (backend !== "opencode" && backend !== "codex") throw new Error("Unknown agent backend.");
+    if (backend !== "opencode" && backend !== "codex" && backend !== "gemini") throw new Error("Unknown agent backend.");
     project.backend = backend;
     await this.saveState(state);
     void this.publishSyncSnapshot();
@@ -744,7 +833,7 @@ export class OpenCodeHost extends EventEmitter {
   async setSessionBackend(projectName: string, sessionId: string, backend: AgentBackend): Promise<StoredSession> {
     const state = await this.loadState();
     const { project, session } = requireProjectSession(state, projectName, sessionId);
-    if (backend !== "opencode" && backend !== "codex") throw new Error("Unknown agent backend.");
+    if (backend !== "opencode" && backend !== "codex" && backend !== "gemini") throw new Error("Unknown agent backend.");
     const current = sessionBackend(session);
     if (current === backend) return session;
     let hasMessages = Array.isArray(session.messages) && session.messages.length > 0;
@@ -757,6 +846,9 @@ export class OpenCodeHost extends EventEmitter {
     } else if (session.codexThreadId) {
       const cached = this.getCodex().cachedSession(projectName, session.codexThreadId);
       if (cached?.messages.length) hasMessages = true;
+    } else if (session.geminiSessionId) {
+      const cached = this.getGemini().cachedSession(projectName, session.geminiSessionId);
+      if (cached?.messages.length) hasMessages = true;
     }
     if (hasMessages) throw new Error("This session already has messages. Choose the agent in a new session.");
     if (current === "opencode") {
@@ -764,11 +856,12 @@ export class OpenCodeHost extends EventEmitter {
       if (session.sandboxOpencodeV2Id) this.v2LocalIds.delete(session.sandboxOpencodeV2Id);
       delete session.opencodeV2Id;
       delete session.sandboxOpencodeV2Id;
-    } else if (session.codexThreadId) {
-      this.codexLocalIds.delete(session.codexThreadId);
-      delete session.codexThreadId;
+    } else if (session.geminiSessionId) {
+      this.geminiLocalIds.delete(session.geminiSessionId);
+      delete session.geminiSessionId;
     }
     if (backend === "codex") session.backend = "codex";
+    else if (backend === "gemini") session.backend = "gemini";
     else delete session.backend;
     project.backend = backend;
     await this.saveState(state);
@@ -817,6 +910,13 @@ export class OpenCodeHost extends EventEmitter {
   async compactSession(projectName: string, sessionId: string, sandbox: boolean): Promise<void> {
     const state = await this.loadState();
     const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
+    if (sessionBackend(session) === "gemini") {
+      const threadId = session.geminiSessionId;
+      if (!threadId) throw new Error("Send a message first before compacting this Gemini session.");
+      this.syncGeminiProjectConfig(project);
+      await this.getGemini().compact(projectName, threadId);
+      return;
+    }
     if (sessionBackend(session) === "codex") {
       const threadId = session.codexThreadId;
       if (!threadId) throw new Error("Send a message first before compacting this Codex session.");
@@ -872,10 +972,13 @@ export class OpenCodeHost extends EventEmitter {
     const project = state.projects.find((item) => item.name === projectName);
     if (!project) throw new Error("Project not found.");
     const normalized = model.trim();
-    const target = backend === "codex" || backend === "opencode" ? backend : projectBackend(project);
+    const target = backend === "codex" || backend === "opencode" || backend === "gemini" ? backend : projectBackend(project);
     if (target === "codex") {
       if (normalized) project.codexModel = normalized;
       else delete project.codexModel;
+    } else if (target === "gemini") {
+      if (normalized) project.geminiModel = normalized;
+      else delete project.geminiModel;
     } else {
       if (!normalized) throw new Error("Choose a model.");
       project.model = normalized;
@@ -982,6 +1085,112 @@ export class OpenCodeHost extends EventEmitter {
     this.codex?.setExecutable(this.codexPath);
   }
 
+  private syncGeminiProjectConfig(project: StoredProject): void {
+    this.getGemini().configureProject(project.name, {
+      mode: project.geminiMode ?? "",
+      sandbox: project.geminiSandbox === true,
+      autoCompact: project.geminiAutoCompact ?? "",
+    });
+  }
+
+  private rememberGeminiThreadId(projectName: string, threadId: string, localSessionId: string): void {
+    this.geminiLocalIds.set(threadId, { projectName, sessionId: localSessionId });
+  }
+
+  private async resolveLocalGeminiSession(projectName: string, threadId: string): Promise<V2Target | null> {
+    const cached = this.geminiLocalIds.get(threadId);
+    if (cached) return cached;
+    const state = await this.loadState();
+    const hinted = state.projects.find((item) => item.name === projectName);
+    const owners = hinted ? [hinted, ...state.projects.filter((item) => item !== hinted)] : state.projects;
+    for (const project of owners) {
+      const match = project.sessions.find((item) => sessionBackend(item) === "gemini" && item.geminiSessionId === threadId);
+      if (!match) continue;
+      const target = { projectName: project.name, sessionId: match.id };
+      this.geminiLocalIds.set(threadId, target);
+      if (!this.sessionTitles.has(`${project.name}::${match.id}`)) {
+        this.sessionTitles.set(`${project.name}::${match.id}`, match.title);
+      }
+      return target;
+    }
+    return null;
+  }
+
+  setGeminiPath(path?: string): void {
+    this.geminiPath = path?.trim() || undefined;
+    this.gemini?.setExecutable(this.geminiPath);
+  }
+
+  private getGemini(): GeminiManager {
+    if (!this.gemini) {
+      this.gemini = new GeminiManager({
+        gitBashPath: this.gitBashPath,
+        cacheDir: this.cacheDir,
+        log: (message) => this.logLine(message),
+        executable: this.geminiPath,
+        delegateToOpenCode: (request) => this.delegateGeminiToOpenCode(request),
+        delegateToCodex: (request) => this.delegateGeminiToCodex(request),
+        onDelegateCancelled: (projectName, threadId, reason) => {
+          this.cancelGeminiDelegations(projectName, threadId, reason);
+        },
+      });
+      this.gemini.on("runtime", (status: { projectName: string; mode: "local"; state: string; startedAt?: number }) => {
+        this.emit("runtime", status);
+        this.syncServer?.publish({
+          projectName: status.projectName,
+          runtimeMode: status.mode,
+          runtimeState: status.state,
+        });
+      });
+      this.gemini.on("event", (event: V2Event) => {
+        this.geminiForwardQueue = this.geminiForwardQueue
+          .then(async () => {
+            if (event.type === "session" && (event.state.status === "cancelled" || event.state.status === "failed")) {
+              this.cancelGeminiDelegations(event.projectName, event.sessionId, `Gemini session ${event.state.status}.`);
+            }
+            const target = await this.resolveLocalGeminiSession(event.projectName, event.sessionId);
+            let mapped: V2Event = target ? this.mapV2EventToLocalIds(event, target) : event;
+            if (target) {
+              const appTitle = this.sessionTitles.get(`${target.projectName}::${target.sessionId}`);
+              if (appTitle) mapped = this.withSessionTitle(mapped, appTitle);
+              const terminal = mapped.type === "session" &&
+                (mapped.state.status === "completed" || mapped.state.status === "failed" || mapped.state.status === "cancelled");
+              if (terminal || mapped.type === "question" || mapped.type === "permission") {
+                await this.recordSessionActivity(target.projectName, target.sessionId);
+              }
+              this.publishV2EventToSync(mapped, "gemini");
+            } else {
+              this.publishUnmappedNotificationEvent(event);
+            }
+            this.emit("v2-event", mapped);
+          })
+          .catch((error: unknown) => this.logLine(`[gemini] failed to forward ${event.type}: ${error instanceof Error ? error.message : String(error)}`));
+      });
+    }
+    return this.gemini;
+  }
+
+  private async ensureGeminiSessionForLocal(
+    projectName: string,
+    project: StoredProject,
+    session: StoredSession,
+    cwd: string,
+  ): Promise<{ id: string; title?: string }> {
+    const mgr = this.getGemini();
+    this.syncGeminiProjectConfig(project);
+    const previous = session.geminiSessionId;
+    const title = session.title !== "New session" ? session.title : undefined;
+    try {
+      return await mgr.ensureThread(projectName, cwd, previous, title, project.geminiModel, project.geminiEffort);
+    } catch (error) {
+      if (!isMissingGeminiSessionError(error) || !previous) throw error;
+      this.logLine(`[gemini] session vanished before turn, recreating project=${projectName} localSession=${session.id} lostSession=${previous}`);
+      this.geminiLocalIds.delete(previous);
+      const recreated = await mgr.recreateMissingSession(projectName, cwd, previous, title, project.geminiModel, project.geminiEffort);
+      return { id: recreated.id, ...(recreated.title ? { title: recreated.title } : {}) };
+    }
+  }
+
   private getCodex(): CodexManager {
     if (!this.codex) {
       this.codex = new CodexManager({
@@ -992,7 +1201,7 @@ export class OpenCodeHost extends EventEmitter {
         delegateToOpenCode: (request) => this.delegateToOpenCode(request),
         onDelegateCancelled: (projectName) => {
           this.cancelDelegations(
-            (delegation) => delegation.projectName === projectName,
+            (delegation) => (delegation.source ?? "codex") === "codex" && delegation.projectName === projectName,
             "Codex cancelled dynamic tool call.",
           );
         },
@@ -1008,6 +1217,7 @@ export class OpenCodeHost extends EventEmitter {
       this.codex.on("event", (event: V2Event) => {
         this.codexForwardQueue = this.codexForwardQueue
           .then(async () => {
+            if (this.isDelegatedCodexEvent(event.projectName, event.sessionId)) return;
             if (event.type === "session" && (event.state.status === "cancelled" || event.state.status === "failed")) {
               this.cancelCodexDelegations(event.projectName, event.sessionId, `Codex session ${event.state.status}.`);
             }
@@ -1136,6 +1346,52 @@ export class OpenCodeHost extends EventEmitter {
     return { messages: [], historyReady: historyError !== undefined, ...(historyError ? { historyError } : {}) };
   }
 
+  private async geminiSyncSession(projectName: string, session: StoredSession): Promise<{
+    messages: ReturnType<typeof mapV2MessagesToSync>;
+    status?: string;
+    lastTurn?: SyncLastTurn;
+    model?: { providerID: string; id: string; variant?: string };
+    contextUsage?: SyncContextUsage;
+    usage?: ChatV2SessionUsage;
+    tasks?: ChatV2TaskUsage[];
+    pendingQuestions?: SyncQuestion[];
+    pendingPermissions?: SyncPermission[];
+    historyReady?: boolean;
+    historyError?: string;
+  }> {
+    const threadId = session.geminiSessionId;
+    if (!threadId) return { messages: [], historyReady: true };
+    const mgr = this.getGemini();
+    const historyReady = mgr.hasHistory(projectName, threadId);
+    const cached = mgr.cachedSession(projectName, threadId);
+    if (cached) {
+      return {
+        messages: mapV2MessagesToSync(cached.messages),
+        historyReady,
+        status: effectiveV2Status(cached.state),
+        ...(cached.state.lastTurn ? { lastTurn: cached.state.lastTurn } : {}),
+        ...(cached.state.model ? { model: cached.state.model } : {}),
+        ...(cached.state.contextUsage ? { contextUsage: cached.state.contextUsage } : {}),
+        ...(cached.state.usage ? { usage: cached.state.usage } : {}),
+        ...(cached.state.tasks?.length ? { tasks: cached.state.tasks } : {}),
+        ...(cached.state.pendingQuestions.length ? { pendingQuestions: cached.state.pendingQuestions as SyncQuestion[] } : {}),
+        ...(cached.state.pendingPermissions.length ? { pendingPermissions: cached.state.pendingPermissions as SyncPermission[] } : {}),
+      };
+    }
+    const summary = await mgr.cachedUsageSummary(projectName, threadId);
+    if (summary) {
+      return {
+        messages: [],
+        historyReady,
+        ...(summary.usage ? { usage: summary.usage } : {}),
+        ...(summary.tasks?.length ? { tasks: summary.tasks } : {}),
+      };
+    }
+    if (historyReady) return { messages: [], historyReady: true };
+    const historyError = this.syncHistoryErrors.get(`gemini::${projectName}::${session.id}`);
+    return { messages: [], historyReady: historyError !== undefined, ...(historyError ? { historyError } : {}) };
+  }
+
   private async v2SyncSession(projectName: string, session: StoredSession, state: AppState): Promise<{
     messages: ReturnType<typeof mapV2MessagesToSync>;
     status?: string;
@@ -1152,6 +1408,7 @@ export class OpenCodeHost extends EventEmitter {
     historyError?: string;
   }> {
     if (sessionBackend(session) === "codex") return this.codexSyncSession(projectName, session);
+    if (sessionBackend(session) === "gemini") return this.geminiSyncSession(projectName, session);
     const sandbox = state.sandbox;
     const ocId = sessionV2Id(session, sandbox);
     if (!ocId) return { messages: [], historyReady: true };
@@ -1206,6 +1463,23 @@ export class OpenCodeHost extends EventEmitter {
   async loadSyncSessionHistory(projectName: string, sessionId: string): Promise<void> {
     const state = await this.loadState();
     const { session } = requireProjectSession(state, projectName, sessionId);
+    if (sessionBackend(session) === "gemini") {
+      const key = `gemini::${projectName}::${session.id}`;
+      if (this.warmingSessions.has(key)) return;
+      this.warmingSessions.set(key, Date.now());
+      try {
+        await this.loadGeminiSnapshot(projectName, sessionId);
+        this.syncHistoryErrors.delete(key);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.syncHistoryErrors.set(key, message);
+        this.logLine(`[sync] gemini history load failed project=${projectName} session=${session.id}: ${message}`);
+      } finally {
+        this.warmingSessions.delete(key);
+        await this.publishSyncSnapshot();
+      }
+      return;
+    }
     if (sessionBackend(session) === "codex") {
       const key = `codex::${projectName}::${session.id}`;
       if (this.warmingSessions.has(key)) return;
@@ -1276,7 +1550,7 @@ export class OpenCodeHost extends EventEmitter {
           updatedAt: session.updatedAt,
           ...(session.createdAt ? { createdAt: session.createdAt } : {}),
           ...(session.group ? { group: session.group } : {}),
-          ...(sessionBackend(session) === "codex" ? { backend: "codex" as const } : {}),
+          ...(sessionBackend(session) === "codex" ? { backend: "codex" as const } : sessionBackend(session) === "gemini" ? { backend: "gemini" as const } : {}),
           ...(session.seenAt ? { seenAt: session.seenAt } : {}),
           ...(sync.status ? { status: sync.status } : {}),
           ...(sync.model ? { model: sync.model } : {}),
@@ -1297,11 +1571,13 @@ export class OpenCodeHost extends EventEmitter {
       const cwd = projectPath(state.workspacePath, project.name);
       const runtime = activeSession && sessionBackend(activeSession) === "codex"
         ? this.getCodex().getRuntime(project.name)
-        : this.getChatV2().getRuntime(
-          project.name,
-          cwd,
-          state.sandbox ? sandboxExecutable(state) : null,
-        );
+        : activeSession && sessionBackend(activeSession) === "gemini"
+          ? this.getGemini().getRuntime(project.name)
+          : this.getChatV2().getRuntime(
+            project.name,
+            cwd,
+            state.sandbox ? sandboxExecutable(state) : null,
+          );
       const sandboxMemory = project.sandboxMemory ?? state.sandboxMemory;
       const sandboxCpus = project.sandboxCpus ?? state.sandboxCpus;
       projects.push({
@@ -1364,7 +1640,7 @@ export class OpenCodeHost extends EventEmitter {
         void server.publishSnapshot();
         return;
       case "part-upsert": {
-        const router = backend === "codex" ? this.codexPartRouter : this.v2PartRouter;
+        const router = backend === "codex" ? this.codexPartRouter : backend === "gemini" ? this.geminiPartRouter : this.v2PartRouter;
         const routed = router.route(event.part);
         if (routed) server.publish({ ...base, status: "running", ...routed });
         return;
@@ -1579,6 +1855,20 @@ export class OpenCodeHost extends EventEmitter {
   async ensureV2Session(projectName: string, sessionId: string, sandbox: boolean): Promise<{ opencodeSessionId: string; title: string }> {
     const state = await this.loadState();
     const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
+    if (sessionBackend(session) === "gemini") {
+      const previous = session.geminiSessionId;
+      const ensured = await this.ensureGeminiSessionForLocal(projectName, project, session, cwd);
+      if (previous && previous !== ensured.id) this.geminiLocalIds.delete(previous);
+      session.geminiSessionId = ensured.id;
+      this.rememberGeminiThreadId(projectName, ensured.id, session.id);
+      if (ensured.title && !session.titleLocked && session.title === "New session") {
+        session.title = ensured.title;
+        this.sessionTitles.set(`${projectName}::${session.id}`, ensured.title);
+      }
+      await this.saveState(state);
+      this.publishSyncSnapshot();
+      return { opencodeSessionId: ensured.id, title: session.title };
+    }
     if (sessionBackend(session) === "codex") {
       this.getCodex().setProjectSandboxMode(projectName, project.codexSandbox ?? "");
       const previousThreadId = session.codexThreadId;
@@ -1614,6 +1904,7 @@ export class OpenCodeHost extends EventEmitter {
   async loadOlderV2History(projectName: string, sessionId: string, sandbox: boolean): Promise<ChatV2Snapshot> {
     const state = await this.loadState();
     const { session, cwd } = requireProjectSession(state, projectName, sessionId);
+    if (sessionBackend(session) === "gemini") return this.loadGeminiSnapshot(projectName, sessionId);
     if (sessionBackend(session) === "codex") return this.loadCodexSnapshot(projectName, sessionId);
     const ocId = sessionV2Id(session, sandbox);
     if (!ocId) return this.loadV2Snapshot(projectName, sessionId, sandbox);
@@ -1690,9 +1981,57 @@ export class OpenCodeHost extends EventEmitter {
     };
   }
 
+  private async loadGeminiSnapshot(projectName: string, sessionId: string): Promise<ChatV2Snapshot> {
+    const state = await this.loadState();
+    const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
+    const mgr = this.getGemini();
+    this.syncGeminiProjectConfig(project);
+    const previousThreadId = session.geminiSessionId;
+    let threadId = previousThreadId;
+    let snap: ChatV2Snapshot;
+    try {
+      const ensured = await this.ensureGeminiSessionForLocal(projectName, project, session, cwd);
+      if (previousThreadId && previousThreadId !== ensured.id) {
+        this.geminiLocalIds.delete(previousThreadId);
+        await mgr.cachedUsageSummary(projectName, previousThreadId).catch(() => undefined);
+      }
+      threadId = ensured.id;
+      if (session.geminiSessionId !== threadId) {
+        session.geminiSessionId = threadId;
+        await this.saveState(state);
+      }
+      this.rememberGeminiThreadId(projectName, threadId, session.id);
+      snap = await mgr.getSnapshot(projectName, cwd, threadId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logLine(`[gemini] snapshot load failed project=${projectName} localSession=${sessionId} thread=${threadId ?? "(none)"}: ${message}`);
+      const cached = threadId ? await mgr.cachedSnapshot(projectName, threadId).catch(() => undefined) : undefined;
+      if (!cached) throw error;
+      snap = cached;
+    }
+    const nextUpdatedAt = Math.max(session.updatedAt ?? 0, snap.session?.updatedAt ?? 0) || session.updatedAt;
+    if (nextUpdatedAt > (session.updatedAt ?? 0)) {
+      session.updatedAt = nextUpdatedAt;
+      await this.saveState(state);
+    }
+    return {
+      ...snap,
+      sessionId,
+      session: {
+        id: sessionId,
+        title: snap.session?.title ?? session.title,
+        updatedAt: nextUpdatedAt,
+        ...(snap.session?.model ? { model: snap.session.model } : {}),
+      },
+      messages: snap.messages.map((message) => ({ ...message, sessionId, parts: (message.parts || []).map((part) => ({ ...part, sessionId })) })),
+      state: { ...snap.state, sessionId },
+    };
+  }
+
   private async loadV2Snapshot(projectName: string, sessionId: string, sandbox: boolean): Promise<ChatV2Snapshot> {
     const state = await this.loadState();
     const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
+    if (sessionBackend(session) === "gemini") return this.loadGeminiSnapshot(projectName, sessionId);
     if (sessionBackend(session) === "codex") return this.loadCodexSnapshot(projectName, sessionId);
     const mgr = this.getChatV2();
     const sbx = sandbox ? sandboxExecutable(state) : null;
@@ -1777,7 +2116,8 @@ export class OpenCodeHost extends EventEmitter {
     if (!project) throw new Error("Project not found.");
     if (!state.workspacePath) throw new Error("Choose a projects folder first.");
     const cwd = projectPath(state.workspacePath, projectName);
-    const target = backend === "codex" || backend === "opencode" ? backend : projectBackend(project);
+    const target = backend === "codex" || backend === "opencode" || backend === "gemini" ? backend : projectBackend(project);
+    if (target === "gemini") return this.getGemini().listModels(projectName, cwd);
     if (target === "codex") return this.getCodex().listModels(projectName, cwd);
     return this.getChatV2().listModels(projectName, cwd, sandbox ? sandboxExecutable(state) : null);
   }
@@ -1788,20 +2128,25 @@ export class OpenCodeHost extends EventEmitter {
     if (!project) throw new Error("Project not found.");
     if (!state.workspacePath) throw new Error("Choose a projects folder first.");
     const cwd = projectPath(state.workspacePath, projectName);
-    const target = backend === "codex" || backend === "opencode" ? backend : projectBackend(project);
+    const target = backend === "codex" || backend === "opencode" || backend === "gemini" ? backend : projectBackend(project);
+    if (target === "gemini") {
+      return this.getGemini().listModelCatalog(projectName, cwd);
+    }
     if (target === "codex") {
       return this.getCodex().listModelCatalog(projectName, cwd);
     }
     return this.getChatV2().listModelCatalog(projectName, cwd, sandbox ? sandboxExecutable(state) : null);
   }
 
-  async getV2AuthInfo(projectName: string, sandbox: boolean): Promise<import("../src/types").OpenCodeAuthInfo> {
+  async getV2AuthInfo(projectName: string, sandbox: boolean, backend?: AgentBackend): Promise<import("../src/types").OpenCodeAuthInfo> {
     const state = await this.loadState();
     const project = state.projects.find((item) => item.name === projectName);
     if (!project) throw new Error("Project not found.");
     if (!state.workspacePath) throw new Error("Choose a projects folder first.");
     const cwd = projectPath(state.workspacePath, projectName);
-    if (projectBackend(project) === "codex") return this.getCodex().getAuthInfo(projectName, cwd);
+    const target = backend === "gemini" || backend === "codex" || backend === "opencode" ? backend : projectBackend(project);
+    if (target === "gemini") return this.getGemini().getAuthInfo(projectName, cwd);
+    if (target === "codex") return this.getCodex().getAuthInfo(projectName, cwd);
     return this.getChatV2().getAuthInfo(projectName, cwd, sandbox ? sandboxExecutable(state) : null);
   }
 
@@ -1811,6 +2156,11 @@ export class OpenCodeHost extends EventEmitter {
     if (!project) throw new Error("Project not found.");
     if (!state.workspacePath) throw new Error("Choose a projects folder first.");
     const cwd = projectPath(state.workspacePath, projectName);
+    if (projectBackend(project) === "gemini") {
+      this.syncGeminiProjectConfig(project);
+      await this.getGemini().restartServer(projectName, cwd);
+      return;
+    }
     if (projectBackend(project) === "codex") {
       await this.getCodex().restartServer(projectName, cwd);
       return;
@@ -1825,6 +2175,18 @@ export class OpenCodeHost extends EventEmitter {
     return Boolean(rootId && this.delegatedOpenCodeSessions.has(rootId));
   }
 
+  private isDelegatedCodexEvent(projectName: string, threadId: string): boolean {
+    if (!this.delegatedCodexThreads.size) return false;
+    if (this.delegatedCodexThreads.has(threadId)) return true;
+    const root = this.codex?.rootThreadId(projectName, threadId);
+    return Boolean(root && this.delegatedCodexThreads.has(root));
+  }
+
+  private updateDelegationProgressFor(source: "codex" | "gemini", projectName: string, threadId: string, callId: string, messages: ChatV2Message[]): void {
+    if (source === "gemini") this.gemini?.updateDelegationProgress(projectName, threadId, callId, messages);
+    else this.codex?.updateDelegationProgress(projectName, threadId, callId, messages);
+  }
+
   /**
    * Execute a Codex dynamic-tool request through a hidden OpenCode child session. The delegated
    * session is not added to the sidebar/sync, works on the same project, and uses the project's
@@ -1833,8 +2195,27 @@ export class OpenCodeHost extends EventEmitter {
    */
   private delegateToOpenCode(request: CodexDelegationRequest): Promise<string> {
     const rootThreadId = this.getCodex().rootThreadId(request.projectName, request.threadId);
+    return this.runOpenCodeDelegation({ ...request, rootThreadId, source: "codex" });
+  }
+
+  private delegateGeminiToOpenCode(request: GeminiDelegationRequest): Promise<string> {
+    return this.runOpenCodeDelegation({
+      projectName: request.projectName,
+      threadId: request.threadId,
+      callId: request.callId,
+      prompt: request.prompt,
+      context: request.context,
+      rootThreadId: request.threadId,
+      source: "gemini",
+    });
+  }
+
+  private runOpenCodeDelegation(request: CodexDelegationRequest & { rootThreadId: string; source: "codex" | "gemini" }): Promise<string> {
+    const rootThreadId = request.rootThreadId;
+    const activeKey = `${request.source}:${request.callId}`;
     const controller = new AbortController();
-    this.activeDelegations.set(request.callId, {
+    this.activeDelegations.set(activeKey, {
+      source: request.source,
       projectName: request.projectName,
       threadId: request.threadId,
       rootThreadId,
@@ -1857,16 +2238,18 @@ export class OpenCodeHost extends EventEmitter {
       if (!state.workspacePath) throw new Error("Choose a projects folder first.");
       const cwd = projectPath(state.workspacePath, project.name);
       const sbx = state.sandbox ? sandboxExecutable(state) : null;
-      const codexSession = project.sessions.find((session) =>
-        sessionBackend(session) === "codex" && session.codexThreadId
-        && (session.codexThreadId === rootThreadId || session.codexThreadId === request.threadId));
+      const codexSession = request.source === "codex"
+        ? project.sessions.find((session) =>
+          sessionBackend(session) === "codex" && session.codexThreadId
+          && (session.codexThreadId === rootThreadId || session.codexThreadId === request.threadId))
+        : undefined;
       const contractor = codexSession?.codexContractorSessionId
         ? project.sessions.find((session) =>
           session.id === codexSession.codexContractorSessionId && sessionBackend(session) === "opencode")
         : undefined;
       const model = (contractor && codexSession?.codexContractorModel) || project.model || DEFAULT_MODEL;
       const mgr = this.getChatV2();
-      const persistentKey = `${project.name}::${request.threadId}`;
+      const persistentKey = `${request.source}::${project.name}::${request.threadId}`;
       let sessionId: string | undefined;
       let reusedPersistent = false;
       if (request.context === "continue") {
@@ -1878,10 +2261,10 @@ export class OpenCodeHost extends EventEmitter {
             sessionId = ensured.id || existing.sessionId;
             reusedPersistent = true;
           } catch (error) {
-            this.logLine(`[codex] delegate resume failed project=${project.name} session=${existing.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+            this.logLine(`[${request.source}] delegate resume failed project=${project.name} session=${existing.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
             this.delegatedOpenCodePersistent.delete(persistentKey);
             await mgr.deleteSession(project.name, cwd, sbx, existing.sessionId).catch((cleanupError: unknown) => {
-              this.logLine(`[codex] delegate stale cleanup failed session=${existing.sessionId}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
+              this.logLine(`[${request.source}] delegate stale cleanup failed session=${existing.sessionId}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
             });
             this.delegatedOpenCodeSessions.delete(existing.sessionId);
           }
@@ -1892,7 +2275,7 @@ export class OpenCodeHost extends EventEmitter {
         if (previous) {
           this.delegatedOpenCodePersistent.delete(persistentKey);
           await mgr.deleteSession(project.name, cwd, sbx, previous.sessionId).catch((error: unknown) => {
-            this.logLine(`[codex] delegate reset cleanup failed session=${previous.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+            this.logLine(`[${request.source}] delegate reset cleanup failed session=${previous.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
           });
           this.delegatedOpenCodeSessions.delete(previous.sessionId);
         }
@@ -1915,6 +2298,7 @@ export class OpenCodeHost extends EventEmitter {
         sessionId: activeSessionId,
         rootThreadId,
         callerThreadId: request.threadId,
+        source: request.source,
       });
       let listener: ((event: V2Event) => void) | undefined;
       let abortListener: (() => void) | undefined;
@@ -1925,7 +2309,7 @@ export class OpenCodeHost extends EventEmitter {
       let keepPersistent = false;
       let interrupted = false;
       try {
-        this.logLine(`[codex] delegate opencode start project=${project.name} thread=${request.threadId} call=${request.callId} model=${model} context=${request.context}${reusedPersistent ? " reused=1" : ""}${contractor ? ` contractor=${contractor.id}` : ""} chars=${request.prompt.length}`);
+        this.logLine(`[${request.source}] delegate opencode start project=${project.name} thread=${request.threadId} call=${request.callId} model=${model} context=${request.context}${reusedPersistent ? " reused=1" : ""}${contractor ? ` contractor=${contractor.id}` : ""} chars=${request.prompt.length}`);
         let resolveDone: (() => void) | undefined;
         let rejectDone: ((error: Error) => void) | undefined;
         const completion = new Promise<void>((resolve, reject) => {
@@ -1952,9 +2336,9 @@ export class OpenCodeHost extends EventEmitter {
           }
           if (!progressMessages.size) return;
           try {
-            this.codex?.updateDelegationProgress(project.name, request.threadId, request.callId, compactDelegationMessages(progressMessages));
+            this.updateDelegationProgressFor(request.source, project.name, request.threadId, request.callId, compactDelegationMessages(progressMessages));
           } catch (error) {
-            this.logLine(`[codex] delegate progress update failed: ${error instanceof Error ? error.message : String(error)}`);
+            this.logLine(`[${request.source}] delegate progress update failed: ${error instanceof Error ? error.message : String(error)}`);
           }
         };
         const scheduleProgress = () => {
@@ -1992,7 +2376,7 @@ export class OpenCodeHost extends EventEmitter {
           const delegatedEvent = event.sessionId === activeSessionId || this.isDelegatedOpenCodeEvent(event.projectName, event.sessionId);
           if (event.type === "permission" && delegatedEvent) {
             void mgr.replyPermission(project.name, cwd, sbx, event.sessionId, event.request.id, "always").catch((error: unknown) => {
-              this.logLine(`[codex] delegate permission auto-reply failed: ${error instanceof Error ? error.message : String(error)}`);
+              this.logLine(`[${request.source}] delegate permission auto-reply failed: ${error instanceof Error ? error.message : String(error)}`);
             });
             return;
           }
@@ -2030,7 +2414,7 @@ export class OpenCodeHost extends EventEmitter {
             if (!settleTimer) {
               settleTimer = setTimeout(() => {
                 settleTimer = undefined;
-                this.logLine(`[codex] delegate background settled without follow-up project=${project.name} call=${request.callId}`);
+                this.logLine(`[${request.source}] delegate background settled without follow-up project=${project.name} call=${request.callId}`);
                 resolveDone?.();
               }, 3000);
               settleTimer.unref?.();
@@ -2047,7 +2431,7 @@ export class OpenCodeHost extends EventEmitter {
           if (!interrupted) {
             interrupted = true;
             void mgr.interrupt(project.name, cwd, sbx, activeSessionId).catch((interruptError: unknown) => {
-              this.logLine(`[codex] delegate interrupt failed project=${project.name} call=${request.callId}: ${interruptError instanceof Error ? interruptError.message : String(interruptError)}`);
+              this.logLine(`[${request.source}] delegate interrupt failed project=${project.name} call=${request.callId}: ${interruptError instanceof Error ? interruptError.message : String(interruptError)}`);
             });
           }
         };
@@ -2079,7 +2463,7 @@ export class OpenCodeHost extends EventEmitter {
         if (!text) throw new Error("OpenCode finished without a text response.");
         const result = text.length > 64_000 ? `${text.slice(0, 64_000)}\n…(truncated; ask for a narrower summary or write the rest to a file)` : text;
         keepPersistent = true;
-        this.logLine(`[codex] delegate opencode done project=${project.name} call=${request.callId} context=${request.context} kept=1 chars=${result.length}`);
+        this.logLine(`[${request.source}] delegate opencode done project=${project.name} call=${request.callId} context=${request.context} kept=1 chars=${result.length}`);
         return result;
       } catch (error) {
         // Keep partial work on cancellation/error so a follow-up `context: "continue"` can ask
@@ -2090,12 +2474,13 @@ export class OpenCodeHost extends EventEmitter {
           sessionId: activeSessionId,
           rootThreadId,
           callerThreadId: request.threadId,
+          source: request.source,
         });
-        this.logLine(`[codex] delegate opencode ${signal.aborted ? "cancelled" : "failed"} project=${project.name} call=${request.callId} kept=1 reason=${error instanceof Error ? error.message : String(error)}`);
+        this.logLine(`[${request.source}] delegate opencode ${signal.aborted ? "cancelled" : "failed"} project=${project.name} call=${request.callId} kept=1 reason=${error instanceof Error ? error.message : String(error)}`);
         if (!interrupted) {
           interrupted = true;
           await mgr.interrupt(project.name, cwd, sbx, activeSessionId).catch((interruptError: unknown) => {
-            this.logLine(`[codex] delegate interrupt failed: ${interruptError instanceof Error ? interruptError.message : String(interruptError)}`);
+            this.logLine(`[${request.source}] delegate interrupt failed: ${interruptError instanceof Error ? interruptError.message : String(interruptError)}`);
           });
         }
         throw error;
@@ -2107,14 +2492,14 @@ export class OpenCodeHost extends EventEmitter {
         if (progressTimer) clearTimeout(progressTimer);
         if (progressMessages.size) {
           try {
-            this.codex?.updateDelegationProgress(project.name, request.threadId, request.callId, compactDelegationMessages(progressMessages));
+            this.updateDelegationProgressFor(request.source, project.name, request.threadId, request.callId, compactDelegationMessages(progressMessages));
           } catch (error) {
-            this.logLine(`[codex] delegate final progress update failed: ${error instanceof Error ? error.message : String(error)}`);
+            this.logLine(`[${request.source}] delegate final progress update failed: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
         if (!keepPersistent) {
           await mgr.deleteSession(project.name, cwd, sbx, activeSessionId).catch((error: unknown) => {
-            this.logLine(`[codex] delegate cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+            this.logLine(`[${request.source}] delegate cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
           });
           this.delegatedOpenCodeSessions.delete(activeSessionId);
           const kept = this.delegatedOpenCodePersistent.get(persistentKey);
@@ -2124,7 +2509,223 @@ export class OpenCodeHost extends EventEmitter {
     };
     const result = this.enqueueDelegation(request.projectName, controller.signal, (signal) => run(signal));
     return result.finally(() => {
-      this.activeDelegations.delete(request.callId);
+      this.activeDelegations.delete(activeKey);
+    });
+  }
+
+  private delegateGeminiToCodex(request: GeminiDelegationRequest): Promise<string> {
+    const activeKey = `gemini:${request.callId}`;
+    const controller = new AbortController();
+    this.activeDelegations.set(activeKey, {
+      source: "gemini",
+      projectName: request.projectName,
+      threadId: request.threadId,
+      rootThreadId: request.threadId,
+      cancel: (reason) => {
+        if (!controller.signal.aborted) controller.abort(new Error(reason ?? "Codex delegation cancelled."));
+      },
+    });
+    const cancelError = (signal: AbortSignal) => signal.reason instanceof Error
+      ? signal.reason
+      : new Error(String(signal.reason ?? "Codex delegation cancelled."));
+    const throwIfCancelled = (signal: AbortSignal) => {
+      if (signal.aborted) throw cancelError(signal);
+    };
+    const run = async (signal: AbortSignal): Promise<string> => {
+      throwIfCancelled(signal);
+      const state = await this.loadState();
+      throwIfCancelled(signal);
+      const project = state.projects.find((item) => item.name === request.projectName);
+      if (!project) throw new Error("Project not found.");
+      if (!state.workspacePath) throw new Error("Choose a projects folder first.");
+      const cwd = projectPath(state.workspacePath, project.name);
+      const mgr = this.getCodex();
+      mgr.setProjectSandboxMode(request.projectName, project.codexSandbox ?? "");
+      const persistentKey = `gemini::${project.name}::${request.threadId}`;
+      let threadId: string | undefined;
+      let reused = false;
+      if (request.context === "continue") {
+        const existing = this.delegatedCodexPersistent.get(persistentKey);
+        if (existing) {
+          try {
+            const ensured = await mgr.ensureThread(project.name, cwd, existing.threadId, "Gemini delegation", project.codexModel);
+            throwIfCancelled(signal);
+            threadId = ensured.id;
+            reused = true;
+          } catch (error) {
+            this.logLine(`[gemini] delegate codex resume failed project=${project.name} session=${existing.threadId}: ${error instanceof Error ? error.message : String(error)}`);
+            this.delegatedCodexPersistent.delete(persistentKey);
+            this.delegatedCodexThreads.delete(existing.threadId);
+            await mgr.deleteSession(project.name, existing.threadId).catch(() => undefined);
+          }
+        }
+      } else {
+        const previous = this.delegatedCodexPersistent.get(persistentKey);
+        if (previous) {
+          this.delegatedCodexPersistent.delete(persistentKey);
+          this.delegatedCodexThreads.delete(previous.threadId);
+          await mgr.deleteSession(project.name, previous.threadId).catch((error: unknown) => {
+            this.logLine(`[gemini] delegate codex reset cleanup failed session=${previous.threadId}: ${error instanceof Error ? error.message : String(error)}`);
+          });
+        }
+      }
+      throwIfCancelled(signal);
+      if (!threadId) {
+        const ensured = await mgr.ensureThread(project.name, cwd, undefined, "Gemini delegation", project.codexModel);
+        throwIfCancelled(signal);
+        threadId = ensured.id;
+      }
+      const activeThreadId = threadId;
+      this.delegatedCodexThreads.add(activeThreadId);
+      this.delegatedCodexPersistent.set(persistentKey, {
+        projectName: project.name,
+        threadId: activeThreadId,
+        rootThreadId: request.threadId,
+        callerThreadId: request.threadId,
+      });
+      let listener: ((event: V2Event) => void) | undefined;
+      let abortListener: (() => void) | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let progressTimer: ReturnType<typeof setTimeout> | undefined;
+      const progressMessages = new Map<string, ChatV2Message>();
+      let interrupted = false;
+      try {
+        this.logLine(`[gemini] delegate codex start project=${project.name} thread=${request.threadId} call=${request.callId} model=${project.codexModel ?? "(default)"} context=${request.context}${reused ? " reused=1" : ""} chars=${request.prompt.length}`);
+        let resolveDone: (() => void) | undefined;
+        let rejectDone: ((error: Error) => void) | undefined;
+        const completion = new Promise<void>((resolve, reject) => {
+          resolveDone = resolve;
+          rejectDone = reject;
+        });
+        void completion.catch(() => undefined);
+        const flushProgress = () => {
+          if (progressTimer) {
+            clearTimeout(progressTimer);
+            progressTimer = undefined;
+          }
+          if (!progressMessages.size) return;
+          try {
+            this.updateDelegationProgressFor("gemini", project.name, request.threadId, request.callId, compactDelegationMessages(progressMessages));
+          } catch (error) {
+            this.logLine(`[gemini] delegate codex progress update failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        };
+        const scheduleProgress = () => {
+          if (progressTimer) return;
+          progressTimer = setTimeout(flushProgress, 150);
+          progressTimer.unref?.();
+        };
+        listener = (event: V2Event) => {
+          if (event.projectName !== project.name) return;
+          const delegatedEvent = event.sessionId === activeThreadId || this.isDelegatedCodexEvent(event.projectName, event.sessionId);
+          if (!delegatedEvent) return;
+          if (event.type === "permission") {
+            void mgr.replyPermission(event.sessionId, event.request.id, "always", project.name).catch((error: unknown) => {
+              this.logLine(`[gemini] delegate codex permission auto-reply failed: ${error instanceof Error ? error.message : String(error)}`);
+            });
+            return;
+          }
+          if (event.type === "question") {
+            rejectDone?.(new Error("Codex asked for user input during a delegated task."));
+            return;
+          }
+          if (event.sessionId === activeThreadId) {
+            if (event.type === "message-upsert") {
+              progressMessages.set(event.message.id, event.message);
+              scheduleProgress();
+            } else if (event.type === "part-upsert") {
+              const existing = progressMessages.get(event.messageId) ?? {
+                id: event.messageId,
+                sessionId: event.sessionId,
+                role: "assistant" as const,
+                parts: [],
+              };
+              const parts = existing.parts.some((part) => part.id === event.part.id)
+                ? existing.parts.map((part) => part.id === event.part.id ? event.part : part)
+                : [...existing.parts, event.part];
+              progressMessages.set(existing.id, { ...existing, parts });
+              scheduleProgress();
+            } else if (event.type === "message-remove") {
+              progressMessages.delete(event.messageId);
+              scheduleProgress();
+            }
+          }
+          if (event.type !== "session" || event.sessionId !== activeThreadId) return;
+          const status = event.state.status;
+          if (status === "running" || status === "starting" || status === "waiting" || status === "needs-input") return;
+          if (status === "completed") resolveDone?.();
+          else if (status === "failed" || status === "cancelled") {
+            rejectDone?.(new Error(event.state.error || `Codex session ${status}`));
+          }
+        };
+        mgr.on("event", listener);
+        abortListener = () => {
+          rejectDone?.(cancelError(signal));
+          if (!interrupted) {
+            interrupted = true;
+            void mgr.interrupt(project.name, cwd, activeThreadId).catch((interruptError: unknown) => {
+              this.logLine(`[gemini] delegate codex interrupt failed project=${project.name} call=${request.callId}: ${interruptError instanceof Error ? interruptError.message : String(interruptError)}`);
+            });
+          }
+        };
+        if (signal.aborted) abortListener();
+        else signal.addEventListener("abort", abortListener, { once: true });
+        timer = setTimeout(() => rejectDone?.(new Error("Codex delegation timed out after 15 minutes.")), 15 * 60 * 1000);
+        timer.unref?.();
+        const effectiveEffort = mgr.resolveEffort(project.codexModel, project.codexEffort);
+        await mgr.prompt(
+          project.name,
+          cwd,
+          activeThreadId,
+          `${request.prompt}\n\n${DELEGATED_WORKER_RULES}`,
+          undefined,
+          project.codexModel,
+          effectiveEffort,
+          project.codexServiceTier ?? "",
+          project.codexSummary ?? "",
+        );
+        throwIfCancelled(signal);
+        await completion;
+        throwIfCancelled(signal);
+        const snap = await mgr.getSnapshot(project.name, cwd, activeThreadId);
+        throwIfCancelled(signal);
+        const assistant = [...snap.messages].reverse().find((message) =>
+          message.role === "assistant" && message.parts.some((part) => part.kind === "text" && part.text?.trim()));
+        const text = assistant?.parts
+          .filter((part) => part.kind === "text")
+          .map((part) => part.text ?? "")
+          .join("\n\n")
+          .trim() ?? "";
+        if (!text) throw new Error("Codex finished without a text response.");
+        const result = text.length > 64_000 ? `${text.slice(0, 64_000)}\n…(truncated; ask for a narrower summary or write the rest to a file)` : text;
+        this.logLine(`[gemini] delegate codex done project=${project.name} call=${request.callId} context=${request.context} kept=1 chars=${result.length}`);
+        return result;
+      } catch (error) {
+        this.logLine(`[gemini] delegate codex ${signal.aborted ? "cancelled" : "failed"} project=${project.name} call=${request.callId} kept=1 reason=${error instanceof Error ? error.message : String(error)}`);
+        if (!interrupted) {
+          interrupted = true;
+          await mgr.interrupt(project.name, cwd, activeThreadId).catch((interruptError: unknown) => {
+            this.logLine(`[gemini] delegate codex interrupt failed: ${interruptError instanceof Error ? interruptError.message : String(interruptError)}`);
+          });
+        }
+        throw error;
+      } finally {
+        if (listener) mgr.off("event", listener);
+        if (abortListener) signal.removeEventListener("abort", abortListener);
+        if (timer) clearTimeout(timer);
+        if (progressTimer) clearTimeout(progressTimer);
+        if (progressMessages.size) {
+          try {
+            this.updateDelegationProgressFor("gemini", project.name, request.threadId, request.callId, compactDelegationMessages(progressMessages));
+          } catch (error) {
+            this.logLine(`[gemini] delegate codex final progress update failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      }
+    };
+    const result = this.enqueueDelegation(request.projectName, controller.signal, (signal) => run(signal));
+    return result.finally(() => {
+      this.activeDelegations.delete(activeKey);
     });
   }
 
@@ -2190,7 +2791,7 @@ export class OpenCodeHost extends EventEmitter {
     for (const [callId, delegation] of [...this.activeDelegations]) {
       if (!filter(delegation)) continue;
       count += 1;
-      this.logLine(`[codex] delegate cancel call=${callId} project=${delegation.projectName} thread=${delegation.threadId} reason=${reason}`);
+      this.logLine(`[${delegation.source ?? "codex"}] delegate cancel call=${callId} project=${delegation.projectName} thread=${delegation.threadId} reason=${reason}`);
       delegation.cancel(reason);
     }
     return count;
@@ -2198,14 +2799,38 @@ export class OpenCodeHost extends EventEmitter {
 
   private cancelCodexDelegations(projectName: string, threadId: string, reason: string): number {
     return this.cancelDelegations(
-      (delegation) => delegation.projectName === projectName
+      (delegation) => (delegation.source ?? "codex") === "codex" && delegation.projectName === projectName
         && (delegation.threadId === threadId || delegation.rootThreadId === threadId),
       reason,
     );
   }
 
-  /** Best-effort cleanup of kept hidden OpenCode conversations for deleted Codex sessions or shutdown. */
-  private async releaseDelegatedPersistent(filter: (entry: { projectName: string; sessionId: string; rootThreadId: string; callerThreadId: string }) => boolean): Promise<void> {
+  private cancelGeminiDelegations(projectName: string, threadId: string, reason: string): number {
+    return this.cancelDelegations(
+      (delegation) => delegation.source === "gemini" && delegation.projectName === projectName
+        && (delegation.threadId === threadId || delegation.rootThreadId === threadId),
+      reason,
+    );
+  }
+
+  /** Best-effort cleanup of kept hidden Codex threads for deleted Gemini sessions or shutdown. */
+  private async releaseDelegatedCodexPersistent(filter: (entry: { projectName: string; threadId: string; rootThreadId: string; callerThreadId: string }) => boolean): Promise<void> {
+    const entries = [...this.delegatedCodexPersistent.entries()].filter(([, entry]) => filter(entry));
+    if (!entries.length) return;
+    for (const [key] of entries) this.delegatedCodexPersistent.delete(key);
+    const mgr = this.codex;
+    for (const [, entry] of entries) {
+      this.delegatedCodexThreads.delete(entry.threadId);
+      if (mgr) {
+        await mgr.deleteSession(entry.projectName, entry.threadId).catch((error: unknown) => {
+          this.logLine(`[gemini] persistent Codex delegation cleanup failed thread=${entry.threadId}: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      }
+    }
+  }
+
+  /** Best-effort cleanup of kept hidden OpenCode conversations for deleted Codex/Gemini sessions or shutdown. */
+  private async releaseDelegatedPersistent(filter: (entry: { projectName: string; sessionId: string; rootThreadId: string; callerThreadId: string; source: "codex" | "gemini" }) => boolean): Promise<void> {
     const entries = [...this.delegatedOpenCodePersistent.entries()].filter(([, entry]) => filter(entry));
     if (!entries.length) return;
     for (const [key] of entries) this.delegatedOpenCodePersistent.delete(key);
@@ -2220,7 +2845,7 @@ export class OpenCodeHost extends EventEmitter {
         const cwd = projectPath(state.workspacePath, entry.projectName);
         const sbx = state.sandbox ? sandboxExecutable(state) : null;
         await mgr.deleteSession(entry.projectName, cwd, sbx, entry.sessionId).catch((error: unknown) => {
-          this.logLine(`[codex] persistent delegation cleanup failed session=${entry.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+          this.logLine(`[${entry.source}] persistent delegation cleanup failed session=${entry.sessionId}: ${error instanceof Error ? error.message : String(error)}`);
         });
       }
       this.delegatedOpenCodeSessions.delete(entry.sessionId);
@@ -2232,6 +2857,7 @@ export class OpenCodeHost extends EventEmitter {
       const initial = await this.loadState();
       const { project: initialProject, session: initialSession } = requireProjectSession(initial, projectName, sessionId);
       if (sessionBackend(initialSession) === "codex") return this.promptCodex(projectName, sessionId, prompt, enforceIdle);
+      if (sessionBackend(initialSession) === "gemini") return this.promptGemini(projectName, sessionId, prompt, enforceIdle);
       if (contractorOwner(initialProject, sessionId)) {
         throw new Error("This OpenCode session is reserved as a Codex contractor and cannot be used as a chat.");
       }
@@ -2337,6 +2963,72 @@ export class OpenCodeHost extends EventEmitter {
         const message = error instanceof Error ? error.message : String(error);
         this.logLine(`[codex] prompt failed project=${projectName} localSession=${sessionId}: ${message}`);
         throw new Error(`Codex prompt failed (project=${projectName}, session=${sessionId}): ${message}`);
+      }
+    } finally {
+      this.pendingPrompts.delete(lockKey);
+    }
+  }
+
+  private async promptGemini(projectName: string, sessionId: string, prompt: string, enforceIdle: boolean): Promise<{ opencodeSessionId: string; userMessageId: string }> {
+    const lockKey = `gemini::${projectName}::${sessionId}`;
+    if (this.pendingPrompts.has(lockKey)) {
+      throw new Error("The agent is still working in this session. Wait for it to finish or stop it first.");
+    }
+    this.pendingPrompts.add(lockKey);
+    try {
+      const state = await this.loadState();
+      const { project, session, cwd } = requireProjectSession(state, projectName, sessionId);
+      const mgr = this.getGemini();
+      this.syncGeminiProjectConfig(project);
+      if (enforceIdle && session.geminiSessionId) {
+        const cached = mgr.cachedSession(projectName, session.geminiSessionId);
+        if (cached && isRunningStatus(cached.state.status)) {
+          throw new Error("The agent is still working in this session. Wait for it to finish or stop it first.");
+        }
+      }
+      try {
+        if (!session.titleLocked && session.title === "New session") {
+          session.title = prompt.slice(0, 48) || "New session";
+          this.sessionTitles.set(`${projectName}::${session.id}`, session.title);
+        }
+        const title = session.title !== "New session" ? session.title : undefined;
+        let ensured = await this.ensureGeminiSessionForLocal(projectName, project, session, cwd);
+        if (session.geminiSessionId && session.geminiSessionId !== ensured.id) this.geminiLocalIds.delete(session.geminiSessionId);
+        session.geminiSessionId = ensured.id;
+        this.rememberGeminiThreadId(projectName, ensured.id, session.id);
+        session.updatedAt = Date.now();
+        await this.saveState(state);
+        this.publishSyncSnapshot();
+        const sendToThread = (threadId: string) => mgr.prompt(
+          projectName,
+          cwd,
+          threadId,
+          prompt,
+          project.geminiModel,
+          project.geminiEffort,
+          project.geminiMode,
+        );
+        let result;
+        try {
+          result = await sendToThread(ensured.id);
+        } catch (error) {
+          if (!isMissingGeminiSessionError(error)) throw error;
+          const lostThreadId = ensured.id;
+          this.logLine(`[gemini] session vanished before turn, recreating project=${projectName} localSession=${sessionId} lostSession=${lostThreadId}`);
+          this.geminiLocalIds.delete(lostThreadId);
+          ensured = await mgr.recreateMissingSession(projectName, cwd, lostThreadId, title, project.geminiModel, project.geminiEffort);
+          session.geminiSessionId = ensured.id;
+          this.rememberGeminiThreadId(projectName, ensured.id, session.id);
+          session.updatedAt = Date.now();
+          await this.saveState(state);
+          this.publishSyncSnapshot();
+          result = await sendToThread(ensured.id);
+        }
+        return { opencodeSessionId: ensured.id, userMessageId: result.userMessageId };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.logLine(`[gemini] prompt failed project=${projectName} localSession=${sessionId}: ${message}`);
+        throw new Error(`Gemini prompt failed (project=${projectName}, session=${sessionId}): ${message}`);
       }
     } finally {
       this.pendingPrompts.delete(lockKey);
@@ -2494,6 +3186,14 @@ export class OpenCodeHost extends EventEmitter {
   async interruptV2(projectName: string, sessionId: string, sandbox: boolean): Promise<void> {
     const state = await this.loadState();
     const { session, cwd } = requireProjectSession(state, projectName, sessionId);
+    if (sessionBackend(session) === "gemini") {
+      const threadId = session.geminiSessionId;
+      if (!threadId) return;
+      this.rememberGeminiThreadId(projectName, threadId, session.id);
+      this.cancelGeminiDelegations(projectName, threadId, "Gemini turn interrupted.");
+      await this.getGemini().interrupt(projectName, cwd, threadId);
+      return;
+    }
     if (sessionBackend(session) === "codex") {
       const threadId = session.codexThreadId;
       if (!threadId) return;
@@ -2511,6 +3211,12 @@ export class OpenCodeHost extends EventEmitter {
   async replyPermissionV2(projectName: string, sessionId: string, requestId: string, reply: "once" | "always" | "reject", sandbox: boolean): Promise<void> {
     const state = await this.loadState();
     const { session, cwd } = requireProjectSession(state, projectName, sessionId);
+    if (sessionBackend(session) === "gemini") {
+      const threadId = session.geminiSessionId;
+      if (!threadId) throw new Error("No Gemini session for this chat.");
+      await this.getGemini().replyPermission(threadId, requestId, reply, projectName);
+      return;
+    }
     if (sessionBackend(session) === "codex") {
       const threadId = session.codexThreadId;
       if (!threadId) throw new Error("No Codex thread for this chat.");
@@ -2526,6 +3232,12 @@ export class OpenCodeHost extends EventEmitter {
   async replyQuestionV2(projectName: string, sessionId: string, questionId: string, answer: unknown, sandbox: boolean): Promise<void> {
     const state = await this.loadState();
     const { session, cwd } = requireProjectSession(state, projectName, sessionId);
+    if (sessionBackend(session) === "gemini") {
+      const threadId = session.geminiSessionId;
+      if (!threadId) throw new Error("No Gemini session for this chat.");
+      await this.getGemini().replyQuestion(threadId, questionId, answer, projectName);
+      return;
+    }
     if (sessionBackend(session) === "codex") {
       const threadId = session.codexThreadId;
       if (!threadId) throw new Error("No Codex thread for this chat.");
@@ -2589,14 +3301,29 @@ export class OpenCodeHost extends EventEmitter {
     } catch (error) {
       this.logLine(`[host] chat shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
     }
+    if (this.delegatedCodexPersistent.size) {
+      await Promise.race([
+        this.releaseDelegatedCodexPersistent(() => true).catch(() => undefined),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 1500);
+          timer.unref?.();
+        }),
+      ]);
+    }
     try {
       await this.codex?.shutdown();
     } catch (error) {
       this.logLine(`[host] codex shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
     }
+    try {
+      await this.gemini?.shutdown();
+    } catch (error) {
+      this.logLine(`[host] gemini shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
     // Let queued event forwarding and state writes finish before the caller deletes user-data.
     await this.v2ForwardQueue.catch(() => undefined);
     await this.codexForwardQueue.catch(() => undefined);
+    await this.geminiForwardQueue.catch(() => undefined);
     await this.saveStateChain.catch(() => undefined);
   }
 

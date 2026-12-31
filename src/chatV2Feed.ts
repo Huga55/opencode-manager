@@ -71,7 +71,9 @@ export type ChatV2Section = {
 const TECHNICAL_KINDS = new Set<ChatV2Part["kind"]>(["tool", "reasoning", "patch", "status"]);
 
 export function isOpenCodeDelegationPart(part: ChatV2Part): boolean {
-  return part.kind === "tool" && part.toolName === "opencode";
+  if (part.kind !== "tool") return false;
+  if (part.toolName === "opencode" || part.toolName === "codex") return true;
+  return part.metadata?.delegation === true;
 }
 
 const TOOL_CATEGORIES: Record<string, keyof ActivityCounts> = {

@@ -62,6 +62,7 @@ import { V2ActivityBlock, V2BackgroundJobsCard, V2DelegationCard, V2FeedMessage,
 import type { MarkdownLocalMedia } from "./markdownParser";
 import { ModelPicker, ModelVariantPicker } from "./modelPicker";
 import { CodexSettings } from "./codexSettings";
+import { GeminiSettings } from "./geminiSettings";
 import {
   buildFormAnswer,
   formCustomDraftKey,
@@ -391,7 +392,12 @@ export default function App() {
   const fileRenameInput = useRef<HTMLInputElement>(null);
   const project = state?.projects.find((item) => item.name === selectedProject) ?? null;
   const session = activeSession(project);
-  const activeBackend: AgentBackend = session?.backend === "codex" ? "codex" : session ? "opencode" : project?.backend === "codex" ? "codex" : "opencode";
+  const activeBackend: AgentBackend = session?.backend === "codex" ? "codex"
+    : session?.backend === "gemini" ? "gemini"
+      : session ? "opencode"
+        : project?.backend === "codex" ? "codex"
+          : project?.backend === "gemini" ? "gemini"
+            : "opencode";
   const v2Key = project && session ? `${project.name}::${session.id}` : "";
   const validSessionTabs = useMemo(() => {
     if (!state) return [];
@@ -1365,7 +1371,7 @@ export default function App() {
         const serverModels = await window.opencode.v2ListModels(selectedProject, sandbox, activeBackend);
         if (serverModels.length) return { models: serverModels, variants: {}, defaults: {}, entries: {} };
       } catch { /* fall back to the CLI catalog below */ }
-      if (activeBackend === "codex") return { models: [], variants: {}, defaults: {}, entries: {} };
+      if (activeBackend !== "opencode") return { models: [], variants: {}, defaults: {}, entries: {} };
       // The host CLI catalog describes the HOST install. In SBX it would advertise models the
       // sandbox server does not have (e.g. subscription models before sign-in), which then fail
       // mid-turn with "Model unavailable".
@@ -1448,14 +1454,14 @@ export default function App() {
     if (!project) return;
     setAuthLoading(true);
     try {
-      setAuthInfo(await window.opencode.v2AuthInfo(project.name, sandbox));
+      setAuthInfo(await window.opencode.v2AuthInfo(project.name, sandbox, activeBackend));
     } catch (reason) {
       setAuthInfo(null);
       setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
     } finally {
       setAuthLoading(false);
     }
-  }, [project?.name, sandbox, language]);
+  }, [project?.name, sandbox, language, activeBackend]);
 
   const openAuthDialog = () => {
     setAuthDialog(true);
@@ -1468,7 +1474,7 @@ export default function App() {
     try {
       await window.opencode.v2Restart(project.name, sandbox);
       setModelsRefresh((value) => value + 1);
-      setAuthInfo(await window.opencode.v2AuthInfo(project.name, sandbox));
+      setAuthInfo(await window.opencode.v2AuthInfo(project.name, sandbox, activeBackend));
     } catch (reason) {
       setError(localizeError(reason instanceof Error ? reason.message : String(reason), language));
     } finally {
@@ -1557,7 +1563,7 @@ export default function App() {
       setSelectedProject(name);
       setOpenFile(null);
       if (opened.sessions.length === 0) {
-        const newSession = await window.opencode.createSession(name, "opencode");
+        const newSession = await window.opencode.createSession(name);
         opened.sessions = [newSession];
         opened.activeSessionId = newSession.id;
       }
@@ -1569,7 +1575,7 @@ export default function App() {
   const newSession = async () => {
     if (!project) return;
     await runAction(async () => {
-      const created = await window.opencode.createSession(project.name, "opencode");
+      const created = await window.opencode.createSession(project.name, project.backend ?? "opencode");
       await refresh();
       setState((current) => current ? {
         ...current,
@@ -1735,7 +1741,7 @@ export default function App() {
     const projectName = project.name;
     const backend: AgentBackend = sessionCreateDialog.kind === "continue"
       ? (sessionCreateDialog.source.backend ?? "opencode")
-      : "opencode";
+      : (project.backend ?? "opencode");
     const group = sessionCreateDialog.kind === "continue" ? sessionCreateDialog.source.group : sessionCreateDialog.group;
     await runAction(async () => {
       const created = await window.opencode.createSession(projectName, backend);
@@ -1761,7 +1767,7 @@ export default function App() {
             ...created,
             title,
             ...(group ? { group } : {}),
-            ...(backend === "codex" ? { backend: "codex" as const } : {}),
+            ...(backend !== "opencode" ? { backend } : {}),
           }, ...item.sessions.filter((entry) => entry.id !== created.id)],
         }),
       } : current);
@@ -1933,7 +1939,7 @@ export default function App() {
       }
       case "new": {
         await runAction(async () => {
-          const created = await window.opencode.createSession(project.name, "opencode");
+          const created = await window.opencode.createSession(project.name, activeBackend);
           if (args) await window.opencode.renameSession(project.name, created.id, args);
           markSessionRead(project.name, created.id);
           await refresh();
@@ -1961,7 +1967,9 @@ export default function App() {
           ? `${stateValue.model.providerID}/${stateValue.model.id}${stateValue.model.variant && stateValue.model.variant !== "default" ? ` · ${stateValue.model.variant}` : ""}`
           : activeBackend === "codex"
             ? (project.codexModel || L("Codex default", "Codex по умолчанию"))
-            : project.model;
+            : activeBackend === "gemini"
+              ? (project.geminiModel || L("Gemini default", "Gemini по умолчанию"))
+              : project.model;
         const ctx = stateValue?.contextUsage && stateValue.contextUsage.limit > 0
           ? `${Math.round((stateValue.contextUsage.used / stateValue.contextUsage.limit) * 100)}% (${formatTokenCount(stateValue.contextUsage.used)} / ${formatTokenCount(stateValue.contextUsage.limit)})`
           : L("n/a", "н/д");
@@ -1972,7 +1980,7 @@ export default function App() {
         const lastTurn = stateValue?.lastTurn ? formatDurationMs(stateValue.lastTurn.durationMs) : "—";
         const pending = (stateValue?.pendingPermissions.length ?? 0) + (stateValue?.pendingQuestions.length ?? 0);
         const lines = [
-          `${L("Agent", "Агент")}: ${activeBackend === "codex" ? "Codex" : "OpenCode"}`,
+          `${L("Agent", "Агент")}: ${activeAgentName}`,
           `${L("Session", "Сессия")}: ${session.title}`,
           `${L("Model", "Модель")}: ${model}`,
           `${L("Status", "Статус")}: ${stateValue?.status ?? "idle"}`,
@@ -2094,10 +2102,15 @@ export default function App() {
             "Codex approvals appear as inline cards (Allow once / Always allow / Reject).\nApproval policy and sandbox mode are configured in ~/.codex/config.toml (approval_policy, sandbox_mode).",
             "Подтверждения Codex появляются карточками в чате (Разрешить / Разрешить всегда / Отклонить).\nПолитика подтверждений и песочница задаются в ~/.codex/config.toml (approval_policy, sandbox_mode).",
           )
-          : L(
-            "OpenCode permission requests appear as inline cards.\nPermission rules are configured in opencode.json / agent permissions.",
-            "Запросы разрешений OpenCode появляются карточками в чате.\nПравила разрешений задаются в opencode.json / permissions агента.",
-          );
+          : activeBackend === "gemini"
+            ? L(
+              "Gemini (Antigravity CLI) permission requests appear as inline cards.\nExecution mode (Default / Accept edits / Auto / Plan) is selected in Gemini settings; approval rules and allowlists live in ~/.gemini/antigravity-cli/settings.json.",
+              "Запросы разрешений Gemini (Antigravity CLI) появляются карточками в чате.\nРежим выполнения (По умолчанию / Принимать правки / Авто / План) выбирается в настройках Gemini; правила подтверждений — в ~/.gemini/antigravity-cli/settings.json.",
+            )
+            : L(
+              "OpenCode permission requests appear as inline cards.\nPermission rules are configured in opencode.json / agent permissions.",
+              "Запросы разрешений OpenCode появляются карточками в чате.\nПравила разрешений задаются в opencode.json / permissions агента.",
+            );
         output(L("Permissions", "Разрешения"), text);
         return;
       }
@@ -2107,10 +2120,15 @@ export default function App() {
             "Codex MCP servers are configured in ~/.codex/config.toml under [mcp_servers]; use `codex mcp list` in a terminal to inspect them.",
             "MCP-серверы Codex настраиваются в ~/.codex/config.toml в [mcp_servers]; список можно посмотреть командой `codex mcp list` в терминале.",
           )
-          : L(
-            "OpenCode MCP servers are configured in opencode.json (mcp) or via the OpenCode CLI; active tools appear in tool cards while the agent works.",
-            "MCP-серверы OpenCode настраиваются в opencode.json (mcp) или через CLI OpenCode; активные инструменты видны в карточках во время работы агента.",
-          );
+          : activeBackend === "gemini"
+            ? L(
+              "Gemini MCP servers are managed with `agy mcp list` / `agy mcp add`. The app also exposes its own delegation tools (opencode_delegate, codex_delegate) to the agent.",
+              "MCP-серверы Gemini управляются командами `agy mcp list` / `agy mcp add`. Приложение также предоставляет агенту инструменты делегирования (opencode_delegate, codex_delegate).",
+            )
+            : L(
+              "OpenCode MCP servers are configured in opencode.json (mcp) or via the OpenCode CLI; active tools appear in tool cards while the agent works.",
+              "MCP-серверы OpenCode настраиваются в opencode.json (mcp) или через CLI OpenCode; активные инструменты видны в карточках во время работы агента.",
+            );
         output(L("MCP", "MCP"), text);
         return;
       }
@@ -2593,10 +2611,15 @@ export default function App() {
         ...current,
         projects: current.projects.map((item) => {
           if (item.name !== project.name) return item;
-          if (backend !== "codex") return { ...item, model };
+          if (backend === "opencode") return { ...item, model };
           const next = { ...item };
-          if (model) next.codexModel = model;
-          else delete next.codexModel;
+          if (backend === "codex") {
+            if (model) next.codexModel = model;
+            else delete next.codexModel;
+          } else {
+            if (model) next.geminiModel = model;
+            else delete next.geminiModel;
+          }
           return next;
         }),
       } : current);
@@ -2671,9 +2694,78 @@ export default function App() {
     });
   };
 
+  const setGeminiEffort = async (effort: string) => {
+    if (!project) return;
+    await runAction(async () => {
+      await window.opencode.setProjectGeminiEffort(project.name, effort);
+      setState((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) => {
+          if (item.name !== project.name) return item;
+          const next = { ...item };
+          if (effort) next.geminiEffort = effort;
+          else delete next.geminiEffort;
+          return next;
+        }),
+      } : current);
+    });
+  };
+
+  const setGeminiMode = async (mode: string) => {
+    if (!project) return;
+    await runAction(async () => {
+      await window.opencode.setProjectGeminiMode(project.name, mode);
+      setState((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) => {
+          if (item.name !== project.name) return item;
+          const next = { ...item };
+          if (mode) next.geminiMode = mode;
+          else delete next.geminiMode;
+          return next;
+        }),
+      } : current);
+    });
+  };
+
+  const setGeminiSandbox = async (enabled: boolean) => {
+    if (!project) return;
+    await runAction(async () => {
+      await window.opencode.setProjectGeminiSandbox(project.name, enabled);
+      setState((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) => {
+          if (item.name !== project.name) return item;
+          const next = { ...item };
+          if (enabled) next.geminiSandbox = true;
+          else delete next.geminiSandbox;
+          return next;
+        }),
+      } : current);
+    });
+  };
+
+  const setGeminiAutoCompact = async (value: string) => {
+    if (!project) return;
+    await runAction(async () => {
+      await window.opencode.setProjectGeminiAutoCompact(project.name, value);
+      setState((current) => current ? {
+        ...current,
+        projects: current.projects.map((item) => {
+          if (item.name !== project.name) return item;
+          const next = { ...item };
+          if (value) next.geminiAutoCompact = value;
+          else delete next.geminiAutoCompact;
+          return next;
+        }),
+      } : current);
+    });
+  };
+
   const switchBackend = async (backend: AgentBackend) => {
     if (!project || !session || backend === activeBackend || backendLocked) return;
     if (backend === "codex" && !environment?.codex) return;
+    if (backend === "gemini" && !environment?.gemini) return;
     if (typeof window.opencode.setSessionBackend !== "function") {
       throw new Error("The app is still running an old preload script. Fully quit and restart the app to apply the update.");
     }
@@ -2838,10 +2930,12 @@ export default function App() {
 
   const executionLabel = activeBackend === "codex"
     ? t("codexHostMode")
-    : sandbox
-      ? environment === null ? t("modeChecking") : environment.sandbox ? t("modeActive") : t("modeUnavailable")
-      : t("modeLocal");
-  const executionStatusClass = activeBackend === "codex"
+    : activeBackend === "gemini"
+      ? t("geminiHostMode")
+      : sandbox
+        ? environment === null ? t("modeChecking") : environment.sandbox ? t("modeActive") : t("modeUnavailable")
+        : t("modeLocal");
+  const executionStatusClass = activeBackend === "codex" || activeBackend === "gemini"
     ? "local"
     : sandbox
       ? environment === null ? "checking" : environment.sandbox ? "sandbox" : "unavailable"
@@ -3124,7 +3218,7 @@ export default function App() {
     </div>
   );
   const contractorDialogCandidates = contractorDialog && project
-    ? project.sessions.filter((item) => item.backend !== "codex"
+    ? project.sessions.filter((item) => (item.backend ?? "opencode") === "opencode"
       && !project.sessions.some((codex) => codex.id !== contractorDialog.codexSessionId && codex.codexContractorSessionId === item.id))
     : [];
   const contractorModelParts = contractorDialog ? splitModelVariant(contractorDialog.model) : { model: "" };
@@ -3304,8 +3398,8 @@ export default function App() {
             <div className="sync-dialog-heading">
               <div className="sync-dialog-icon"><KeyRound size={18} /></div>
               <div>
-                <h2 id="auth-dialog-title">{t("connectTitle")}</h2>
-                <p>{t("connectDescription")}</p>
+                <h2 id="auth-dialog-title">{t(activeBackend === "gemini" ? "geminiAuthTitle" : "connectTitle")}</h2>
+                <p>{t(activeBackend === "gemini" ? "geminiAuthDescription" : "connectDescription")}</p>
               </div>
             </div>
             <button className="plain-button" onClick={() => setAuthDialog(false)} title={t("closeFile")}><X size={16} /></button>
@@ -3348,13 +3442,23 @@ export default function App() {
               </div>
               <div className="auth-commands">
                 <div className="sync-field-label">{t("authHowTo")}</div>
-                <code>opencode auth login</code>
-                {authInfo.mode === "sandbox" && authInfo.sandboxName && <code>sbx exec -it {authInfo.sandboxName} opencode auth login</code>}
-                <code>printf '%s' "$OPENCODE_API_KEY" | sbx secret set-custom --host opencode.ai --env OPENCODE_API_KEY --value-stdin</code>
-                {authInfo.mode === "sandbox" && authInfo.sandboxName && (
-                  <code>printf '%s' "$OPENCODE_API_KEY" | sbx secret set-custom --sandbox {authInfo.sandboxName} --host opencode.ai --env OPENCODE_API_KEY --value-stdin</code>
+                {activeBackend === "gemini" ? (
+                  <>
+                    <code>agy login</code>
+                    <code>agy login --status</code>
+                    <p>{t("geminiAuthNote")}</p>
+                  </>
+                ) : (
+                  <>
+                    <code>opencode auth login</code>
+                    {authInfo.mode === "sandbox" && authInfo.sandboxName && <code>sbx exec -it {authInfo.sandboxName} opencode auth login</code>}
+                    <code>printf '%s' "$OPENCODE_API_KEY" | sbx secret set-custom --host opencode.ai --env OPENCODE_API_KEY --value-stdin</code>
+                    {authInfo.mode === "sandbox" && authInfo.sandboxName && (
+                      <code>printf '%s' "$OPENCODE_API_KEY" | sbx secret set-custom --sandbox {authInfo.sandboxName} --host opencode.ai --env OPENCODE_API_KEY --value-stdin</code>
+                    )}
+                    <p>{t("authSecretNote")}</p>
+                  </>
                 )}
-                <p>{t("authSecretNote")}</p>
               </div>
               <div className="auth-actions">
                 <button className="secondary-button" onClick={() => void loadAuthInfo()}>
@@ -3727,12 +3831,20 @@ export default function App() {
                 <span className="status-dot" /> {!state.gitBashInstalled ? t("gitBashMissing") : !environment?.opencode ? t("openCodeNotFound") : t("openCodeReady")}
             </span>
             {state.workspacePath && (
-              <span
-                className={`environment-pill codex ${environment === null ? "checking" : environment.codex ? "good" : "bad"}`}
-                title={environment?.codexDiagnostic}
-              >
-                <span className="status-dot" /> {environment === null ? t("codexChecking") : environment.codex ? t("codexReady") : t("codexNotFound")}
-              </span>
+              <>
+                <span
+                  className={`environment-pill codex ${environment === null ? "checking" : environment.codex ? "good" : "bad"}`}
+                  title={environment?.codexDiagnostic}
+                >
+                  <span className="status-dot" /> {environment === null ? t("codexChecking") : environment.codex ? t("codexReady") : t("codexNotFound")}
+                </span>
+                <span
+                  className={`environment-pill gemini ${environment === null ? "checking" : environment.gemini ? (environment.geminiSignedIn === false ? "bad" : "good") : "bad"}`}
+                  title={environment?.geminiDiagnostic}
+                >
+                  <span className="status-dot" /> {environment === null ? t("geminiChecking") : environment.gemini ? (environment.geminiSignedIn === false ? t("geminiSignIn") : t("geminiReady")) : t("geminiNotFound")}
+                </span>
+              </>
             )}
             <button className="icon-button update-button" title={t("checkForUpdates")} onClick={checkUpdates} disabled={updateBusy}>
               {updateBusy ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}
@@ -3803,7 +3915,7 @@ export default function App() {
     const unread = !deleting && unreadSessions.has(readKey);
     const selected = item.id === session?.id;
     const menuOpen = sessionMenu?.kind === "session" && sessionMenu.sessionId === item.id;
-    const backend = item.backend === "codex" ? "codex" : "opencode";
+    const backend = item.backend === "codex" ? "codex" : item.backend === "gemini" ? "gemini" : "opencode";
     const contractorOwner = project.sessions.find((entry) => entry.codexContractorSessionId === item.id);
     const codexContractor = item.codexContractorSessionId
       ? project.sessions.find((entry) => entry.id === item.codexContractorSessionId)
@@ -3820,9 +3932,11 @@ export default function App() {
             ? <LoaderCircle className="spin" size={15} />
             : backend === "codex"
               ? <span className="session-backend-icon codex" title="Codex" aria-label="Codex">C</span>
-              : contractorOwner
-                ? <span className="session-backend-icon opencode contractor" title={t("codexContractorLockedHint", { title: contractorOwner.title })} aria-label="OpenCode contractor"><Lock size={11} /></span>
-                : <span className="session-backend-icon opencode" title="OpenCode" aria-label="OpenCode"><Terminal size={11} /></span>}
+              : backend === "gemini"
+                ? <span className="session-backend-icon gemini" title="Gemini" aria-label="Gemini">G</span>
+                : contractorOwner
+                  ? <span className="session-backend-icon opencode contractor" title={t("codexContractorLockedHint", { title: contractorOwner.title })} aria-label="OpenCode contractor"><Lock size={11} /></span>
+                  : <span className="session-backend-icon opencode" title="OpenCode" aria-label="OpenCode"><Terminal size={11} /></span>}
           <span className="session-row-title">{item.title}</span>
           {codexContractor && (
             <span className="session-contractor-mark" title={`${t("codexContractorFooter", { title: codexContractor.title, model: item.codexContractorModel ?? project.model })}`}>
@@ -3900,20 +4014,37 @@ export default function App() {
   const menuContractorOwner = menuSession && project
     ? project.sessions.find((entry) => entry.codexContractorSessionId === menuSession.id)
     : undefined;
-  const activeModelValue = activeBackend === "codex" ? (project.codexModel ?? "") : project.model;
+  const activeModelValue = activeBackend === "codex"
+    ? (project.codexModel ?? "")
+    : activeBackend === "gemini"
+      ? (project.geminiModel ?? "")
+      : project.model;
   const activeModelParts = splitModelVariant(activeModelValue);
   const codexEffectiveModel = project.codexModel || v2SessionState?.model?.id || "";
   const defaultCodexEntry = Object.values(modelEntries).find((entry) => entry.isDefault);
   const codexCatalogModelId = codexEffectiveModel || defaultCodexEntry?.id || "";
   const codexModelEntry = modelEntries[codexCatalogModelId];
+  const geminiEffectiveModel = project.geminiModel || v2SessionState?.model?.id || "";
+  const defaultGeminiEntry = Object.values(modelEntries).find((entry) => entry.isDefault);
+  const geminiCatalogModelId = geminiEffectiveModel || defaultGeminiEntry?.id || "";
+  const geminiModelEntry = modelEntries[geminiCatalogModelId];
   const activeModelVariants = activeBackend === "codex"
     ? (modelVariants[codexCatalogModelId] ?? [])
-    : (modelVariants[activeModelParts.model] ?? []);
+    : activeBackend === "gemini"
+      ? (modelVariants[geminiCatalogModelId] ?? [])
+      : (modelVariants[activeModelParts.model] ?? []);
   const codexDefaultEffort = modelDefaultVariants[codexCatalogModelId] ?? "";
   const codexSessionEffort = v2SessionState?.model?.variant ?? "";
   const codexCurrentEffort = project.codexEffort
-    || (codexSessionEffort && activeModelVariants.includes(codexSessionEffort) ? codexSessionEffort : "")
+    || (codexSessionEffort && activeBackend === "codex" && activeModelVariants.includes(codexSessionEffort) ? codexSessionEffort : "")
     || (codexDefaultEffort && activeModelVariants.includes(codexDefaultEffort) ? codexDefaultEffort : "")
+    || activeModelVariants[0]
+    || "";
+  const geminiDefaultEffort = modelDefaultVariants[geminiCatalogModelId] ?? "";
+  const geminiSessionEffort = v2SessionState?.model?.variant ?? "";
+  const geminiCurrentEffort = project.geminiEffort
+    || (geminiSessionEffort && activeBackend === "gemini" && activeModelVariants.includes(geminiSessionEffort) ? geminiSessionEffort : "")
+    || (geminiDefaultEffort && activeModelVariants.includes(geminiDefaultEffort) ? geminiDefaultEffort : "")
     || activeModelVariants[0]
     || "";
   const activeContractor = activeBackend === "codex" && session?.codexContractorSessionId
@@ -3922,11 +4053,14 @@ export default function App() {
   const codexDelegateModel = activeContractor && session?.codexContractorModel
     ? session.codexContractorModel
     : project.model;
+  const activeAgentName = activeBackend === "codex" ? "Codex" : activeBackend === "gemini" ? "Gemini" : "OpenCode";
   const footerModelLabel = activeBackend === "codex"
     ? `${codexEffectiveModel || t("defaultCodexModel")}${codexCurrentEffort ? ` · ${codexCurrentEffort}` : ""}`
-    : (activeModelParts.model
-      ? `${activeModelParts.model}${activeModelParts.variant && activeModelParts.variant !== "default" ? ` · ${activeModelParts.variant}` : ""}`
-      : t("defaultModel"));
+    : activeBackend === "gemini"
+      ? `${geminiEffectiveModel || t("defaultGeminiModel")}${geminiCurrentEffort ? ` · ${geminiCurrentEffort}` : ""}`
+      : (activeModelParts.model
+        ? `${activeModelParts.model}${activeModelParts.variant && activeModelParts.variant !== "default" ? ` · ${activeModelParts.variant}` : ""}`
+        : t("defaultModel"));
 
   return (
     <div
@@ -3945,6 +4079,12 @@ export default function App() {
             title={environment?.codexDiagnostic}
           >
             <span className="status-dot" /> {environment === null ? t("codexChecking") : environment.codex ? t("codexReady") : t("codexNotFound")}
+          </span>
+          <span
+            className={`environment-pill gemini ${environment === null ? "checking" : environment.gemini ? (environment.geminiSignedIn === false ? "bad" : "good") : "bad"}`}
+            title={environment?.geminiDiagnostic}
+          >
+            <span className="status-dot" /> {environment === null ? t("geminiChecking") : environment.gemini ? (environment.geminiSignedIn === false ? t("geminiSignIn") : t("geminiReady")) : t("geminiNotFound")}
           </span>
           <button className="icon-button update-button" title={t("checkForUpdates")} onClick={checkUpdates} disabled={updateBusy}>
             {updateBusy ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}<span>v{state.version}</span>
@@ -4135,23 +4275,27 @@ export default function App() {
                 aria-pressed={renderMarkdown}
                 onClick={() => setRenderMarkdown((value) => !value)}
               ><FileText size={13} /> MD</button>
-              {!backendLocked && environment?.codex && (
+              {!backendLocked && (environment?.codex || environment?.gemini) && (
                 <select
                   className="backend-select"
                   value={activeBackend}
                   title={t("backendChooseForNew")}
                   aria-label={t("agentBackend")}
-                  onChange={(event) => void switchBackend(event.target.value === "codex" ? "codex" : "opencode")}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    void switchBackend(value === "codex" ? "codex" : value === "gemini" ? "gemini" : "opencode");
+                  }}
                 >
                   <option value="opencode">{t("backendOpenCode")}</option>
-                  <option value="codex">{t("backendCodex")}</option>
+                  {environment?.codex && <option value="codex">{t("backendCodex")}</option>}
+                  {environment?.gemini && <option value="gemini">{t("backendGemini")}</option>}
                 </select>
               )}
               <ModelPicker
-                value={activeBackend === "codex" ? codexEffectiveModel : activeModelParts.model}
+                value={activeBackend === "codex" ? codexEffectiveModel : activeBackend === "gemini" ? geminiEffectiveModel : activeModelParts.model}
                 models={models}
                 label={t("model")}
-                defaultLabel={t(activeBackend === "codex" ? "defaultCodexModel" : "defaultModel")}
+                defaultLabel={t(activeBackend === "codex" ? "defaultCodexModel" : activeBackend === "gemini" ? "defaultGeminiModel" : "defaultModel")}
                 searchPlaceholder={t("searchModels")}
                 emptyLabel={t("noModelsFound")}
                 favoritesLabel={t("favoriteModels")}
@@ -4169,6 +4313,14 @@ export default function App() {
                   defaultMarker: t("codexEffortDefault"),
                   loading: modelsLoading,
                   onChange: (effort) => void setCodexEffort(effort),
+                } : activeBackend === "gemini" ? {
+                  value: geminiCurrentEffort,
+                  variants: activeModelVariants,
+                  label: t("modelEffort"),
+                  defaultValue: geminiDefaultEffort || undefined,
+                  defaultMarker: t("geminiEffortDefault"),
+                  loading: modelsLoading,
+                  onChange: (effort) => void setGeminiEffort(effort),
                 } : undefined}
                 openRequest={modelPickerOpen}
                 onChange={(next) => {
@@ -4182,6 +4334,17 @@ export default function App() {
                       }
                       if (project.codexServiceTier && !(nextEntry?.serviceTiers ?? []).some((tier) => tier.id === project.codexServiceTier)) {
                         await setCodexServiceTier("");
+                      }
+                    })();
+                    return;
+                  }
+                  if (activeBackend === "gemini") {
+                    void (async () => {
+                      await setModel(next);
+                      const nextEntry = next ? modelEntries[next] : defaultGeminiEntry;
+                      const nextEfforts = nextEntry?.variants ?? [];
+                      if (project.geminiEffort && (!nextEntry || !nextEfforts.includes(project.geminiEffort))) {
+                        await setGeminiEffort("");
                       }
                     })();
                     return;
@@ -4239,6 +4402,40 @@ export default function App() {
                     sandboxUnelevated: t("codexSandboxUnelevated"),
                     sandboxNone: t("codexSandboxNone"),
                     sandboxNoneHint: t("codexSandboxNoneHint"),
+                  }}
+                />
+              )}
+              {activeBackend === "gemini" && (
+                <GeminiSettings
+                  entry={geminiModelEntry}
+                  modelLabel={geminiEffectiveModel || geminiModelEntry?.id || t("defaultGeminiModel")}
+                  mode={project.geminiMode ?? ""}
+                  sandbox={project.geminiSandbox === true}
+                  autoCompact={project.geminiAutoCompact ?? ""}
+                  onModeChange={(mode) => void setGeminiMode(mode)}
+                  onSandboxChange={(enabled) => void setGeminiSandbox(enabled)}
+                  onAutoCompactChange={(value) => void setGeminiAutoCompact(value)}
+                  labels={{
+                    button: t("geminiSettings"),
+                    title: t("geminiSettingsTitle"),
+                    model: t("model"),
+                    defaultModel: t("defaultGeminiModel"),
+                    catalogDefault: t("codexCatalogDefault"),
+                    mode: t("geminiMode"),
+                    modeDefault: t("geminiModeDefault"),
+                    modeAcceptEdits: t("geminiModeAcceptEdits"),
+                    modeAuto: t("geminiModeAuto"),
+                    modePlan: t("geminiModePlan"),
+                    modeHint: t("geminiModeHint"),
+                    sandbox: t("geminiSandbox"),
+                    sandboxOff: t("geminiSandboxOff"),
+                    sandboxOn: t("geminiSandboxOn"),
+                    sandboxHint: t("geminiSandboxHint"),
+                    autoCompact: t("geminiAutoCompact"),
+                    autoCompactPlaceholder: t("geminiAutoCompactPlaceholder"),
+                    autoCompactHint: t("geminiAutoCompactHint"),
+                    autoCompactSave: t("geminiAutoCompactSave"),
+                    autoCompactInvalid: t("geminiAutoCompactInvalid"),
                   }}
                 />
               )}
@@ -4321,8 +4518,8 @@ export default function App() {
             </div>
           </div>
         </div>
-        {activeBackend === "codex" && sandbox && (
-          <div className="codex-host-banner">{t("codexHostWarning")}</div>
+        {(activeBackend === "codex" || activeBackend === "gemini") && sandbox && (
+          <div className="codex-host-banner">{t(activeBackend === "gemini" ? "geminiHostWarning" : "codexHostWarning")}</div>
         )}
         {view === "chat" ? <div
           className="chat-scroll"
@@ -4783,7 +4980,7 @@ export default function App() {
             aria-label={t("scrollToBottom")}
             onClick={scrollChatToBottom}
           ><ArrowDown size={14} />{t("scrollToBottom")}</button>}
-          <div className={`composer ${activeBackend === "codex" ? "backend-codex" : "backend-opencode"}`}>
+          <div className={`composer backend-${activeBackend}`}>
             {slashMatches.length > 0 && (
               <div className="slash-menu" role="listbox" aria-label={t("slashCommands")}>
                 {slashMatches.map((command, index) => (
@@ -4850,7 +5047,7 @@ export default function App() {
                   void send(v2RunActive ? "steer" : undefined);
                 }
               }}
-              placeholder={t("messageBackend", { agent: activeBackend === "codex" ? "Codex" : "OpenCode" })}
+              placeholder={t("messageBackend", { agent: activeAgentName })}
               rows={3}
               style={{ height: composerHeight }}
               disabled={activeBackend === "opencode" && (!state.gitBashInstalled || !environment?.opencode || (sandbox && !environment.sandbox))}
@@ -4872,7 +5069,7 @@ export default function App() {
                   title={backendLocked ? t("backendLockedHint") : t("backendChooseForNew")}
                 >
                   {backendLocked && <Lock size={11} />}
-                  <span>{activeBackend === "codex" ? "Codex" : "OpenCode"}</span>
+                  <span>{activeAgentName}</span>
                 </span>
                 <button
                   type="button"
